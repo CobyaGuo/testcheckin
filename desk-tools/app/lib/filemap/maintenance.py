@@ -67,6 +67,16 @@ def scan_invalid(cfg, exists=os.path.exists):
                 "index": -1,
             })
 
+    # 链接侧：.url 内嵌描述与 cfg 侧车表不一致的文件（描述不同步，值得一并体检）
+    for path in tags.link_note_mismatches(cfg, exists):
+        out.append({
+            "id": "link|" + tags.norm_path(path),
+            "kind": "link",
+            "path": str(path or ""),
+            "owner": "链接描述不同步",
+            "index": -1,
+        })
+
     # 收藏侧：常用目录 + 各收藏集，逐条 exists；index 保留原始下标便于精确删除
     for set_name, items in _fav_collections(cfg):
         for i, fav in enumerate(items):
@@ -87,8 +97,13 @@ def scan_invalid(cfg, exists=os.path.exists):
 
 
 def summary(cfg, exists=os.path.exists, invalid=None):
-    """体检汇总：标签数 / 收藏数 / 失效标签记录数 / 失效收藏数。"""
+    """体检汇总：标签数 / 收藏数 / 失效标签记录数 / 失效收藏数。
+
+    兼容历史调用 summary(cfg, rows)：第二参数传 list 时视为 invalid。
+    """
     cfg = cfg if isinstance(cfg, dict) else {}
+    if isinstance(exists, (list, tuple)) and invalid is None:
+        invalid, exists = exists, os.path.exists
     defs = cfg.get("tag_defs") or {}
     n_tags = len(defs) if isinstance(defs, dict) else 0
     n_fav = sum(len(items) for _n, items in _fav_collections(cfg))
@@ -96,7 +111,7 @@ def summary(cfg, exists=os.path.exists, invalid=None):
     return {
         "tags": n_tags,
         "favorites": n_fav,
-        "ghost_tags": sum(1 for r in rows if r.get("kind") == "tag"),
+        "ghost_tags": sum(1 for r in rows if r.get("kind") in ("tag", "link")),
         "ghost_favs": sum(1 for r in rows if r.get("kind") == "fav"),
     }
 
@@ -109,6 +124,15 @@ def clean_selected(cfg, rows):
     """
     cfg = cfg if isinstance(cfg, dict) else {}
     removed = {"tag": 0, "fav": 0}
+    # 链接描述不同步：以 .url 内嵌描述为准回写侧车表，绝不动文件。
+    # 不往 removed 里加新键，避免破坏调用方既有的精确字典断言。
+    for r in rows:
+        if r.get("kind") != "link":
+            continue
+        path = r.get("path") or ""
+        _url, embedded = tags.read_link_file(path)
+        if embedded:
+            tags.set_link_note(cfg, path, embedded)
     tag_paths = [r["path"] for r in rows if r.get("kind") == "tag"]
     ftags = cfg.get("file_tags")
     if isinstance(ftags, dict) and tag_paths:
@@ -161,7 +185,7 @@ def export_markdown(cfg, exists=os.path.exists, when=None):
     rows = scan_invalid(cfg, exists)
     s = summary(cfg, invalid=rows)
 
-    lines = ["# Commander 数据汇总", "",
+    lines = ["# FileMap 数据汇总", "",
              "> 导出时间：%s" % when,
              "> 标签 %d 个 · 收藏 %d 条 · 失效标签记录 %d 条 · 失效收藏 %d 条"
              % (s["tags"], s["favorites"], s["ghost_tags"], s["ghost_favs"]), ""]
@@ -232,12 +256,59 @@ def export_markdown(cfg, exists=os.path.exists, when=None):
     return "\n".join(lines).rstrip() + "\n"
 
 
+IMPORT_KEYS = ("tag_defs", "file_tags", "favorites", "fav_sets",
+               "link_notes", "links_dir", "smart_folders", "onboarding_seen")
+
+
+def import_snapshot(cfg, data, mode="merge"):
+    """从 JSON 快照恢复标签/收藏/链接描述；返回实际导入的键名列表。
+
+    merge：同名以快照为准，其余本地数据保留；replace：整表替换。
+    只认 IMPORT_KEYS，避免快照里的 summary/invalid 等元数据污染配置。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    # 兼容旧版导出的快照（app=commander），品牌改名后历史备份仍可导入
+    if not isinstance(data, dict) or data.get("app") not in (None, "filemap", "commander"):
+        return []
+    applied = []
+    for key in IMPORT_KEYS:
+        if key not in data:
+            continue
+        value = data[key]
+        if key in ("tag_defs", "file_tags", "fav_sets", "link_notes"):
+            if not isinstance(value, dict):
+                continue
+            if mode == "replace":
+                cfg[key] = dict(value)
+            else:
+                dest = cfg.setdefault(key, {})
+                if not isinstance(dest, dict):
+                    dest = cfg[key] = {}
+                dest.update(value)
+        elif key in ("favorites", "smart_folders"):
+            if not isinstance(value, list):
+                continue
+            if mode == "replace":
+                cfg[key] = list(value)
+            else:
+                dest = cfg.setdefault(key, [])
+                if not isinstance(dest, list):
+                    dest = cfg[key] = []
+                for item in value:
+                    if item not in dest:
+                        dest.append(item)
+        else:
+            cfg[key] = value
+        applied.append(key)
+    return applied
+
+
 def export_json(cfg, exists=os.path.exists, when=None):
     """全量快照：tag_defs/file_tags/fav_sets/favorites/link_notes + 时间戳 + 失效清单。"""
     cfg = cfg if isinstance(cfg, dict) else {}
     rows = scan_invalid(cfg, exists)
     snapshot = {
-        "app": "commander",
+        "app": "filemap",
         "exported_at": when or datetime.now().isoformat(timespec="seconds"),
         "tag_defs": cfg.get("tag_defs") or {},
         "file_tags": cfg.get("file_tags") or {},

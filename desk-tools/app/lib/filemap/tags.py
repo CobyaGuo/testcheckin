@@ -271,9 +271,12 @@ def tag_node_tooltip(cfg, name, exists=os.path.exists, stats=None):
 def file_tooltip(cfg, path, ghost=None):
     """聚合视图文件行：完整路径 + 全部标签及各自描述 + 链接描述。"""
     path = str(path or "")
+    entry = link_by_path(cfg, path)
     if ghost is None:
-        ghost = not os.path.exists(path)
+        ghost = not alive(cfg, path)
     lines = [path]
+    if entry:
+        lines.append("链接地址：%s" % entry.get("url", ""))
     link = link_note(cfg, path)
     if link:
         lines.append("链接描述：%s" % link)
@@ -292,10 +295,114 @@ def file_tooltip(cfg, path, ghost=None):
 
 
 # ---------------------------------------------------------------------------
-# 链接文件：标准 Windows .url + 配置里的文件级描述
+# 虚拟链接：只写 cfg["links"]，磁盘上不存在任何 .url 文件
 # ---------------------------------------------------------------------------
+LINKS = "links"
+
+
+def links(cfg):
+    """虚拟链接条目列表（每条含 path/name/url/note/created）。"""
+    data = (cfg or {}).get(LINKS)
+    return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+
+
+def link_by_path(cfg, path):
+    key = norm_path(path)
+    return next((x for x in links(cfg) if norm_path(x.get("path")) == key), None)
+
+
+def is_virtual(cfg, path):
+    """路径是否是配置里的虚拟链接（磁盘上并不存在）。"""
+    return link_by_path(cfg, path) is not None
+
+
+def virtual_path(cfg, link_id):
+    """由链接 id 生成稳定的虚拟路径；只作为 file_tags 的键，不创建文件。"""
+    return norm_path(os.path.join(links_dir(cfg), "link-%s.url" % link_id))
+
+
+def add_link(cfg, name, url, note="", link_tags=()):
+    """新建虚拟链接：只改内存配置，返回其虚拟路径。"""
+    import uuid
+    url = str(url or "").strip()
+    if not url:
+        raise ValueError("URL 不能为空")
+    cfg = cfg or {}
+    entry = {
+        "id": uuid.uuid4().hex[:12],
+        "name": str(name or "").strip() or "链接",
+        "url": url,
+        "note": str(note or "").strip(),
+        "created": time.time(),
+        "path": "",
+    }
+    entry["path"] = virtual_path(cfg, entry["id"])
+    cfg.setdefault(LINKS, []).append(entry)
+    for t in (link_tags or ()):
+        add(cfg, entry["path"], t)
+    return entry["path"]
+
+
+def update_link(cfg, path, name=None, url=None, note=None):
+    """修改虚拟链接的可编辑字段（路径/id 保持稳定）。"""
+    entry = link_by_path(cfg, path)
+    if not entry:
+        return False
+    if name is not None:
+        entry["name"] = str(name).strip() or entry["name"]
+    if url is not None:
+        u = str(url).strip()
+        if not u:
+            return False
+        entry["url"] = u
+    if note is not None:
+        entry["note"] = str(note).strip()
+    return True
+
+
+def remove_link(cfg, path):
+    """删除虚拟链接并摘除其标签/描述记录，不动任何磁盘文件。"""
+    entry = link_by_path(cfg, path)
+    if not entry:
+        return False
+    key = norm_path(path)
+    cfg[LINKS] = [x for x in links(cfg) if norm_path(x.get("path")) != key]
+    (cfg.get("file_tags") or {}).pop(key, None)
+    (cfg.get(LINK_NOTES) or {}).pop(key, None)
+    return True
+
+
+def alive(cfg, path, exists=os.path.exists):
+    """虚拟链接恒视为存在；其余路径走 exists 校验。"""
+    return is_virtual(cfg, path) or bool(exists(path))
+
+
 def link_note(cfg, path):
+    entry = link_by_path(cfg, path)
+    if entry:
+        return str(entry.get("note") or "")
     return str(((cfg or {}).get(LINK_NOTES) or {}).get(norm_path(path)) or "")
+
+
+def link_node_tooltip(cfg, entry):
+    """收藏树链接节点 tooltip：URL + 描述 + 全部标签及各自描述。"""
+    entry = entry if isinstance(entry, dict) else {}
+    lines = ["虚拟链接：%s" % str(entry.get("name") or ""),
+             "地址：%s" % str(entry.get("url") or "")]
+    note = str(entry.get("note") or "")
+    if note:
+        lines.append("描述：%s" % note)
+    path = str(entry.get("path") or "")
+    recs = ((cfg or {}).get("file_tags") or {}).get(norm_path(path), [])
+    if recs:
+        lines.append("标签：")
+        for r in recs:
+            if isinstance(r, dict):
+                name = str(r.get("t") or "")
+                desc = note_for(cfg, name)
+                lines.append("  ● %s%s" % (name, (" — " + desc) if desc else ""))
+    lines.append("（仅存于配置，磁盘上无此文件）")
+    return "\n".join(lines)
 
 
 def set_link_note(cfg, path, text):
@@ -316,12 +423,69 @@ def links_dir(cfg=None):
     return os.path.abspath(os.path.expanduser(value or DEFAULT_LINKS_DIR))
 
 
-def url_content(url):
-    """标准 Windows InternetShortcut 文本（系统原生可识别，无自定义字段）。"""
+LINK_NOTE_PREFIX = ";FileMapNote="     # .url 注释行：系统忽略，随文件携带描述
+LEGACY_LINK_NOTE_PREFIX = ";CommanderNote="   # 兼容旧版本写出的 .url，仍可读出描述
+LINK_NOTE_PREFIXES = (LINK_NOTE_PREFIX, LEGACY_LINK_NOTE_PREFIX)
+
+
+def _encode_note(text):
+    """把描述编码成单行十六进制，避免换行/等号破坏 .url 结构。"""
+    return str(text or "").encode("utf-8").hex()
+
+
+def _decode_note(raw):
+    try:
+        return bytes.fromhex(str(raw or "").strip()).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+
+
+def url_content(url, note=""):
+    """标准 Windows InternetShortcut 文本 + 系统忽略的注释行携带描述。
+
+    前两行仍是系统原生格式；第三行以 ; 开头是 INI 注释，Windows 会忽略，
+    但文件被单独拷贝/同步到别的机器时描述不再依赖 cfg 侧车表。
+    """
     url = str(url or "").strip()
     if not url:
         raise ValueError("URL 不能为空")
-    return "[InternetShortcut]\nURL=%s\n" % url
+    text = "[InternetShortcut]\nURL=%s\n" % url
+    note = str(note or "").strip()
+    if note:
+        text += "%s%s\n" % (LINK_NOTE_PREFIX, _encode_note(note))
+    return text
+
+
+def read_link_file(path):
+    """读取 .url：返回 (url, 内嵌描述)；非 .url 或读失败返回 ("", "")。"""
+    url, note = "", ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if s.lower().startswith("url="):
+                    url = s[4:].strip()
+                else:
+                    for prefix in LINK_NOTE_PREFIXES:
+                        if s.startswith(prefix):
+                            note = _decode_note(s[len(prefix):])
+                            break
+    except (OSError, ValueError):
+        pass
+    return url, note
+
+
+def link_note_mismatches(cfg, exists=os.path.exists):
+    """体检：.url 内嵌描述与 cfg 侧车描述不一致/缺失的文件路径列表。"""
+    out = []
+    notes = (cfg or {}).get(LINK_NOTES) or {}
+    for path, side in notes.items():
+        if not str(path or "").lower().endswith(".url") or not exists(path):
+            continue
+        url, embedded = read_link_file(path)
+        if not url or embedded != str(side or ""):
+            out.append(path)
+    return out
 
 
 def safe_link_name(name):
@@ -346,8 +510,8 @@ def new_link_path(directory, name):
 
 
 def save_link(cfg, name, url, note="", directory=None):
-    """写 .url 文件并把描述登记到 link_notes；返回文件绝对路径。"""
-    content = url_content(url)                  # 先校验，避免建空目录
+    """写 .url 文件（含内嵌描述）并把描述登记到 link_notes。"""
+    content = url_content(url, note)            # 先校验，避免建空目录
     directory = os.path.abspath(os.path.expanduser(
         directory or links_dir(cfg)))
     os.makedirs(directory, exist_ok=True)
@@ -356,6 +520,44 @@ def save_link(cfg, name, url, note="", directory=None):
         fh.write(content)
     set_link_note(cfg, path, note)
     return path
+
+
+def popularity(cfg, limit=5):
+    """按打标次数列出最常用的标签定义（用于右键菜单一级快捷区）。
+
+    只统计直接打在文件上的标签名，父标签由 _prefix_match 语义另行聚合；
+    频次相同时按名称排序，保证结果稳定可测。
+    """
+    counts = {}
+    for recs in ((cfg or {}).get("file_tags") or {}).values():
+        for rec in recs or []:
+            name = str(rec.get("t") or "") if isinstance(rec, dict) else ""
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+    defs = (cfg or {}).get("tag_defs") or {}
+    names = [n for n in counts if n in defs]
+    names.sort(key=lambda n: (-counts[n], n))
+    return names[:max(0, int(limit))]
+
+
+def name_suggestions(cfg, prefix="", limit=12):
+    """层级补全候选：已定义标签名 + 输入前缀对应的父级提示。
+
+    输入已有名称片段时返回以其开头的标签（大小写不敏感），
+    空前缀时返回全部标签名，按层级深度再按名称排序。
+    """
+    p = str(prefix or "").strip().casefold()
+    defs = (cfg or {}).get("tag_defs") or {}
+    names = [n for n in defs if isinstance(n, str) and
+             (not p or n.casefold().startswith(p))]
+    names.sort(key=lambda n: (n.count("/"), n))
+    return names[:max(0, int(limit))]
+
+
+def parent_suggestions(cfg):
+    """新建标签对话框的父级下拉项："" 表示顶层，其余为已定义的标签。"""
+    defs = (cfg or {}).get("tag_defs") or {}
+    return [""] + sorted(n for n in defs if isinstance(n, str))
 
 
 def names_for(cfg, path):
@@ -386,7 +588,7 @@ def build_tag_stats(cfg, exists=os.path.exists):
         p = str(path or "")
         if p not in cache:
             try:
-                cache[p] = bool(exists(p))
+                cache[p] = alive(cfg, p, exists)
             except Exception:
                 cache[p] = False       # 网络盘/权限异常按失效处理，不阻断整棵树
         ok = cache[p]
@@ -411,7 +613,7 @@ def build_tag_stats(cfg, exists=os.path.exists):
 
 def aggregate(cfg, name, exists=os.path.exists):
     """标签聚合结果：[(路径, 是否存在)]，存在项在前、按文件名排序。"""
-    out = [(p, bool(exists(p))) for p in tagged_paths(cfg, name)]
+    out = [(p, alive(cfg, p, exists)) for p in tagged_paths(cfg, name)]
     out.sort(key=lambda x: (not x[1], os.path.basename(x[0]).lower(), x[0]))
     return out
 
@@ -433,8 +635,9 @@ def clean_ghosts(cfg, name=None, exists=os.path.exists):
     """清理失效路径的标签记录（name=None 清理全部）；返回清理条数。"""
     ftags = cfg.get("file_tags") or {}
     dead = [p for p in list(ftags)
-            if not exists(p) and (name is None or any(_prefix_match(r.get("t"), name)
-                                                      for r in ftags[p]))]
+            if not alive(cfg, p, exists)
+            and (name is None or any(_prefix_match(r.get("t"), name)
+                                     for r in ftags[p]))]
     for p in dead:
         ftags.pop(p, None)
     return len(dead)

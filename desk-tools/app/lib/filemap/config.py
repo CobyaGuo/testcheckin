@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-"""commander 配置：纯本地 JSON，存于 desk-tools/app/cfg/commander.json。
+"""filemap 配置：纯本地 JSON，统一存于 desk-tools/app/cfg/filemap.json。
 
-与 command_panel 相同的约定：配置与脚本同目录，与当前工作目录无关。
+与便携工具集内其他程序一致：配置与源码同目录，换机器时整个 desk-tools
+目录一起拷贝即可带走标签与链接资产，不引入 %APPDATA% 分流。
+测试与嵌入方可直接覆盖 CFG_DIR / CONFIG_PATH（pathlib.Path）。
 读写异常不再静默吞掉，而是通过 get_warnings() 暴露给 UI 提示。
 """
 import json
@@ -10,7 +12,8 @@ from pathlib import Path
 
 _TOOLS_DIR = Path(__file__).resolve().parents[2]   # desk-tools/
 CFG_DIR = _TOOLS_DIR / "cfg"
-CONFIG_PATH = CFG_DIR / "commander.json"
+CONFIG_PATH = CFG_DIR / "filemap.json"
+LEGACY_CONFIG_PATH = CFG_DIR / "commander.json"   # 品牌改名前的用户配置，首次运行自动接管
 
 DEFAULTS = {
     "favorites": [
@@ -27,8 +30,13 @@ DEFAULTS = {
     "single_pane": False,
     "window": {"w": 1280, "h": 800, "maximized": False},
     # 链接文件：标准 .url 不携带自定义描述，描述单独存这张表
-    "links_dir": os.path.join(os.path.expanduser("~"), "Links"),
-    "link_notes": {},
+    # 虚拟链接：只写本配置，不落真实 .url 文件；links_dir 仅用于生成稳定虚拟路径
+    "links_dir": str(CFG_DIR / "links"),
+    "links": [],
+    "link_notes": {},   # 兼容历史真实 .url 描述
+    # 首次启动引导：三句话讲清标签/搜索/链接这三个核心价值点
+    "onboarding_seen": False,
+    "fav_tree": True,          # 标签分区是核心价值，侧栏默认展开而非藏起来
 }
 
 
@@ -57,8 +65,20 @@ def _valid_favorite(fav):
 
 def load():
     cfg = {}
+    # 品牌改名前的用户配置：新文件不存在而旧文件在时自动接管，标签/收藏/链接资产不丢
     try:
-        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if (Path(CONFIG_PATH) == CFG_DIR / "filemap.json"
+                and not Path(CONFIG_PATH).exists()
+                and Path(LEGACY_CONFIG_PATH).is_file()):
+            cfg = json.loads(Path(LEGACY_CONFIG_PATH).read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                save(cfg)
+                _warn("已自动接管改名前的配置 commander.json，后续使用 filemap.json")
+    except Exception as e:
+        _warn("旧配置接管失败：%s" % e)
+        cfg = {}
+    try:
+        cfg = json.loads(Path(CONFIG_PATH).read_text(encoding="utf-8"))
         if not isinstance(cfg, dict):
             raise ValueError("根节点不是对象")
     except FileNotFoundError:
@@ -101,6 +121,14 @@ def load():
     elif isinstance(notes, dict):
         merged["link_notes"] = {k: v for k, v in notes.items()
                                 if isinstance(k, str) and isinstance(v, str)}
+    # 虚拟链接表：只接受字段完整的条目，损坏时忽略，避免 UI 组装抛异常
+    links = merged.get("links")
+    if links is not None and not isinstance(links, list):
+        _warn("虚拟链接配置格式错误，已忽略")
+        merged["links"] = []
+    elif isinstance(links, list):
+        merged["links"] = [x for x in links
+                           if isinstance(x, dict) and x.get("path") and x.get("url")]
     if not isinstance(merged.get("links_dir"), str):
         # DEFAULTS 可能被测试/嵌入方替换成最小字典，不能假设键一定存在
         merged["links_dir"] = DEFAULTS.get("links_dir") or os.path.join(
@@ -124,10 +152,11 @@ def load():
 def save(cfg):
     """原子写入；失败时记录告警并返回 False（不再静默丢弃用户改动）。"""
     try:
-        CFG_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = CONFIG_PATH.with_suffix(".json.tmp")
+        path = Path(CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, CONFIG_PATH)
+        os.replace(tmp, path)
         return True
     except Exception as e:
         _warn("配置保存失败，本次改动未落盘：%s" % e)

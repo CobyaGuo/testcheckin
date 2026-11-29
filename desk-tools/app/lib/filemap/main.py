@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
-"""commander 主窗口：双栏文件管理器（FreeCommander 风格）。
+"""FileMap 主窗口：双栏文件管理器（FreeCommander 风格）。
 
 - 双栏 + 每栏多标签页；
 - F2 重命名 / F3 查看 / F4 编辑 / F5 复制 / F6 移动 / F7 新建 / F8 删除 / F9 搜索；
 - Delete 删除到回收站 / Shift+Delete 永久删除（二次强确认，不可恢复）；
-- Ctrl+C / X / V 剪贴板复制、剪切、粘贴；Ctrl+H 切换单双栏；Ctrl+. 切换隐藏文件；
+- Ctrl+C / X / V 剪贴板复制、剪切、粘贴；F10 切换单双栏；Ctrl+. 切换隐藏文件；
+- Ctrl+F 聚焦过滤框；Ctrl+Shift+B 收藏树；Alt+T 打标签；Ctrl+D/M 复制/移动；
 - 底部命令行：输入 cd、常用命令（以 ! 前缀直接执行任意命令）。
 纯本地：无网络、无鉴权、无远程能力。
 """
+import json
 import os
 import shutil
 import subprocess
@@ -43,7 +45,7 @@ def make_app_icon():
     """进程内唯一的 QIcon（单例），纯代码绘制，无外部文件解码。
 
     历史多次出现「任务栏图标有时是 pythonw 默认图标」，根因是旧实现：
-    1) 依赖外部 commander.ico，冷启动时 Qt 图像插件可能尚未就绪，
+    1) 依赖外部 filemap.ico，冷启动时 Qt 图像插件可能尚未就绪，
        首帧解码失败后 Windows 任务栏就固化成默认图标，之后不再刷新；
     2) 图标在 main() 与 MainWindow.__init__ 各构造一次（两份独立
        QIcon），窗口级那份可能拿到空图标而覆盖应用级设置。
@@ -345,7 +347,7 @@ class PaneTabs(QTabWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Commander — 文件管理")
+        self.setWindowTitle("FileMap — 文件管理")
         self.cfg = config.load()
         tags.set_registry(self.cfg)
         self.clip = []        # 剪贴板路径
@@ -369,7 +371,7 @@ class MainWindow(QMainWindow):
         # 图标统一由 main() 在 QApplication 上设置一次（单例 QIcon），
         # 窗口继承应用图标；不要在 __init__ 里再构造第二份 QIcon。
 
-        # ---- 收藏树面板（左，Alt+F 开关）----
+        # ---- 收藏树面板（左，Ctrl+Shift+B 开关）----
         # 文件标签：启动时注入模型（命名标签→颜色数组，色点渲染不变）
         from .fsmodel import set_file_tags
         set_file_tags(tags.colors_map(self.cfg))
@@ -378,6 +380,7 @@ class MainWindow(QMainWindow):
         self.fav_tree.navigate.connect(self.navigate_favorite)
         self.fav_tree.smart_requested.connect(self.smart_open)
         self.fav_tree.tag_requested.connect(self.open_tag)
+        self.fav_tree.link_list_requested.connect(self.open_links_view)
         self.fav_tree.open_file.connect(self._shell_open)
         self.fav_tree.changed.connect(self._rebuild_fav_bar)
         self.fav_tree.changed.connect(self._sync_fav_menu)
@@ -427,7 +430,7 @@ class MainWindow(QMainWindow):
                                   ("F7", "新建", "folder_new", self.new_folder),
                                   ("F8", "删除", "trash", self.delete_selected),
                                   ("F9", "搜索", "search", self.search_here),
-                                  ("Ctrl+H", "单/双栏", "columns", self.toggle_layout)):
+                                  ("F10", "单/双栏", "columns", self.toggle_layout)):
             b = QPushButton(icons.icon(ic), text)
             b.setToolTip(key)
             b.setFlat(True)
@@ -474,7 +477,7 @@ class MainWindow(QMainWindow):
         self._build_actions_toolbar()
         # 延迟到布局装配完成后再按配置显隐子面板：
         # 无 parent 的 setVisible(True) 会把面板变成独立顶层窗口（即启动时闪出的多个空白窗）
-        self.fav_tree.setVisible(self.cfg.get("fav_tree", False))
+        self.fav_tree.setVisible(self.cfg.get("fav_tree", True))
         self.fs_tree.setVisible(self.cfg.get("fs_tree", False))
         self.quick_viewer.setVisible(False)
         QApplication.instance().focusChanged.connect(self._on_focus_changed)
@@ -509,6 +512,19 @@ class MainWindow(QMainWindow):
         self._restore()
         QTimer.singleShot(0, self._sync_dir_watch)  # 初始 tab 加载后挂监听
         self._show_config_warnings()
+        self._maybe_onboarding()
+
+    def _maybe_onboarding(self):
+        """首次启动三技巧提示：不弹模态框，状态栏提示 + 可点的「?」按钮。"""
+        if self.cfg.get("onboarding_seen"):
+            return
+        self.cfg["onboarding_seen"] = True
+        config.save(self.cfg)
+        self.st_label.setText(
+            "首次使用：① 右键文件→标签（或 Alt+T）分组 ② 点左侧标签分区聚合查看 "
+            "③ 文件→新建链接… 收藏网页资源；点右侧 ? 看语法帮助")
+        self.st_label.setToolTip(
+            "tag: 搜索支持中文名与子层级；Ctrl+F 过滤；Ctrl+Shift+B 开关侧栏")
 
     def _show_config_warnings(self):
         """把配置读写/容错告警集中到状态栏，完整内容放 tooltip。"""
@@ -562,7 +578,7 @@ class MainWindow(QMainWindow):
         g.addAction("详细列表", lambda: self.set_view_mode(VIEW_DETAIL))
         g.addAction("大图标", lambda: self.set_view_mode(VIEW_ICONS))
         m_view.addAction("目录树开关", self.toggle_tree)
-        m_view.addAction("收藏树 (Alt+F)", self.toggle_fav_tree)
+        m_view.addAction("收藏树 (Ctrl+Shift+B)", self.toggle_fav_tree)
         m_view.addAction("快速查看 (Ctrl+Q)", self.toggle_quick_viewer)
         m_view.addAction("功能栏", self.toggle_functions_bar)
         m_view.addAction("命令行", self.toggle_command_line)
@@ -589,8 +605,31 @@ class MainWindow(QMainWindow):
         m_tag_fav = m_tools.addMenu("标签与收藏")
         m_tag_fav.addAction("标签与收藏体检…", self.health_check)
         m_tag_fav.addAction("汇总导出…", self.export_summary)
+        m_tag_fav.addAction("从备份导入…", self.import_summary)
         m_tools.addSeparator()
         m_tools.addAction("刷新\tCtrl+R", self.refresh_all)
+
+        m_help = mb.addMenu("帮助")
+        m_help.addAction("快速上手（三个技巧）", self.show_onboarding)
+        m_help.addAction("关于 FileMap", self.show_about)
+
+    def show_onboarding(self):
+        """随时可重看的三技巧提示（首启走状态栏，这里给完整说明）。"""
+        QMessageBox.information(
+            self, "FileMap — 快速上手",
+            "① 命名标签：右键文件 → 标签（或 Alt+T），用 / 表示层级，如 用例/接口；"
+            "点左侧「标签」分区即可聚合查看。\n\n"
+            "② 搜索：F9 打开独立搜索框，支持 *.py、ext:py、tag:用例、size:>10mb；"
+            "Ctrl+F 在面板内快速过滤。\n\n"
+            "③ 链接资源：文件 → 新建链接…，或直接把浏览器地址拖进面板；"
+            "描述随 .url 文件携带，也可在「标签与收藏」里导出备份。")
+
+    def show_about(self):
+        QMessageBox.about(
+            self, "关于 FileMap",
+            "FileMap — 中文双栏文件管理器\n\n"
+            "命名层级标签 · 零扫描聚合视图 · 标准 .url 链接资源\n"
+            "纯本地运行，无网络、无鉴权；配置存于当前用户目录。")
 
     def _sync_fav_menu(self):
         if not hasattr(self, "m_fav_list"):
@@ -736,11 +775,16 @@ class MainWindow(QMainWindow):
             ("Ctrl+C", self.clipboard_copy), ("Ctrl+X", self.clipboard_cut),
             ("Ctrl+V", self.paste_active), ("Ctrl+R", self.refresh_all),
             ("Ctrl+.", self.toggle_hidden), ("Ctrl+T", self.new_tab),
-            ("T", self.popup_tag_menu),
-            ("Ctrl+W", self.close_tab), ("Ctrl+H", self.toggle_layout),
+            # 单键字母让给「输入即搜索」：打标签改组合键 Alt+T；
+            # 工具栏复制/移动按钮改用 Ctrl+D / Ctrl+M（F5/F6 保留给老用户）。
+            ("Alt+T", self.popup_tag_menu),
+            ("Ctrl+D", self.copy_selected), ("Ctrl+M", self.move_selected),
+            ("Ctrl+W", self.close_tab),
             ("Alt+1", lambda: self._focus_pane(0)), ("Alt+2", lambda: self._focus_pane(1)),
-            ("Ctrl+Q", self.toggle_quick_viewer), ("Alt+F", self.toggle_fav_tree),
-            ("Shift+Tab", self._cycle_focus), ("Ctrl+Y", self._focus_filter),
+            ("Ctrl+Q", self.toggle_quick_viewer), ("Ctrl+Shift+B", self.toggle_fav_tree),
+            # Ctrl+F 与全行业「查找」肌肉记忆对齐；Ctrl+Y 保留为「重做」语义
+            ("Shift+Tab", self._cycle_focus), ("Ctrl+F", self._focus_filter),
+            ("Ctrl+Y", self._focus_filter),
             ("F10", self.toggle_layout), ("Ctrl+E", self.same_folder),
             ("Ctrl+U", self.swap_panes),
             ("Ctrl+Tab", lambda: self._cycle_tab(1)),
@@ -805,8 +849,11 @@ class MainWindow(QMainWindow):
         if w.get("maximized"):
             self.showMaximized()
         # 恢复分割条比例（左右栏 / 收藏树-树-面板）
+        # 隐藏的收藏树会存档为 0，这是合法尺寸；旧版要求全部 > 0 会整组丢弃，
+        # 导致隐藏收藏树后中间的目录树/面板比例重启即丢。
         cs = self.cfg.get("split_sizes")
-        if isinstance(cs, list) and len(cs) == 3 and all(isinstance(x, int) and x > 0 for x in cs):
+        if (isinstance(cs, list) and len(cs) == 3 and sum(cs) > 0
+                and all(isinstance(x, int) and x >= 0 for x in cs)):
             try:
                 self.center_split.setSizes(cs)
             except Exception:
@@ -933,6 +980,12 @@ class MainWindow(QMainWindow):
             self._shell_open(entry.path)
 
     def _shell_open(self, path):
+        link = tags.link_by_path(self.cfg, path)
+        if link:
+            import webbrowser
+            webbrowser.open(str(link.get("url") or ""))
+            self.st_label.setText("已在浏览器打开：" + str(link.get("name") or path))
+            return
         try:
             if sys.platform == "win32":
                 os.startfile(path)
@@ -1090,7 +1143,10 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass
         dlg = SearchDialog(root, pane.model.show_hidden, self)
+        dlg.cfg = self.cfg                # tag: 条件读取当前标签定义
         dlg.result_opened.connect(self._reveal)
+        dlg.btn_smart.clicked.connect(
+            lambda: self._save_search_as_smart(dlg))
         # 保活到搜索结束：后台线程可能仍在 emit，提前释放引用会有竞态
         if not hasattr(self, "_search_dialogs"):
             self._search_dialogs = []
@@ -1115,6 +1171,13 @@ class MainWindow(QMainWindow):
                         pane.model.index(r, 0)).row())
                     break
         QTimer.singleShot(300, select)
+
+    def _save_search_as_smart(self, dlg):
+        """把独立搜索框的范围与条件保存为智能文件夹（不打断当前搜索）。"""
+        sf = {"name": dlg.input.text().strip() or "搜索",
+              "scope": dlg.root,
+              "query": dlg.input.text().strip()}
+        self.fav_tree._smart_dialog(prefill=sf)
 
     # ---- 剪贴板（程序内，非系统剪贴板）--------------------------------------
     def clipboard_copy(self):
@@ -1299,22 +1362,29 @@ class MainWindow(QMainWindow):
 
     # ---- 动作工具栏（Actions toolbar）与面板开关 ----------------------------
     def _build_actions_toolbar(self):
+        """高频动作栏：只放每天要点的操作，图标统一走 icons 工厂。
+
+        早期版本用 emoji + 「视图切换」占位，真正高频的复制/移动/打标签
+        反而要进右键菜单；这里把它们提到一级，视图切换留在菜单/面板内。
+        """
         tb = QToolBar("动作")
         tb.setObjectName("actionsBar")
         tb.setMovable(False)
-        for text, tip, fn in (
-                ("📁", "查看/打开选中项", self.on_activate_current),
-                ("📁+", "新建文件夹 (F7)", self.new_folder),
-                ("🗑", "删除到回收站 (F8)", self.delete_selected),
-                ("🔍", "搜索 (F9)", self.search_here),
-                ("⇧", "视图切换", lambda: self.set_view_mode(
-                    VIEW_ICONS if self.cfg.get("view_mode", VIEW_DETAIL) == VIEW_DETAIL
-                    else VIEW_DETAIL)),
-                ("⟳", "刷新 (Ctrl+R)", self.refresh_all)):
-            b = QPushButton(text)
+        for ic, tip, fn in (
+                ("view", "查看/打开选中项 (F3)", self.on_activate_current),
+                ("folder_new", "新建文件夹 (F7)", self.new_folder),
+                ("copy", "复制 (F5 / Ctrl+D)", self.copy_selected),
+                ("move", "移动到对侧 (F6 / Ctrl+M)", self.move_selected),
+                ("tag", "打标签 (Alt+T)", self.popup_tag_menu),
+                ("trash", "删除到回收站 (F8 / Delete)", self.delete_selected),
+                ("search", "搜索 (F9)", self.search_here),
+                ("refresh", "刷新 (Ctrl+R)", self.refresh_all)):
+            b = QPushButton(icons.icon(ic), "")
+            b.setObjectName("act:" + ic)
             b.setFlat(True)
             b.setToolTip(tip)
-            b.setFixedWidth(30)
+            b.setIconSize(QSize(18, 18))
+            b.setFixedWidth(34)
             b.clicked.connect(fn)
             tb.addWidget(b)
         self.addToolBar(tb)
@@ -1357,6 +1427,22 @@ class MainWindow(QMainWindow):
         pane = pane or self.active_pane()
         return [e.path for e in pane.selected_entries()]
 
+    def _tag_action(self, menu, name, text, mapping):
+        """构造一个可勾选标签项：名称后接描述灰字，tooltip 仍是完整说明。"""
+        note = tags.note_for(self.cfg, name)
+        label = text + ("  —  " + note if note else "")
+        color = ((self.cfg.get("tag_defs") or {}).get(name) or {}).get(
+            "color", "#98a0ac")
+        paths = getattr(menu, "_tag_paths", [])
+        act = menu.addAction(icons.color_dot(color), label)
+        act.setObjectName("tag:" + name)
+        act.setCheckable(True)
+        act.setChecked(bool(paths) and all(
+            name in tags.names_for(self.cfg, p) for p in paths))
+        act.setToolTip(tags.note_tooltip(self.cfg, name))
+        mapping[act] = name
+        return act
+
     def _fill_tag_menu(self, menu, prefix, paths, mapping):
         """按 "/" 层级递归填充可勾选标签菜单（与收藏树分组一致的思路）。"""
         defs = self.cfg.get("tag_defs") or {}
@@ -1373,15 +1459,7 @@ class MainWindow(QMainWindow):
                 sub.setIcon(icons.color_dot(color) if full in defs else icons.mac_folder())
                 self._fill_tag_menu(sub, full + "/", paths, mapping)
             else:
-                act = menu.addAction(icons.color_dot(color), rel)
-                # 用 objectName 标识，避免依赖 exec 返回值的 Python 对象身份
-                act.setObjectName("tag:" + name)
-                act.setCheckable(True)
-                act.setChecked(bool(paths) and all(
-                    name in tags.names_for(self.cfg, p) for p in paths))
-                # 打标时就能看到"这个标签是干嘛的"
-                act.setToolTip(tags.note_tooltip(self.cfg, name))
-                mapping[act] = name
+                self._tag_action(menu, name, rel, mapping)
 
     def build_tag_menu(self, pane=None, parent=None):
         """构建文件右键/T 快捷键共用的标签菜单；返回 QMenu（不 exec）。
@@ -1394,6 +1472,16 @@ class MainWindow(QMainWindow):
         menu.setIcon(icons.icon("tag"))
         paths = self._selected_tag_paths(pane)
         mapping = {}
+        # 先挂 paths：_tag_action 要用它计算勾选态
+        menu._tag_paths = paths
+        # 常用标签（按打标次数）提到一级，省去逐层展开；层级区仍完整保留
+        popular = tags.popularity(self.cfg, 5)
+        if popular:
+            top = menu.addMenu("★ 常用")
+            top.setIcon(icons.color_dot("#ffd60a"))
+            for name in popular:
+                self._tag_action(top, name, name, mapping)
+            menu.addSeparator()
         self._fill_tag_menu(menu, "", paths, mapping)
         menu.addSeparator()
         new_act = menu.addAction("新建标签…")
@@ -1401,7 +1489,6 @@ class MainWindow(QMainWindow):
         # QAction→标签名映射挂在菜单对象上，兼容既有测试与外部调用
         menu._tag_map = mapping
         menu._tag_new = new_act
-        menu._tag_paths = paths
         menu.triggered.connect(lambda act: self.handle_tag_menu_action(menu, act))
         return menu
 
@@ -1441,29 +1528,27 @@ class MainWindow(QMainWindow):
         self._commit_tags()
 
     def new_tag_for_paths(self, paths):
-        name, ok = QInputDialog.getText(
-            self, "新建标签", "标签名（可含 /，如 用例/接口）：")
-        name = tags.clean_name(name) if ok else ""
+        """新建标签：层级补全 + 父级下拉 + 描述一次填完，随后挂到选中文件。"""
+        from .dialogs import TagCreateDialog
+        dlg = TagCreateDialog(self.cfg, self)
+        if not dlg.exec():
+            return None
+        values = dlg.values()
+        name = values["name"]
         if not name:
-            return
+            return None
         if name not in (self.cfg.get("tag_defs") or {}):
             tags.create_tag(self.cfg, name)
+            if values["note"]:
+                tags.set_note(self.cfg, name, values["note"])
         for p in paths:
             tags.add(self.cfg, p, name)
         self._commit_tags()
+        return name
 
     def edit_tag_note(self, name):
-        """标签描述编辑（多行输入）；更新日期随描述一起落盘。"""
-        if name not in (self.cfg.get("tag_defs") or {}):
-            return False
-        text, ok = QInputDialog.getMultiLineText(
-            self, "编辑标签描述", "标签「%s」的描述：" % name,
-            tags.note_for(self.cfg, name))
-        if not ok:
-            return False
-        tags.set_note(self.cfg, name, text)
-        self._commit_tags()
-        return True
+        """描述编辑统一走标签属性对话框（改名/改色/描述/删除同屏）。"""
+        return self.manage_tag_dialog(name)
 
     def new_link(self):
         """文件菜单：新建链接（标准 .url 文件 + link_notes 描述）。"""
@@ -1480,34 +1565,113 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "新建链接", "URL 不完整，请包含协议（如 https://）。")
             return None
         path = self.create_link_file(values["name"], values["url"],
-                                     values["note"], values["directory"],
+                                     values["note"], values.get("directory"),
                                      values["tags"])
         if path:
-            keep_going = bool(values.get("keep_going"))
-            if not keep_going:
-                self.active_pane().navigate(os.path.dirname(path))
-            self.st_label.setText("已创建链接：%s%s" % (
-                os.path.basename(path), "（停留原目录）" if keep_going else ""))
+            self.st_label.setText("已创建虚拟链接：%s（仅存配置，无实际文件）"
+                                  % values["name"])
         return path
 
     def create_link_file(self, name, url, note="", directory=None, tag_names=None):
-        """纯逻辑入口：写 .url、登记描述、挂标签、落盘并刷新视图。"""
-        path = tags.save_link(self.cfg, name, url, note, directory=directory)
-        self.cfg["links_dir"] = os.path.dirname(path)
-        for tag_name in (tag_names or []):
-            clean = tags.clean_name(tag_name)
-            if not clean:
-                continue
-            if clean not in (self.cfg.get("tag_defs") or {}):
-                tags.create_tag(self.cfg, clean)
-            tags.add(self.cfg, path, clean)
+        """纯逻辑入口：只在配置里建虚拟链接、挂标签、落盘并刷新视图。
+
+        磁盘上不会生成任何 .url 文件；图标由界面按虚拟链接类型渲染。
+        """
+        path = tags.add_link(self.cfg, name, url, note, tag_names or ())
         self._commit_tags()
+        self._rebuild_link_view()
         return path
+
+    def create_link_from_drop(self, url, directory=None):
+        """浏览器拖入网页链接：直接建虚拟链接，不落任何文件。"""
+        from urllib.parse import urlparse
+        host = urlparse(url).netloc or "网页"
+        name = host.replace("www.", "") or "网页"
+        path = self.create_link_file(name, url, "", directory=directory)
+        if path:
+            self.st_label.setText("已从拖放创建虚拟链接：%s（无实际文件）" % name)
+        return path
+
+    def copy_link_url(self, path=None):
+        """复制 .url 的真实 URL 到系统剪贴板（不打开文件）。"""
+        from PySide6.QtGui import QGuiApplication
+        e = self.active_pane().current_entry()
+        path = path or (e.path if e else "")
+        if not path:
+            return ""
+        link = tags.link_by_path(self.cfg, path)
+        url = str((link or {}).get("url") or "")
+        if not url:
+            url, _note = tags.read_link_file(path)
+        if url:
+            QGuiApplication.clipboard().setText(url)
+            self.st_label.setText("已复制链接地址：" + url)
+        return url
 
     def open_tag(self, name):
         """点击收藏树标签：当前面板聚合展示全部命中项（零目录扫描）。"""
         self.active_pane().show_tag(name, self.cfg)
         self.st_label.setText("虚拟视图：标签聚合 %s（Esc 返回原目录）" % name)
+
+    def open_links_view(self):
+        """点击「链接」分区：活动面板展示全部虚拟链接。"""
+        self.active_pane().show_links(self.cfg)
+        self.st_label.setText("虚拟视图：全部链接（仅存配置，磁盘无实际文件；Esc 返回）")
+
+    def _rebuild_link_view(self):
+        """链接配置变更后同步收藏树与正在显示的虚拟视图。"""
+        fav = getattr(self, "fav_tree", None)
+        if fav is not None:
+            fav.reload()
+        for pt in self.panes:
+            for i in range(pt.count()):
+                pane = pt.widget(i)
+                mode = getattr(pane, "_result_mode", "")
+                if mode == "links":
+                    pane.show_links(self.cfg)
+                elif mode == "tag":
+                    self._refresh_tag_view()
+
+    def edit_link_dialog(self, path):
+        """编辑虚拟链接：名称 / URL / 描述 / 标签，全部只改配置。"""
+        from .dialogs import NewLinkDialog
+        link = tags.link_by_path(self.cfg, path)
+        if not link:
+            return False
+        dlg = NewLinkDialog(self, self.cfg, link)
+        if not dlg.exec():
+            return False
+        values = dlg.values()
+        if not values["name"] or not values["url"]:
+            QMessageBox.warning(self, "编辑链接", "名称和 URL 不能为空。")
+            return False
+        before = set(tags.names_for(self.cfg, path))
+        after = set(values["tags"])
+        tags.update_link(self.cfg, path, values["name"], values["url"], values["note"])
+        for name in before - after:
+            tags.toggle(self.cfg, path, name)
+        for name in after - before:
+            tags.toggle(self.cfg, path, name)
+        self._commit_tags()
+        self._rebuild_link_view()
+        self.st_label.setText("已更新虚拟链接：%s" % values["name"])
+        return True
+
+    def delete_virtual_link(self, path):
+        """删除虚拟链接：只摘配置项与标签记录，不碰磁盘。"""
+        link = tags.link_by_path(self.cfg, path)
+        if not link:
+            return False
+        if QMessageBox.question(
+                self, "删除虚拟链接",
+                "删除「%s」？\n只移除配置记录，不会删除任何磁盘文件。"
+                % link.get("name", "")) != QMessageBox.Yes:
+            return False
+        tags.remove_link(self.cfg, path)
+        self._commit_tags()
+        self._rebuild_link_view()
+        self.st_label.setText("已删除虚拟链接：%s（磁盘文件未受影响）" % link.get("name"))
+        return True
 
     def _refresh_tag_view(self):
         """标签配置变更后，重算所有正在显示的聚合视图。"""
@@ -1603,12 +1767,12 @@ class MainWindow(QMainWindow):
         try:
             os.makedirs(directory, exist_ok=True)
             if v.get("markdown"):
-                p = os.path.join(directory, "commander汇总_%s.md" % stamp)
+                p = os.path.join(directory, "filemap汇总_%s.md" % stamp)
                 with open(p, "w", encoding="utf-8", newline="") as fh:
                     fh.write(maintenance.export_markdown(self.cfg))
                 written.append(p)
             if v.get("json"):
-                p = os.path.join(directory, "commander汇总_%s.json" % stamp)
+                p = os.path.join(directory, "filemap汇总_%s.json" % stamp)
                 with open(p, "w", encoding="utf-8", newline="") as fh:
                     fh.write(maintenance.export_json(self.cfg))
                 written.append(p)
@@ -1618,6 +1782,36 @@ class MainWindow(QMainWindow):
         self.st_label.setText("已导出 %d 份：%s" % (
             len(written), "、".join(os.path.basename(p) for p in written)))
         return written
+
+    def import_summary(self, path=None, mode="merge"):
+        """从 JSON 备份恢复标签/收藏/链接描述，合并或整体替换。"""
+        from . import maintenance
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择 filemap 备份", tags.links_dir(self.cfg),
+                "JSON 备份 (*.json);;所有文件 (*)")
+        if not path:
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "导入失败", "备份文件无法读取：%s" % e)
+            return []
+        applied = maintenance.import_snapshot(self.cfg, data, mode)
+        if not applied:
+            QMessageBox.warning(self, "导入失败", "文件不是 filemap 备份快照。")
+            return []
+        tags.set_registry(self.cfg)
+        from .fsmodel import set_file_tags
+        set_file_tags(tags.colors_map(self.cfg))
+        config.save(self.cfg)
+        self._commit_tags()
+        self._rebuild_fav_bar()
+        self._sync_fav_menu()
+        self.st_label.setText("已从备份导入 %d 类数据：%s"
+                              % (len(applied), "、".join(applied)))
+        return applied
 
     def _on_paths_moved(self, old, new):
         """文件操作管道钩子：移动/改名后同步标签路径，删除(new=None)则摘除。"""
@@ -1712,7 +1906,7 @@ class MainWindow(QMainWindow):
         from PySide6.QtGui import QCursor
         m = QMenu(self)
         m.addAction("水平 / 垂直排列", self.toggle_orientation)
-        m.addAction("单 / 双栏 (Ctrl+H / F10)", self.toggle_layout)
+        m.addAction("单 / 双栏 (F10)", self.toggle_layout)
         m.addSeparator()
         m.addAction("对侧打开同一目录 (Ctrl+E)", self.same_folder)
         m.addAction("交换两侧目录 (Ctrl+U)", self.swap_panes)
@@ -2018,9 +2212,9 @@ _WM_REFRESH_ICON = 0x8000 + 0x31
 
 
 def _activate_existing_window():
-    """唤起已运行的 Commander 主窗口到前台，并请求其重设图标。"""
+    """唤起已运行的 FileMap 主窗口到前台，并请求其重设图标。"""
     import ctypes
-    title = "Commander — 文件管理"
+    title = "FileMap — 文件管理"
     hwnd = ctypes.windll.user32.FindWindowW(None, title)
     if not hwnd:
         return False
@@ -2040,7 +2234,7 @@ def _try_single_instance():
         return True
     import ctypes
     ERROR_ALREADY_EXISTS = 183
-    ctypes.windll.kernel32.CreateMutexW(None, False, "DeskTools_Commander_SingleInstance")
+    ctypes.windll.kernel32.CreateMutexW(None, False, "DeskTools_FileMap_SingleInstance")
     if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
         _activate_existing_window()
         return False
@@ -2063,19 +2257,19 @@ def _register_app_identity():
         except Exception:
             pass
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            "cobyg.desktools.commander.v3")
+            "cobyg.desktools.filemap.v1")
     except Exception:
         pass
 
 
 def main():
-    # 尽早注册：早于 QApplication / 任何窗口创建，更理想是在 commander.pyw
+    # 尽早注册：早于 QApplication / 任何窗口创建，更理想是在 FileMap.pyw
     # 入口最顶部（那里已调用 _early_app_identity），此处为 -m/直接运行的兜底。
     _register_app_identity()
     if not _try_single_instance():
         sys.exit(0)
     app = QApplication(sys.argv)
-    app.setApplicationName("commander")
+    app.setApplicationName("filemap")
     # 主题由 MainWindow._restore() 按配置统一应用一次：避免启动阶段重复
     # setStyleSheet（约 32ms/次），light 用户也不会先闪一帧 dark。
     # 图标只在 app 上设置一次（单例 QIcon），窗口继承应用图标；不要在

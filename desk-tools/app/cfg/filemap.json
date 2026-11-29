@@ -24,7 +24,7 @@
           "lock_root": ""
         },
         {
-          "path": "C:\\Users\\cobyg\\Desktop",
+          "path": "C:\\Users\\cobyg\\Documents",
           "title": "",
           "color": "#3b82f6",
           "lock": "",
@@ -42,7 +42,7 @@
           "lock_root": ""
         },
         {
-          "path": "C:\\Users\\cobyg",
+          "path": "C:\\Users\\cobyg\\Desktop",
           "title": "",
           "color": "",
           "lock": "",
@@ -51,20 +51,22 @@
       ]
     }
   ],
-  "active_pane": 1,
+  "active_pane": 0,
   "show_hidden": false,
   "single_pane": false,
   "window": {
-    "w": 1536,
-    "h": 890,
+    "w": 1920,
+    "h": 1009,
     "maximized": true
   },
   "links_dir": "C:\\Users\\cobyg\\Links",
+  "links": [],
   "link_notes": {},
+  "onboarding_seen": true,
+  "fav_tree": true,
   "view_mode": "detail",
   "theme": "dark",
   "fs_tree": false,
-  "fav_tree": true,
   "file_tags": {
     "c:\\users\\cobyg\\desktop\\tools\\tools——bak\\explorer_tool.py": [
       {
@@ -80,14 +82,14 @@
     ]
   },
   "split_sizes": [
-    180,
+    240,
     0,
-    1355
+    1679
   ],
   "pane_sizes": [
-    633,
+    745,
     44,
-    676
+    888
   ],
   "smart_folders": [
     {
@@ -106,6 +108,16 @@
     "pytest1": {
       "color": "#ff9f0a",
       "created": "2026-11-27",
+      "note": ""
+    },
+    "py工具/gj1": {
+      "color": "#ffd60a",
+      "created": "2026-11-28",
+      "note": ""
+    },
+    "py工具/gj1/gj2": {
+      "color": "#34c759",
+      "created": "2026-11-28",
       "note": ""
     }
   },

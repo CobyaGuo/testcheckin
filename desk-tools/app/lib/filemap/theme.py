@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""commander 视觉主题：与 command_panel.py 同套暗色配色 + 浅色（米灰）主题。
+"""FileMap 视觉主题：与 command_panel.py 同套暗色配色 + 浅色（米灰）主题。
 
 配色：底 #1c1f27 / 面板 #1e222c / 卡片 #242836 / 边框 #2c3040 /
 主色 #3b82f6 / 成功 #34d399 / 失败 #f87171 / 警示 #fbbf24。

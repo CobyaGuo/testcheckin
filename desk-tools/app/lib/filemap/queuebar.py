@@ -112,6 +112,7 @@ class FavoritesTree(QWidget):
     changed = Signal()
     smart_requested = Signal(dict)   # 双击智能文件夹→主窗口在活动面板打开
     tag_requested = Signal(str)      # 单击标签→活动面板聚合展示
+    link_list_requested = Signal()   # 单击「链接」分区→活动面板展示全部虚拟链接
     open_file = Signal(str)          # 双击收藏的文件→系统默认程序打开
 
     def __init__(self, cfg, parent=None):
@@ -176,6 +177,8 @@ class FavoritesTree(QWidget):
                     c.setExpanded(key in self._expanded_keys)
                 elif key == "root:tags":
                     c.setExpanded(bool(self.cfg.get("tag_defs")))
+                elif key == "root:links":
+                    c.setExpanded(True)
                 elif (key.startswith("fav:") or key.startswith("set:")
                       or key in ("root:common", "root:smart", "root:sets")):
                     c.setExpanded(True)
@@ -215,8 +218,20 @@ class FavoritesTree(QWidget):
             sit.setIcon(0, _ic("search"))
             sit.setData(0, Qt.UserRole, ("smart", sf))
             sit.setToolTip(0, f"范围：{sf.get('scope','')}\n条件：{sf.get('query','')}")
-        # 标签分区：一次 exists 遍历算完全部计数，再分发到各节点
+        # 虚拟链接分区：只遍历配置里的 links，零文件扫描
         from . import tags as _tags
+        lroot = QTreeWidgetItem(self.tree, [" 链接"])
+        lroot.setIcon(0, _ic("globe"))
+        lroot.setFlags(Qt.ItemIsEnabled)
+        lroot.setData(0, _KEY_ROLE, "root:links")
+        for lk in _tags.links(self.cfg):
+            path = str(lk.get("path") or "")
+            lit = QTreeWidgetItem(lroot, [" " + str(lk.get("name") or "链接")])
+            lit.setIcon(0, _ic("globe"))
+            lit.setData(0, Qt.UserRole, ("link", path))
+            lit.setData(0, _KEY_ROLE, "link:" + path)
+            lit.setToolTip(0, _tags.link_node_tooltip(self.cfg, lk))
+        # 标签分区：一次 exists 遍历算完全部计数，再分发到各节点
         stats = _tags.build_tag_stats(self.cfg)
         troot = QTreeWidgetItem(self.tree, [" 标签"])
         troot.setIcon(0, _ic("tag"))
@@ -233,6 +248,9 @@ class FavoritesTree(QWidget):
             return
         if isinstance(data, tuple) and data[0] == "tag":
             self.tag_requested.emit(data[1])
+            return
+        if isinstance(data, tuple) and data[0] == "link":
+            self.open_file.emit(data[1])   # main._shell_open 识别虚拟链接→浏览器
             return
         if data:
             if os.path.isdir(data):
@@ -389,6 +407,54 @@ class FavoritesTree(QWidget):
         for key, action in acts.items():
             action.setObjectName("tagact:" + key)
         return m, acts
+
+    def build_link_root_menu(self):
+        """「链接」分区根节点右键：新建虚拟链接 / 查看全部。"""
+        m = QMenu(self)
+        acts = {"new": m.addAction("新建虚拟链接…"),
+                "list": m.addAction("查看全部链接")}
+        acts["new"].setObjectName("linkrootact:new")
+        acts["list"].setObjectName("linkrootact:list")
+        return m, acts
+
+    def handle_link_root_action(self, act, acts):
+        if act is None:
+            return
+        key = (act.objectName() or "")[len("linkrootact:"):] \
+            if (act.objectName() or "").startswith("linkrootact:") else ""
+        key = key or next((k for k, a in acts.items() if a is act), "")
+        main = self.window()
+        if key == "new" and hasattr(main, "new_link"):
+            main.new_link()
+        elif key == "list" and hasattr(main, "open_links_view"):
+            main.open_links_view()
+
+    def build_link_menu(self, path):
+        """虚拟链接节点右键：打开 / 编辑 / 复制链接地址 / 删除。"""
+        m = QMenu(self)
+        acts = {"open": m.addAction("在浏览器打开"),
+                "edit": m.addAction("编辑链接…"),
+                "copy": m.addAction("复制链接地址"),
+                "delete": m.addAction("删除虚拟链接")}
+        for key, action in acts.items():
+            action.setObjectName("linkact:" + key)
+        return m, acts
+
+    def handle_link_action(self, act, acts, path):
+        if act is None:
+            return
+        key = (act.objectName() or "")[len("linkact:"):] \
+            if (act.objectName() or "").startswith("linkact:") else ""
+        key = key or next((k for k, a in acts.items() if a is act), "")
+        main = self.window()
+        if key == "open":
+            main._shell_open(path)
+        elif key == "edit":
+            main.edit_link_dialog(path)
+        elif key == "copy":
+            main.copy_link_url(path)
+        elif key == "delete":
+            main.delete_virtual_link(path)
 
     def build_tag_root_menu(self):
         """「标签」分区根节点右键：新建标签（不再是通用收藏菜单）。"""
@@ -796,6 +862,18 @@ class FavoritesTree(QWidget):
             if key == "root:smart":
                 menu = QMenu(self)
                 self._smart_menu(menu, None)
+                return
+            if key == "root:links":
+                menu, acts = self.build_link_root_menu()
+                menu.triggered.connect(
+                    lambda act: self.handle_link_root_action(act, acts))
+                menu.exec(self.tree.mapToGlobal(pos))
+                return
+            if isinstance(data, tuple) and data[0] == "link":
+                menu, acts = self.build_link_menu(data[1])
+                menu.triggered.connect(
+                    lambda act: self.handle_link_action(act, acts, data[1]))
+                menu.exec(self.tree.mapToGlobal(pos))
                 return
             if key == "root:tags":
                 menu, acts = self.build_tag_root_menu()

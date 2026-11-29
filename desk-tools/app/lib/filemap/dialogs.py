@@ -3,10 +3,10 @@
 import os
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
-                               QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                               QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
-                               QVBoxLayout)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QCompleter, QDialog, QFileDialog,
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
+                               QSpinBox, QVBoxLayout)
 
 from .operations import Md5Task
 from PySide6.QtCore import QThreadPool
@@ -128,6 +128,70 @@ class BatchRenameDialog(QDialog):
         self.accept()
 
 
+class TagCreateDialog(QDialog):
+    """新建标签：名称带层级补全 + 父级下拉 + 描述，一次填完。
+
+    旧版是裸 QInputDialog，用户不知道已有父标签，容易打成不同层级；
+    这里把已有标签作为补全源与父级候选，输入时即时提示将挂到哪一层。
+    """
+
+    def __init__(self, cfg, parent=None, initial=""):
+        super().__init__(parent)
+        self.setWindowTitle("新建标签")
+        self.resize(420, 240)
+
+        from . import tags as _tags
+        names = _tags.name_suggestions(cfg)
+        self.name_edit = QLineEdit(initial, self)
+        self.name_edit.setPlaceholderText("例如：用例/接口（用 / 表示层级）")
+        cmpl = QCompleter(names, self)
+        cmpl.setCaseSensitivity(Qt.CaseInsensitive)
+        cmpl.setCompletionMode(QCompleter.PopupCompletion)
+        self.name_edit.setCompleter(cmpl)
+
+        self.parent_combo = QComboBox(self)
+        self.parent_combo.addItem("（顶层）", "")
+        for n in _tags.parent_suggestions(cfg):
+            if n:
+                self.parent_combo.addItem(n, n)
+        self.note_edit = QPlainTextEdit(self)
+        self.note_edit.setMaximumHeight(72)
+        self.note_edit.setPlaceholderText("这个标签的用途说明（可选）")
+
+        b_ok = QPushButton("创建", self)
+        b_ok.setObjectName("accent")
+        b_ok.clicked.connect(self.accept)
+        b_cancel = QPushButton("取消", self)
+        b_cancel.clicked.connect(self.reject)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(b_cancel)
+        row.addWidget(b_ok)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(7)
+        v.addWidget(QLabel("标签名（可含 /，输入时自动补全已有标签）："))
+        v.addWidget(self.name_edit)
+        v.addWidget(QLabel("挂到哪个父标签下（选择后自动补齐前缀）："))
+        v.addWidget(self.parent_combo)
+        v.addWidget(QLabel("描述："))
+        v.addWidget(self.note_edit)
+        v.addLayout(row)
+
+    def values(self):
+        from . import tags as _tags
+        name = _tags.clean_name(self.name_edit.text())
+        parent = self.parent_combo.currentData() or ""
+        if name and parent:
+            # 输入的是完整路径时不重复补前缀
+            if name != parent and not name.startswith(parent + "/"):
+                name = parent + "/" + name
+            elif name == parent:
+                name = ""
+        return {"name": name, "note": self.note_edit.toPlainText().strip()}
+
+
 class TagManagerDialog(QDialog):
     """管理命名标签：改名（含子层级）/ 改色 / 描述 / 删除（不动文件）。"""
 
@@ -179,17 +243,18 @@ class TagManagerDialog(QDialog):
 
 
 class NewLinkDialog(QDialog):
-    """新建链接文件：名称 + URL + 描述 + 挂载标签（可选/可新建）。
+    """新建/编辑虚拟链接：名称 + URL + 描述 + 挂载标签。
 
-    只收集输入，不写盘；主窗口校验后用 tags.save_link() 生成标准 .url，
-    保证离屏测试既能直接测数据层，也能测到对话框组装出的值。
+    只收集输入，不写盘；主窗口校验后用 tags.add_link() 只写配置，
+    磁盘上不会产生任何 .url 文件。传入 link 即为编辑模式。
     """
 
-    def __init__(self, parent, cfg):
+    def __init__(self, parent, cfg, link=None):
         super().__init__(parent)
         self.cfg = cfg
-        self.setWindowTitle("新建链接…")
-        self.resize(500, 460)
+        self.link = link
+        self.setWindowTitle("编辑链接…" if link else "新建虚拟链接…")
+        self.resize(500, 430)
 
         from . import tags as _tags
         self.name_edit = QLineEdit(self)
@@ -198,8 +263,12 @@ class NewLinkDialog(QDialog):
         self.url_edit.setPlaceholderText("https://… 或 file:///…")
         self.note_edit = QPlainTextEdit(self)
         self.note_edit.setMaximumHeight(80)
-        self.note_edit.setPlaceholderText("这条链接的用途说明（存于 link_notes）")
+        self.note_edit.setPlaceholderText("这条链接的用途说明（只存在配置里）")
         self.dir_edit = QLineEdit(_tags.links_dir(cfg), self)
+        if link:
+            self.name_edit.setText(str(link.get("name") or ""))
+            self.url_edit.setText(str(link.get("url") or ""))
+            self.note_edit.setPlainText(str(link.get("note") or ""))
 
         b_browse = QPushButton("浏览…", self)
         b_browse.clicked.connect(self._browse_dir)
@@ -208,15 +277,16 @@ class NewLinkDialog(QDialog):
         dir_row.addWidget(b_browse)
 
         self.tag_list = QListWidget(self)
+        checked_names = set(_tags.names_for(cfg, link.get("path"))) if link else set()
         for name in sorted((cfg.get("tag_defs") or {})):
-            self._add_tag_item(name)
+            self._add_tag_item(name, name in checked_names)
         b_new_tag = QPushButton("新建标签…", self)
         b_new_tag.clicked.connect(self._new_tag)
         tag_row = QHBoxLayout()
         tag_row.addWidget(b_new_tag)
         tag_row.addStretch(1)
 
-        b_ok = QPushButton("创建链接", self)
+        b_ok = QPushButton("保存修改" if link else "创建虚拟链接", self)
         b_ok.setObjectName("accent")
         b_ok.clicked.connect(self.accept)
         b_cancel = QPushButton("取消", self)
@@ -238,7 +308,11 @@ class NewLinkDialog(QDialog):
         form.addWidget(self.url_edit)
         form.addWidget(QLabel("描述："))
         form.addWidget(self.note_edit)
-        form.addWidget(QLabel("保存位置："))
+        self.dir_label = QLabel("保存位置：")
+        self.dir_label.setVisible(False)   # 虚拟链接不落文件，保留控件兼容测试
+        dir_row.itemAt(1).widget().setVisible(False)
+        self.dir_edit.setVisible(False)
+        form.addWidget(self.dir_label)
         form.addLayout(dir_row)
         form.addWidget(QLabel("挂载标签（勾选已有，或新建）："))
         form.addWidget(self.tag_list, 1)

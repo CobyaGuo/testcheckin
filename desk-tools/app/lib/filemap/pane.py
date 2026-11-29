@@ -25,8 +25,8 @@ from .fsmodel import (COL_NAME, COL_SIZE, COL_TYPE, COL_MTIME, Entry, FsModel,
 VIEW_DETAIL, VIEW_ICONS = "detail", "icons"
 
 # 内部拖放专用 MIME：外部程序（聊天窗口/资源管理器）只认 text/uri-list，
-# 内部则靠这个自定义类型区分「从 commander 拖出」与「从外部拖入」。
-_DRAG_MIME = "application/x-commander-paths"
+# 内部则靠这个自定义类型区分「从 filemap 拖出」与「从外部拖入」。
+_DRAG_MIME = "application/x-filemap-paths"
 
 
 def drag_mime_data(paths):
@@ -60,6 +60,22 @@ def paths_from_mime(md):
         if paths and all(os.path.exists(p) for p in paths):
             return paths
     return []
+
+
+def url_from_mime(md):
+    """从浏览器拖来的链接里提取 http(s) URL；本地文件不误判。"""
+    if md is None:
+        return ""
+    for u in (md.urls() if md.hasUrls() else []):
+        url = u.toString().strip()
+        if url.lower().startswith(("http://", "https://", "ftp://")):
+            return url
+    if md.hasText():
+        text = md.text().strip()
+        if text.lower().startswith(("http://", "https://", "ftp://")) \
+                and "\n" not in text:
+            return text
+    return ""
 
 
 def entry_from_index(view, index):
@@ -139,21 +155,28 @@ class _FileDragViewMixin:
                          if internal else Qt.CopyAction)
         ev.accept()
 
+    @staticmethod
+    def _drag_web_url(ev):
+        return url_from_mime(ev.mimeData()) if not paths_from_mime(ev.mimeData()) else ""
+
     def dragEnterEvent(self, ev):
-        if self._drag_can_drop(ev):
+        if self._drag_can_drop(ev) or self._drag_web_url(ev):
             self._drag_accept_event(ev)
         else:
             ev.ignore()
 
     def dragMoveEvent(self, ev):
-        if self._drag_can_drop(ev):
+        if self._drag_can_drop(ev) or self._drag_web_url(ev):
             self._drag_accept_event(ev)
         else:
             ev.ignore()
 
     def dropEvent(self, ev):
-        paths = paths_from_mime(ev.mimeData())
-        if not self._drag_can_drop(ev):
+        md = ev.mimeData()
+        paths = paths_from_mime(md)
+        # 浏览器拖来的网页链接：不在本地路径管道里，单独走 .url 创建
+        web_url = "" if paths else url_from_mime(md)
+        if not self._drag_can_drop(ev) and not web_url:
             ev.ignore()
             return
         pos = ev.position() if hasattr(ev, "position") else ev.pos()
@@ -168,7 +191,13 @@ class _FileDragViewMixin:
         if not target or not os.path.isdir(target):
             ev.ignore()
             return
-        internal = ev.mimeData().hasFormat(_DRAG_MIME)
+        if web_url:
+            main = getattr(self._drag_pane, "main", None)
+            if main is not None and hasattr(main, "create_link_from_drop"):
+                main.create_link_from_drop(web_url, target)
+            ev.acceptProposedAction()
+            return
+        internal = md.hasFormat(_DRAG_MIME)
         ctrl = self._drag_modifiers(ev) & Qt.ControlModifier
         mode = "copy" if (not internal or ctrl) else "move"
         self._drag_pane.main.drop_paths(paths, target, mode)
@@ -200,8 +229,9 @@ class _ResultItemModel(QStandardItemModel):
         keys = {
             0: lambda e: (not e.is_dir, e.name.lower()),
             1: lambda e: (os.path.dirname(e.path).lower(), e.name.lower()),
-            2: lambda e: (e.is_dir, e.size, e.name.lower()),
-            3: lambda e: (e.mtime, e.name.lower()),
+            2: lambda e: (os.path.basename(e.path).lower(), e.name.lower()),
+            3: lambda e: (e.is_dir, e.size, e.name.lower()),
+            4: lambda e: (e.mtime, e.name.lower()),
         }
         key = keys.get(column, keys[3])
         data_rows.sort(key=lambda pair: key(pair[0]),
@@ -584,6 +614,9 @@ class FilePane(QWidget):
         from . import icons as _icons
         self.addr_bar.addWidget(abar_btn(_icons.icon("rename"), "编辑路径 (Alt+G)", self._edit_path))
         self.addr_bar.addWidget(abar_btn(_icons.icon("folder_new"), "浏览文件夹…", self._browse_path))
+        self.addr_bar.addWidget(abar_btn(_icons.icon("explorer"),
+                                         "用系统文件管理器打开当前目录",
+                                         self.open_in_system_folder))
         self.addr_bar.addWidget(abar_btn(_icons.icon("copy"), "复制完整路径 (Ctrl+Alt+I)", self._copy_path))
         self.addr_bar.addWidget(abar_btn(_icons.icon("up"), "上级目录", self.go_up))
         # 虚拟视图专用的返回动作：只在搜索/标签聚合态显示
@@ -688,10 +721,11 @@ class FilePane(QWidget):
         self.table.installEventFilter(self)
         self.icons.installEventFilter(self)
 
-        # 智能文件夹/标签聚合结果视图（页 2）：四列，大小与修改时间可直接比对新旧
-        self.results_model = _ResultItemModel(0, 4, self)
+        # 智能文件夹/标签聚合结果视图（页 2）：五列，标签列直接显示命中标签，
+        # 大小与修改时间可直接比对新旧
+        self.results_model = _ResultItemModel(0, 5, self)
         self.results_model.setHorizontalHeaderLabels(
-            ["文件名", "所在目录", "大小", "修改时间"])
+            ["文件名", "所在目录", "标签", "大小", "修改时间"])
         self.results_list = _SmartResultView()
         self.results_list.init_drag_view(self, accept_drop=False)
         self.results_list.setModel(self.results_model)
@@ -703,7 +737,7 @@ class FilePane(QWidget):
         self.results_list.verticalHeader().setDefaultSectionSize(22)
         rh = self.results_list.horizontalHeader()
         rh.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in ((1, 260), (2, 84), (3, 140)):
+        for col, width in ((1, 240), (2, 130), (3, 84), (4, 140)):
             rh.setSectionResizeMode(col, QHeaderView.Interactive)
             rh.resizeSection(col, width)
         rh.setStretchLastSection(False)
@@ -817,6 +851,24 @@ class FilePane(QWidget):
 
     def _copy_path(self):
         QGuiApplication.clipboard().setText(self.model.path)
+
+    def open_in_system_folder(self):
+        """地址栏快捷按钮：用系统文件管理器（资源管理器）打开当前目录。"""
+        path = self.model.path or ""
+        if not path or not os.path.isdir(path):
+            return ""
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                from subprocess import Popen
+                Popen(["open", path])
+            else:
+                from subprocess import Popen
+                Popen(["xdg-open", path])
+        except OSError:
+            return ""
+        return path
 
     # ---- 视图模式 --------------------------------------------------------
     def set_view_mode(self, mode):
@@ -1168,6 +1220,9 @@ class FilePane(QWidget):
             a_copy_name.triggered.connect(lambda: QGuiApplication.clipboard().setText(e.name))
             a_copy_path = menu.addAction("复制完整路径")
             a_copy_path.triggered.connect(lambda: QGuiApplication.clipboard().setText(e.path))
+            if e.ext.lower() == "url" and getattr(self, "main", None):
+                a_link = menu.addAction("复制链接地址")
+                a_link.triggered.connect(lambda: self.main.copy_link_url(e.path))
             a_rename = menu.addAction("重命名 (F2)")
             a_rename.triggered.connect(self.main.rename_selected)
             a_batch = menu.addAction("批量重命名…")
@@ -1231,29 +1286,33 @@ class FilePane(QWidget):
         if ghost:
             loc_text = "%s — %s" % (_tags.GHOST_TEXT, loc_text)
         loc = QStandardItem(loc_text)
+        cfg = getattr(getattr(self, "main", None), "cfg", None) or {}
+        tag_names = _tags.names_for(cfg, e.path)
+        tag_cell = QStandardItem("  ".join(tag_names))
         size = QStandardItem("—" if ghost else ("" if e.is_dir else _fmt_size(e.size)))
         mtime = QStandardItem("—" if ghost else e.mtime_text())
         size.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         size.setToolTip("已失效" if ghost else "%d 字节" % e.size)
         mtime.setToolTip("已失效" if ghost else (e.mtime_text() or "未知"))
-        if getattr(self, "_result_mode", "") == "tag":
-            # 聚合视图：完整路径 + 全部标签及各自描述 + 链接描述（link_notes）
-            cfg = getattr(getattr(self, "main", None), "cfg", None) or {}
+        if getattr(self, "_result_mode", "") in ("tag", "links"):
+            # 聚合/链接视图：完整路径 + 全部标签及各自描述 + 链接描述
             tip = _tags.file_tooltip(cfg, e.path, ghost=ghost)
         else:
             tip = e.path + (("\n" + _tags.GHOST_TEXT) if ghost else "")
         it.setToolTip(tip)
         loc.setToolTip(tip)
+        tag_cell.setToolTip(_tags.file_tooltip(cfg, e.path, ghost=ghost)
+                            if tag_names else "无标签")
         if ghost:
             light = QApplication.instance() is not None and \
                 QApplication.instance().property("theme") == "light"
             gray = QColor("#8d94a0" if light else "#7b8496")
-            for cell in (it, loc, size, mtime):
+            for cell in (it, loc, tag_cell, size, mtime):
                 cell.setForeground(gray)
-        root.appendRow([it, loc, size, mtime])
+        root.appendRow([it, loc, tag_cell, size, mtime])
 
-    def sort_results(self, column=3, order=Qt.DescendingOrder):
-        """表头指示与模型排序同步；默认列 3（修改时间）倒序，最新在前。"""
+    def sort_results(self, column=4, order=Qt.DescendingOrder):
+        """表头指示与模型排序同步；默认列 4（修改时间）倒序，最新在前。"""
         header = self.results_list.horizontalHeader()
         header.blockSignals(True)
         header.setSortIndicator(column, order)
@@ -1261,10 +1320,10 @@ class FilePane(QWidget):
         self.results_model.sort(column, order)
 
     def _placeholder_row(self, text):
-        """提示行：占满四列，无 Entry 数据，排序时永远沉底。"""
+        """提示行：占满五列，无 Entry 数据，排序时永远沉底。"""
         tip = QStandardItem(text)
         tip.setFlags(Qt.NoItemFlags)
-        return [tip] + [QStandardItem("") for _ in range(3)]
+        return [tip] + [QStandardItem("") for _ in range(4)]
 
     def show_smart(self, name, scope, query):
         """打开智能文件夹：在 scope 内递归搜索 query，结果展示在当前面板。"""
@@ -1303,6 +1362,13 @@ class FilePane(QWidget):
         self.results_model.removeRows(0, self.results_model.rowCount())
         rows = _tags.aggregate(cfg, name)
         for path, ok in rows:
+            link = _tags.link_by_path(cfg, path)
+            if link:
+                # 虚拟链接磁盘上不存在：用配置里的名称与时间构造条目，恒不灰显
+                e = Entry(str(link.get("name") or os.path.basename(path)),
+                          path, False, 0, float(link.get("created") or 0), False)
+                self._append_result_row(e, ghost=False)
+                continue
             try:
                 st = os.stat(path) if ok else None
             except OSError:
@@ -1315,6 +1381,30 @@ class FilePane(QWidget):
             self.results_model.appendRow(self._placeholder_row("（此标签下暂无文件）"))
         else:
             self.sort_results()          # 修改时间倒序：多个同名/同标签文件先看最新
+        self.stack.setCurrentWidget(self.results_list)
+        self.status_changed.emit()
+
+    def show_links(self, cfg):
+        """全部虚拟链接：纯配置遍历，零目录扫描、零文件创建。"""
+        from . import tags as _tags
+        self._smart_epoch += 1
+        self._result_mode = "links"
+        self._tag_name = ""
+        self._smart_info = ("链接", "", "")
+        self._enter_virtual("links", "链接")
+        self._smart_truncated = False
+        self.results_model.removeRows(0, self.results_model.rowCount())
+        rows = _tags.links(cfg)
+        for link in rows:
+            path = str(link.get("path") or "")
+            e = Entry(str(link.get("name") or os.path.basename(path)),
+                      path, False, 0, float(link.get("created") or 0), False)
+            self._append_result_row(e, ghost=False)
+        if not rows:
+            self.results_model.appendRow(
+                self._placeholder_row("（暂无虚拟链接，文件菜单 → 新建链接…）"))
+        else:
+            self.sort_results()
         self.stack.setCurrentWidget(self.results_list)
         self.status_changed.emit()
 
@@ -1360,20 +1450,32 @@ class FilePane(QWidget):
         m = QMenu(self)
         acts = {}
         e = self.current_entry()
+        main = getattr(self, "main", None)
+        from . import tags as _tags
+        virtual = bool(e and main and _tags.is_virtual(getattr(main, "cfg", None), e.path))
         if e:
-            acts["open"] = m.addAction("打开" if e.is_dir else "打开（系统默认程序）")
+            acts["open"] = m.addAction(
+                "打开链接（浏览器）" if virtual else
+                ("打开" if e.is_dir else "打开（系统默认程序）"))
+            if not virtual:
+                acts["reveal"] = m.addAction("在所在目录显示")
             acts["copy_name"] = m.addAction("复制文件名")
             acts["copy_path"] = m.addAction("复制完整路径")
+            if (virtual or e.ext.lower() == "url") and main is not None:
+                acts["copy_url"] = m.addAction("复制链接地址")
             m.addSeparator()
-            acts["rename"] = m.addAction("重命名 (F2)")
-            acts["copy_sel"] = m.addAction("复制选中项（Ctrl+C）")
-            acts["cut_sel"] = m.addAction("剪切选中项（Ctrl+X）")
-            acts["delete"] = m.addAction("删除到回收站 (Delete)")
-            acts["purge"] = m.addAction("永久删除 (Shift+Delete)")
-            acts["md5"] = m.addAction("计算 MD5")
+            if virtual:
+                acts["edit_link"] = m.addAction("编辑链接…")
+                acts["delete_link"] = m.addAction("删除虚拟链接")
+            else:
+                acts["rename"] = m.addAction("重命名 (F2)")
+                acts["copy_sel"] = m.addAction("复制选中项（Ctrl+C）")
+                acts["cut_sel"] = m.addAction("剪切选中项（Ctrl+X）")
+                acts["delete"] = m.addAction("删除到回收站 (Delete)")
+                acts["purge"] = m.addAction("永久删除 (Shift+Delete)")
+                acts["md5"] = m.addAction("计算 MD5")
             m.addSeparator()
             # 智能搜索结果 / 标签聚合结果都能直接打标签（与文件视图同一菜单）
-            main = getattr(self, "main", None)
             if main is not None and hasattr(main, "build_tag_menu"):
                 m.addMenu(main.build_tag_menu(self, m))
         acts["copy_all"] = m.addAction("复制全部结果路径")
@@ -1393,10 +1495,18 @@ class FilePane(QWidget):
         name, scope, query = self._smart_info
         if act is acts.get("open") and e:
             self.activate.emit(e)
+        elif act is acts.get("reveal") and e:
+            self.main._reveal(e.path)
         elif act is acts.get("copy_name") and e:
             QGuiApplication.clipboard().setText(e.name)
         elif act is acts.get("copy_path") and e:
             QGuiApplication.clipboard().setText(e.path)
+        elif act is acts.get("copy_url") and e:
+            self.main.copy_link_url(e.path)
+        elif act is acts.get("edit_link") and e:
+            self.main.edit_link_dialog(e.path)
+        elif act is acts.get("delete_link") and e:
+            self.main.delete_virtual_link(e.path)
         elif act is acts.get("rename"):
             self.main.rename_selected()
         elif act is acts.get("copy_sel"):
@@ -1448,6 +1558,8 @@ class FilePane(QWidget):
                 if getattr(self, "main", None) else 0
             suffix = "（⚠ %d 条记录已失效）" % ghost if ghost else ""
             text = f"标签 [{self._tag_name}]：{self.results_model.rowCount()} 个结果{suffix}"
+        elif getattr(self, "_result_mode", "") == "links":
+            text = f"虚拟链接：{self.results_model.rowCount()} 条（仅存配置，无实际文件）"
         else:
             name, _scope, _query = self._smart_info
             suffix = "（已截断，仅前 %d 条）" % _SmartSearch.MAX_RESULTS \

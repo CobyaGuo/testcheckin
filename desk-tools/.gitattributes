@@ -1,0 +1,18 @@
+# desk-tools 部署副本的换行约定（与仓库根 .gitattributes 保持一致）
+# 文本入库统一 LF，Windows 工作区检出为 CRLF
+* text=auto eol=crlf
+
+# 二进制资源
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.bmp binary
+*.pdf binary
+*.zip binary
+*.log binary
+*.pyc binary
+
+# Shell 脚本按 LF 入库/检出
+*.sh text eol=lf

@@ -1,14 +1,45 @@
 # -*- coding: utf-8 -*-
-"""SF Symbols 风格的单色线性图标工厂（macOS 视觉语言）。
+"""Emoji 图标工厂：全应用统一的彩色字形图标。
 
-用法：icon("copy") 返回随主题着色的 QIcon（16/32px 两档，高分屏清晰）。
-所有图标统一：圆头线条、2px 等效描边、视觉重心居中、无填充杂色。
+用法：icon("copy") 返回 📋 的 QIcon（16/20/32/64px 四档，高分屏清晰）。
+emoji 自带颜色，暗/浅主题都清晰可辨；工具栏、菜单、收藏树、虚拟链接
+全部走这个工厂，不再混用单色线性图标与文本 emoji。
 """
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QColor, QIcon, QPainter, QPainterPath, QPen,
+from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPen,
                            QPixmap, QBrush)
 
 _CACHE = {}
+
+# 图标名 → emoji 字形（新增图标只需在这里加一条）
+_EMOJI = {
+    "rename": "✏️", "view": "👁️", "edit": "📝", "copy": "📋", "move": "📦",
+    "folder_new": "📁", "folder": "📁", "trash": "🗑️", "search": "🔍",
+    "columns": "↔️", "tree": "🌳", "up": "⬆️", "back": "⬅️", "forward": "➡️",
+    "refresh": "🔄", "terminal": "⌨️", "globe": "🌐", "tag": "🏷️",
+    "monitor": "🖥️", "download": "⬇️", "photo": "🖼️", "music": "🎵",
+    "film": "🎬", "list": "📜", "explorer": "🗂️", "link": "🔗",
+    "home": "🏠", "settings": "⚙️", "info": "ℹ️", "ok": "✅",
+}
+
+
+def _emoji_pixmap(glyph, size):
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.TextAntialiasing, True)
+    font = QFont()
+    try:
+        font.setFamilies(["Segoe UI Emoji", "Apple Color Emoji",
+                          "Noto Color Emoji", "Segoe UI Symbol"])
+    except AttributeError:                       # 旧版 PySide6
+        font.setFamily("Segoe UI Emoji")
+    font.setPixelSize(max(8, int(size * 0.82)))
+    p.setFont(font)
+    p.drawText(QRectF(0, 0, size, size), Qt.AlignCenter, glyph)
+    p.end()
+    return pm
+
 
 
 def _stroke_color():
@@ -50,21 +81,15 @@ def _paint(name, size, color):
 
 
 def icon(name):
-    """按名字取 QIcon；结果缓存（颜色随主题，主题切换后由缓存键区分）。"""
-    app = None
-    try:
-        from PySide6.QtWidgets import QApplication
-        app = QApplication.instance()
-    except Exception:
-        pass
-    theme = "light" if (app is not None and app.property("theme") == "light") else "dark"
-    key = (name, theme)
+    """按名字取 emoji QIcon；结果缓存，emoji 自身带色不随主题切换。"""
+    name = str(name or "")
+    key = ("emoji", name)
     if key in _CACHE:
         return _CACHE[key]
-    color = _stroke_color()
+    glyph = _EMOJI.get(name, "•")
     ic = QIcon()
     for sz in (16, 20, 32, 64):
-        ic.addPixmap(_paint(name, sz, color))
+        ic.addPixmap(_emoji_pixmap(glyph, sz))
     _CACHE[key] = ic
     return ic
 
@@ -231,31 +256,8 @@ def _folder_path(x, y, w, h):
 _MAC_CACHE = {}
 
 def mac_folder(size=16):
-    """macOS 风格蓝色文件夹：浅蓝渐变前板 + 顶部后板小耳。"""
-    key = ("folder", size)
-    if key in _MAC_CACHE:
-        return _MAC_CACHE[key]
-    pm = QPixmap(size, size)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    s = size / 16.0
-    p.scale(s, s)
-    p.setPen(QPen(QColor("#4a8cd8"), 0.8))
-    # 后板（左上小耳）
-    p.setBrush(QColor("#5ea5ea"))
-    p.drawRoundedRect(QRectF(1.8, 3.2, 8.4, 9.5), 1.8, 1.8)
-    # 前板渐变
-    from PySide6.QtGui import QLinearGradient
-    g = QLinearGradient(0, 5.2, 0, 14)
-    g.setColorAt(0, QColor("#7db9f2"))
-    g.setColorAt(1, QColor("#559be8"))
-    p.setBrush(QBrush(g))
-    p.drawRoundedRect(QRectF(2.6, 5.2, 11.6, 7.6), 1.8, 1.8)
-    p.end()
-    ic = QIcon(pm)
-    _MAC_CACHE[key] = ic
-    return ic
+    """文件夹统一用 📁 emoji（保留函数名兼容既有调用）。"""
+    return icon("folder")
 
 
 def tagged_icon(base, colors, size=16):

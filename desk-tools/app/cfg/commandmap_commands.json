@@ -65,9 +65,9 @@
     },
     {
       "id": "b06",
-      "alias": "信息",
-      "type": "shell",
-      "body": "",
+      "alias": "信息1",
+      "type": "cmd",
+      "body": "dir",
       "tags": [
         "信息"
       ],
@@ -79,8 +79,8 @@
     {
       "id": "b07",
       "alias": "存储",
-      "type": "shell",
-      "body": "",
+      "type": "cmd",
+      "body": "dir app\\cfg",
       "tags": [
         "存储"
       ],
@@ -90,5 +90,66 @@
       "parallel": "允许"
     }
   ],
-  "usage": {}
+  "usage": {
+    "b06": {
+      "count": 4,
+      "last_ts": 1795912094.596728
+    },
+    "b07": {
+      "count": 2,
+      "last_ts": 1795912068.259465
+    }
+  },
+  "sets": [
+    {
+      "name": "收藏集1",
+      "ids": [],
+      "children": []
+    },
+    {
+      "name": "11",
+      "ids": [],
+      "children": []
+    }
+  ],
+  "smarts": [],
+  "nav": {
+    "filter": {
+      "kind": "all",
+      "key": "tags",
+      "path": "tags"
+    },
+    "selected_id": "b07",
+    "expanded": {
+      "smart": true,
+      "recent": true,
+      "link": false,
+      "tags": true,
+      "freq": true,
+      "sets": true
+    }
+  },
+  "ui": {
+    "splitter": [
+      280,
+      249,
+      1393
+    ],
+    "splitterRatio": [
+      0.1457,
+      0.1296,
+      0.7248
+    ],
+    "geometry": "AdnQywADAAD///iA////+P////8AAAQH///6oAAAAK7///7DAAADfQAAAAECAAAAB4D///iAAAAAF/////8AAAQH",
+    "maximized": true,
+    "minimized": false
+  },
+  "tag_defs": {
+    "3323": {
+      "note": ""
+    },
+    "43": {
+      "note": ""
+    }
+  }
 }
