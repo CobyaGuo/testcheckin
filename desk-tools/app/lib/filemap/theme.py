@@ -32,6 +32,23 @@ __COMMON_STATUS_BAR__
 QStatusBar QLabel { font-size: 10.5px; }   /* 差异：FileMap 状态栏小字 */
 QStatusBar QLabel[warning="true"] { color: #e6a23c; }
 
+/* 打开文件即时反馈 toast：置顶浮层，颜色只由主题 + state 属性决定 */
+QWidget#openToast {
+    background: rgba(31,36,48,0.92);
+    border: 1px solid #3a4152;
+    border-radius: 8px;
+}
+QWidget#openToast QLabel#openToastDot { background: #34d399; border-radius: 4px; }
+QWidget#openToast QLabel#openToastText {
+    background: transparent; color: #e8eaf0; font-size: 13px;
+}
+QWidget#openToast[state="error"] {
+    background: rgba(63,29,33,0.94);
+    border: 1px solid #f87171;
+}
+QWidget#openToast[state="error"] QLabel#openToastDot { background: #f87171; }
+QWidget#openToast[state="error"] QLabel#openToastText { color: #fecaca; }
+
 __COMMON_BUTTON_CORE__
 /* 差异用更选择性规则覆盖：强调按钮走 setObjectName("accent")，不是 role 属性 */
 QPushButton#accent { background: #3b82f6; border-color: #3b82f6; color: #ffffff; font-weight: 600; }
@@ -185,6 +202,23 @@ QSplitter::handle:vertical { height: 1px; }
 __COMMON_STATUS_BAR__
 QStatusBar QLabel { font-size: 10.5px; }   /* 差异：FileMap 状态栏小字 */
 QStatusBar QLabel[warning="true"] { color: #a16207; }
+
+/* 浅色主题下的打开反馈 toast：同一组 objectName / state 属性 */
+QWidget#openToast {
+    background: rgba(246,247,250,0.94);
+    border: 1px solid #c9cdd8;
+    border-radius: 8px;
+}
+QWidget#openToast QLabel#openToastDot { background: #16a34a; border-radius: 4px; }
+QWidget#openToast QLabel#openToastText {
+    background: transparent; color: #1f2430; font-size: 13px;
+}
+QWidget#openToast[state="error"] {
+    background: rgba(254,242,242,0.96);
+    border: 1px solid #dc2626;
+}
+QWidget#openToast[state="error"] QLabel#openToastDot { background: #dc2626; }
+QWidget#openToast[state="error"] QLabel#openToastText { color: #991b1b; }
 
 __COMMON_BUTTON_CORE__
 /* 差异用更选择性规则覆盖：强调按钮走 setObjectName("accent")，不是 role 属性 */

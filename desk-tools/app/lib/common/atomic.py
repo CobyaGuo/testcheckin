@@ -14,16 +14,19 @@ import tempfile
 from pathlib import Path
 
 
-def atomic_write_json(path, payload, *, on_error=None, ensure_ascii=False, indent=2):
-    """原子写入 JSON；on_error 收到错误文本，返回值与错误文本相同。"""
+def atomic_write_bytes(path, data, *, on_error=None):
+    """原子写入字节：同目录临时文件 → flush → fsync → os.replace。
+
+    JSON 与文本导出共用这一份实现，避免各产品复制临时文件/清理逻辑。
+    返回 None 表示成功，否则返回错误文本。
+    """
     path = Path(path)
     tmp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=ensure_ascii, indent=indent)
-            fh.write("\n")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -43,3 +46,14 @@ def atomic_write_json(path, payload, *, on_error=None, ensure_ascii=False, inden
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+def atomic_write_text(path, text, *, on_error=None):
+    """原子写入 UTF-8 文本（无 BOM），用于文档导出等纯文本产物。"""
+    return atomic_write_bytes(path, str(text).encode("utf-8"), on_error=on_error)
+
+
+def atomic_write_json(path, payload, *, on_error=None, ensure_ascii=False, indent=2):
+    """原子写入 JSON；on_error 收到错误文本，返回值与错误文本相同。"""
+    text = json.dumps(payload, ensure_ascii=ensure_ascii, indent=indent) + "\n"
+    return atomic_write_text(path, text, on_error=on_error)

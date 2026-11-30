@@ -6,8 +6,8 @@ import string
 import threading
 from datetime import datetime
 
-from PySide6.QtCore import (QDir, QMetaObject, QModelIndex, QPoint, Q_ARG,
-                            QByteArray, QMimeData, QUrl,
+from PySide6.QtCore import (QDir, QItemSelectionModel, QMetaObject, QModelIndex,
+                            QPoint, QRect, Q_ARG, QByteArray, QMimeData, QUrl,
                             QRunnable, QSize, Qt, QThreadPool, QTimer, Signal, Slot)
 from PySide6.QtGui import (QAction, QDrag, QGuiApplication, QColor, QPainter, QPen,
                            QStandardItem, QStandardItemModel)
@@ -22,8 +22,8 @@ from . import icons, theme
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QCompleter, QFileDialog,
                                QFileSystemModel, QHBoxLayout, QHeaderView,
                                QLabel, QLineEdit,
-                               QListView, QMenu, QPushButton, QSizePolicy, QSplitter,
-                               QStackedWidget, QTableView, QToolButton,
+                               QListView, QMenu, QMessageBox, QPushButton, QRubberBand,
+                               QSizePolicy, QSplitter, QStackedWidget, QTableView, QToolButton,
                                QTreeView, QVBoxLayout, QWidget)
 
 from .fsmodel import (COL_NAME, COL_SIZE, COL_TYPE, COL_MTIME, Entry, FsModel,
@@ -115,7 +115,11 @@ class _FileDragViewMixin:
                              else QAbstractItemView.DragOnly)
         if accept_drop:
             self.setDropIndicatorShown(True)
-            self.setDefaultDropAction(Qt.MoveAction)
+            self.setDefaultDropAction(Qt.CopyAction)
+        self._rubber_origin = None       # 空处按下点（viewport 坐标），None = 不在框选
+        self._rubber_band = None         # QRubberBand 懒创建
+        self._rubber_base = set()        # 框选前的选择集（Ctrl/Shift 增量用）
+        self._drag_was_enabled = True    # 框选期间临时关掉的 dragEnabled 原值
 
     def _event_pos(self, event):
         try:
@@ -123,30 +127,101 @@ class _FileDragViewMixin:
         except AttributeError:               # 旧版 PySide6
             return event.pos()
 
+    @staticmethod
+    def _event_button(event):
+        button = getattr(event, "button", None)
+        return button() if callable(button) else getattr(event, "button", Qt.LeftButton)
+
+    @staticmethod
+    def _event_modifiers(event):
+        mods = getattr(event, "modifiers", None)
+        return mods() if callable(mods) else (mods or Qt.NoModifier)
+
     def mousePressEvent(self, event):
-        # 记录按下点是否落在已选中项上：从已选中项起拖 = 拖放文件；
-        # 从未选中项起拖 = 橡皮筋框选。Qt 默认在 dragEnabled 时把后者
-        # 也吃掉当拖放，导致「在文件上按下拖动多选」完全不可用。
-        self._drag_press_on_selected = False
-        index = self.indexAt(self._event_pos(event))
-        if index.isValid() and self.selectionModel() is not None:
-            self._drag_press_on_selected = bool(self.selectionModel().isSelected(index))
+        # 空处按下 = 自己画橡皮筋框选；文件行按下 = 交给 Qt 原生拖放。
+        # 实测：Qt 在 dragEnabled=True 时把空处起拖也吃掉当 drag，且
+        # mouseMove 阶段再关 dragEnabled 已来不及（状态机已在 press 定下），
+        # 所以必须在 press 这一刻就接管。
+        pos = self._event_pos(event)
+        index = self.indexAt(pos)
+        left = self._event_button(event) == Qt.LeftButton
+        self._drag_press_on_selected = bool(
+            index.isValid() and self.selectionModel() is not None
+            and self.selectionModel().isSelected(index))
+        if left and not index.isValid():
+            self._rubber_origin = pos
+            self._drag_was_enabled = self.dragEnabled()
+            self.setDragEnabled(False)   # press 瞬间关掉，Qt 才不会进 drag 状态机
+            mods = self._event_modifiers(event)
+            keep = bool(mods & (Qt.ControlModifier | Qt.ShiftModifier))
+            self._rubber_base = (set(self._selected_cells()) if keep else set())
+            if not keep:
+                self.clearSelection()
+            super().mousePressEvent(event)
+            return
+        self._rubber_origin = None
         super().mousePressEvent(event)
 
+    def _selected_cells(self):
+        sm = self.selectionModel()
+        if sm is None:
+            return []
+        return [(i.row(), i.column()) for i in sm.selectedIndexes()]
+
     def mouseMoveEvent(self, event):
-        ctrl = bool(event.modifiers() & Qt.ControlModifier)
-        if (not getattr(self, "_drag_press_on_selected", True)
-                and not ctrl and self.dragEnabled()
-                and (event.buttons() & Qt.LeftButton)):
-            # 临时关闭拖放，让 QAbstractItemView 进入 ExpandingState 画橡皮筋；
-            # 拖放手势本身仍保留（从已选中项起拖，或按住 Ctrl 起拖）。
-            self.setDragEnabled(False)
-            try:
-                super().mouseMoveEvent(event)
-            finally:
-                self.setDragEnabled(True)
-            return
+        buttons = getattr(event, "buttons", None)
+        buttons = buttons() if callable(buttons) else (buttons or Qt.NoButton)
+        if self._rubber_origin is not None and (buttons & Qt.LeftButton):
+            pos = self._event_pos(event)
+            rect = QRect(self._rubber_origin, pos).normalized()
+            band = self._rubber_band
+            if band is None:
+                band = self._rubber_band = QRubberBand(QRubberBand.Rectangle,
+                                                       self.viewport())
+            band.setGeometry(rect)
+            if not band.isVisible():
+                band.show()
+                band.raise_()
+            self._apply_rubber_selection(rect)
+            return                        # 不进 Qt 状态机：完全绕开 drag 分支
         super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._rubber_origin is not None:
+            self._rubber_origin = None
+            if self._rubber_band is not None:
+                self._rubber_band.hide()
+            self.setDragEnabled(self._drag_was_enabled)
+        super().mouseReleaseEvent(event)
+
+    def _apply_rubber_selection(self, rect):
+        """虚线框碰到即选中；Ctrl/Shift 起拖时保留按下前的选择集。"""
+        sm = self.selectionModel()
+        model = self.model()
+        if sm is None or model is None:
+            return
+        cols = max(1, model.columnCount())
+        hit_rows = set()
+        for row in range(model.rowCount()):
+            first = self.visualRect(model.index(row, 0))
+            if not first.isValid():
+                continue
+            if first.bottom() < rect.top() or first.top() > rect.bottom():
+                continue                  # 垂直方向先粗筛，避免逐列测所有行
+            if first.intersects(rect):
+                hit_rows.add(row)
+                continue
+            if any(self.visualRect(model.index(row, col)).intersects(rect)
+                   for col in range(1, cols)):
+                hit_rows.add(row)
+        want = set(self._rubber_base)
+        want -= {(r, c) for r, c in want if r in hit_rows}
+        want |= {(r, c) for r in hit_rows for c in range(cols)}
+        have = set(self._selected_cells())
+        for r, c in have - want:
+            sm.select(model.index(r, c), QItemSelectionModel.Deselect)
+        for r, c in want - have:
+            sm.select(model.index(r, c), QItemSelectionModel.Select)
 
     def _drag_entries(self):
         out, seen = [], set()
@@ -172,26 +247,18 @@ class _FileDragViewMixin:
         if not pm.isNull():
             drag.setPixmap(pm)
             drag.setHotSpot(QPoint(16, 16))
-        ctrl = QGuiApplication.keyboardModifiers() & Qt.ControlModifier
-        drag.exec(Qt.CopyAction | Qt.MoveAction,
-                  Qt.CopyAction if ctrl else Qt.MoveAction)
+        # 一律以复制为默认动作：内部拖到对侧是复制，拖到外部程序也不会
+        # 让对方按 Move 处理而删掉来源文件（Ctrl 同样复制，规则统一）。
+        drag.exec(Qt.CopyAction | Qt.MoveAction, Qt.CopyAction)
 
     def _drag_can_drop(self, ev):
         if not self._drag_accept or not getattr(self._drag_pane, "main", None):
             return False
         return bool(paths_from_mime(ev.mimeData()))
 
-    @staticmethod
-    def _drag_modifiers(ev):
-        return (ev.modifiers() if hasattr(ev, "modifiers")
-                else QGuiApplication.keyboardModifiers())
-
     def _drag_accept_event(self, ev):
-        # 外部拖入一律 copy：若接受 Move，资源管理器会真的删掉来源文件。
-        internal = ev.mimeData().hasFormat(_DRAG_MIME)
-        ctrl = self._drag_modifiers(ev) & Qt.ControlModifier
-        ev.setDropAction((Qt.CopyAction if ctrl else Qt.MoveAction)
-                         if internal else Qt.CopyAction)
+        # 一律 copy：内部拖到对侧复制，外部拖入也不误删来源文件。
+        ev.setDropAction(Qt.CopyAction)
         ev.accept()
 
     @staticmethod
@@ -236,10 +303,7 @@ class _FileDragViewMixin:
                 main.create_link_from_drop(web_url, target)
             ev.acceptProposedAction()
             return
-        internal = md.hasFormat(_DRAG_MIME)
-        ctrl = self._drag_modifiers(ev) & Qt.ControlModifier
-        mode = "copy" if (not internal or ctrl) else "move"
-        self._drag_pane.main.drop_paths(paths, target, mode)
+        self._drag_pane.main.drop_paths(paths, target, "copy")
         ev.acceptProposedAction()
 
 
@@ -1305,21 +1369,54 @@ class FilePane(QWidget):
 
     def open_terminal(self):
         """在当前活动面板路径打开系统默认终端（优先 Windows Terminal）。"""
-        import shutil, subprocess
-        path = self.model.path or None
-        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-        try:
-            if shutil.which("wt"):
-                subprocess.Popen(["wt.exe", "-d", path or "."], creationflags=flags)
-            else:
-                # cwd 已经把工作目录设好了，绝不再拼 'cd /d "{path}"'：
-                # 目录名含 " & 时会被 cmd 当成命令分隔符执行任意命令。
-                subprocess.Popen(["cmd", "/K"], cwd=path, creationflags=flags)
-        except Exception:
+        import shutil
+        import subprocess
+        import sys
+
+        path = self.model.path or os.getcwd()
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
             try:
-                subprocess.Popen(["powershell"], cwd=path, creationflags=flags)
+                if shutil.which("wt"):
+                    subprocess.Popen(["wt.exe", "-d", path or "."], creationflags=flags)
+                else:
+                    # cwd 已经把工作目录设好了，绝不再拼 'cd /d "{path}"'：
+                    # 目录名含 " & 时会被 cmd 当成命令分隔符执行任意命令。
+                    subprocess.Popen(["cmd", "/K"], cwd=path, creationflags=flags)
             except Exception:
-                pass
+                try:
+                    subprocess.Popen(["powershell"], cwd=path, creationflags=flags)
+                except Exception:
+                    pass
+            return
+
+        # macOS / Linux：先探测可执行文件再启动，避免 Popen 找不到 cmd /
+        # powershell 时被静默吞掉（旧实现在这两个平台上点了完全没反应）。
+        if sys.platform == "darwin":
+            candidates = [("open", ["-a", "Terminal", path])]
+        else:
+            candidates = [
+                ("gnome-terminal", ["--working-directory", path]),
+                ("konsole", ["--new-tab", "--workdir", path]),
+                ("xfce4-terminal", ["--working-directory", path]),
+                ("mate-terminal", ["--working-directory", path]),
+                ("tilix", ["--working-directory", path]),
+                ("xterm", ["-e", "sh"]),
+                ("x-terminal-emulator", ["-e", "sh"]),
+            ]
+        for program, args in candidates:
+            if not shutil.which(program):
+                continue
+            try:
+                subprocess.Popen([program] + args, cwd=path)
+                return
+            except OSError:
+                continue
+        # 无图形终端（SSH / 服务器环境）：退回系统默认程序打开目录，至少
+        # 让用户看到位置，而不是点按钮后毫无反馈。
+        err = open_target(path)
+        if err:
+            QMessageBox.warning(self, "打开终端失败", "未找到可用的终端程序：%s" % err)
 
     # ---- 智能文件夹 / 标签聚合（四列结果视图）----------------------------
     def _append_result_row(self, e, ghost=False, lookup=None):

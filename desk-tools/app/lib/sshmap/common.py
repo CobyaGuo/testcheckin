@@ -36,12 +36,39 @@ except ImportError:                       # 顶层 sshmap 包（app/lib 直接�
 
 # 模块位于 desk-tools/app/lib/sshmap/，上溯三级回到 desk-tools/
 _SCRIPT_PATH = Path(__file__).resolve().parents[3]
-CFG_DIR = _SCRIPT_PATH / "app" / "cfg"
+
+
+def _writable_dir(subdir):
+    """返回可写的数据目录；安装目录只读时回退到当前用户目录。
+
+    Windows 上保持 app/<subdir> 原位置不动（用户约定：配置随程序走）。
+    macOS / Linux 上若把程序放进 /Applications 或 /usr/share 等只读目录，
+    原路径 mkdir 会抛 PermissionError 导致启动即崩；此时回退到
+    ``XDG_CONFIG_HOME/desktools``（Linux）或 ``~/Library/Application Support/desktools``
+    （macOS），不依赖外部库。目录存在且可写时仍用安装目录，兼容既有部署。
+    """
+    install = _SCRIPT_PATH / "app" / subdir
+    if os.name == "nt":
+        return install
+    try:
+        if install.is_dir() and os.access(install, os.W_OK):
+            return install
+    except OSError:
+        pass
+    if sys.platform == "darwin":
+        user_dir = Path.home() / "Library" / "Application Support" / "desktools"
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        user_dir = Path(base) / "desktools"
+    return user_dir / subdir
+
+
+CFG_DIR = _writable_dir("cfg")
 HOSTS_PATH = CFG_DIR / "sshmap_hosts.json"
 COMMANDS_PATH = CFG_DIR / "sshmap_commands.json"
 SETTINGS_PATH = CFG_DIR / "sshmap_settings.json"   # ui / tag_defs / sets / smarts / usage
 KNOWN_HOSTS_PATH = CFG_DIR / "sshmap_known_hosts"
-LOG_DIR = _SCRIPT_PATH / "app" / "logs"
+LOG_DIR = _writable_dir("logs")
 LOG_PATH = LOG_DIR / "sshmap.log"
 
 # paramiko 懒加载：顶层 import 会拖慢冷启动；模块级变量保留供测试注入假实现。

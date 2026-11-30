@@ -2,7 +2,7 @@
 """文件操作：复制 / 移动 / 删除（回收站）/ 重命名 / 新建，全部本地执行。
 
 大任务在后台线程执行，通过信号回报进度；UI 弹进度框可取消。
-删除走 Windows 回收站（SHFileOperation），可恢复。
+删除走系统回收站（Windows SHFileOperation / Qt 平台实现 / gio trash），可恢复。
 """
 import os
 import shutil
@@ -45,18 +45,68 @@ def _cleanup_empty_unzip_dir(path):
     return False
 
 
+def _trash_posix(paths, cancelled=None):
+    """macOS/Linux 送入回收站：Qt 平台实现优先，失败回退系统命令。
+
+    QFile.moveToTrash 覆盖 macOS Finder 回收站与 freedesktop.org Trash 规范；
+    个别 Qt 构建或沙箱下不可用时，Linux 回退 gio trash，macOS 回退移动到
+    ~/.Trash。逐项处理，取消后剩余路径不再动。
+    """
+    import subprocess
+    import sys
+
+    from PySide6.QtCore import QFile
+
+    def via_qt(path):
+        try:
+            return bool(QFile.moveToTrash(path))
+        except Exception:
+            return False
+
+    def via_system(path):
+        if sys.platform == "darwin":
+            trash_dir = os.path.join(os.path.expanduser("~"), ".Trash")
+            try:
+                os.makedirs(trash_dir, exist_ok=True)
+                name = os.path.basename(path.rstrip(os.sep))
+                shutil.move(path, _unique_dst(os.path.join(trash_dir, name)))
+                return True
+            except OSError:
+                return False
+        gio = shutil.which("gio")
+        if not gio:
+            return False
+        try:
+            proc = subprocess.run([gio, "trash", "--", path],
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=30)
+            return proc.returncode == 0
+        except Exception:
+            return False
+
+    ok = True
+    for path in paths:
+        if cancelled is not None and cancelled():
+            return False
+        if not os.path.lexists(path):
+            continue
+        if not (via_qt(path) or via_system(path)):
+            ok = False
+    return ok
+
+
 def delete_to_recycle_bin(paths, cancelled=None):
-    """送入回收站（仅 Windows）；失败/取消返回 False。
+    """送入系统回收站；失败/取消返回 False。
 
     cancelled 是可选的"是否已取消"回调：DeleteTask 分批调用本函数，
-    每批开始前都查一次，确保"取消"能阻止后续批次真正进入 SHFileOperation。
+    每批开始前都查一次，确保"取消"能阻止后续批次真正进入底层删除。
     """
     if not paths:
         return True
     if cancelled is not None and cancelled():
         return False
     if os.name != "nt":
-        return False
+        return _trash_posix(paths, cancelled)
     try:
         import ctypes
         from ctypes import wintypes

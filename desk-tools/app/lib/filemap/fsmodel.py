@@ -367,6 +367,15 @@ class FsModel(QAbstractTableModel):
     def columnCount(self, parent=QModelIndex()):
         return 4
 
+    def flags(self, index):
+        # Qt 在 mousePress 阶段靠 ItemIsDragEnabled 决定"这行能不能拖"：
+        # 缺这个 flag 时，从文件行按下拖动会被判给框选态（DragSelectingState），
+        # startDrag 永远不触发——表现为能框选却拖不动文件。拖出内容与默认动作
+        # 仍由 _FileDragViewMixin.startDrag 决定，这里只放开 Qt 的状态机入口。
+        if not index.isValid():
+            return Qt.ItemIsDropEnabled
+        return super().flags(index) | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
+
     def headerData(self, sec, orient, role=Qt.DisplayRole):
         if orient == Qt.Horizontal and role == Qt.DisplayRole:
             return COLS[sec]

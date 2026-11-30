@@ -202,6 +202,10 @@ class SSHMap(QMainWindow):
         help_menu = mb.addMenu("帮助")
         help_menu.addAction("帮助 / 关于（F1）", self.show_help)
         help_menu.addAction("快速上手（三个技巧）", self.show_onboarding)
+        help_menu.addSeparator()
+        help_menu.addAction("导出 Markdown…", lambda _checked=False: self._export_document(fmt="md"))
+        help_menu.addAction("导出 HTML（单文件）…", lambda _checked=False: self._export_document(fmt="html"))
+        help_menu.addSeparator()
         help_menu.addAction("关于 SSHMap", self.show_about)
 
     def _install_base_shortcuts(self):
@@ -3343,6 +3347,29 @@ class SSHMap(QMainWindow):
         except Exception as exc:
             self._status("导出失败：%s" % exc, 8000)
 
+    def _export_document(self, path=None, fmt=None):
+        """导出所有主机/SSH 链接、快捷命令与标签集合的可读文档。"""
+        try:
+            try:
+                from .exportdoc import build_document
+            except ImportError:             # 顶层 sshmap 导入路径
+                from exportdoc import build_document
+            try:
+                from ..common import docexport
+            except ImportError:             # 顶层 sshmap 导入路径
+                from common import docexport
+            doc = build_document(self.hosts, self.commands, self.settings)
+            ok, result = docexport.export_document(
+                self, doc, CFG_DIR, "SSHMap-连接手册", path=path, fmt=fmt)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return False, ""
+        if ok:
+            self._status("已导出连接手册（%d 台主机）：%s" % (len(self.hosts), result))
+        elif result:
+            QMessageBox.warning(self, "导出失败", result)
+        return ok, result
+
     def _zoom_view(self, delta):
         session = self._active_session()
         view = self.views.get(id(session)) if session is not None else None
@@ -3432,6 +3459,8 @@ class SSHMap(QMainWindow):
 
     # ---------------- 兜底与计时 ----------------
     def _open_external_terminal(self):
+        import shutil
+
         session = self._active_session()
         if session is None:
             self._status("没有活动会话", 3000)
@@ -3446,12 +3475,27 @@ class SSHMap(QMainWindow):
                 # start 需要一个标题参数；CREATE_NEW_CONSOLE 给 ssh 独立真实终端
                 subprocess.Popen(["cmd.exe", "/c", "start", "SSH %s" % host["name"]] + argv,
                                  creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+            elif sys.platform == "darwin":
+                # open -a Terminal -- 只保证唤起窗口，不保证执行 ssh；
+                # AppleScript 的 do script 才能真正在 Terminal.app 里跑命令。
+                command = " ".join(shlex.quote(a) for a in argv)
+                script = ('tell application "Terminal" to do script "%s"'
+                          % command.replace("\\", "\\\\").replace('"', '\\"'))
+                candidates = [("osascript", ["-e", script])]
             else:
-                candidates = [("x-terminal-emulator", ["-e"] + argv),
-                              ("gnome-terminal", ["--"] + argv),
-                              ("open", ["-a", "Terminal", "--"] + argv)]
+                candidates = [
+                    ("gnome-terminal", ["--"] + argv),
+                    ("konsole", ["-e"] + argv),
+                    ("xfce4-terminal", ["-e"] + argv),
+                    ("mate-terminal", ["-e"] + argv),
+                    ("tilix", ["-e"] + argv),
+                    ("xterm", ["-e"] + argv),
+                    ("x-terminal-emulator", ["-e"] + argv),
+                ]
                 last = None
                 for program, extra in candidates:
+                    if not shutil.which(program):
+                        continue
                     try:
                         subprocess.Popen([program] + extra)
                         break

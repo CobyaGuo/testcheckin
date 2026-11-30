@@ -257,6 +257,10 @@ class CommandPanel(QMainWindow):
         help_menu = mb.addMenu("帮助")
         help_menu.addAction("帮助 / 关于（F1）", self.show_help)
         help_menu.addAction("快速上手（三个技巧）", self.show_onboarding)
+        help_menu.addSeparator()
+        help_menu.addAction("导出 Markdown…", lambda _checked=False: self._export_document(fmt="md"))
+        help_menu.addAction("导出 HTML（单文件）…", lambda _checked=False: self._export_document(fmt="html"))
+        help_menu.addSeparator()
         help_menu.addAction("关于 CommandMap", self.show_about)
 
     def _install_base_shortcuts(self):
@@ -2900,6 +2904,37 @@ class CommandPanel(QMainWindow):
             return False
         return True
 
+    # ---------------- 可读文档导出（非配置快照） ----------------
+    def _export_document(self, path=None, fmt=None):
+        """导出所有命令/标签/集合/智能条件的可读文档；返回 (成功?, 路径)。
+
+        两条导入路径必须分别 try：入口按 commandmap.main 顶层包导入时，
+        .exportdoc 可用而 ..common 越界；若放在同一个 try 里，第二步失败会
+        整体退回裸 exportdoc 导入并抛 ModuleNotFoundError，被 Qt 吞成「点击
+        导出没反应」。任何异常都要显式提示，不能静默失败。
+        """
+        try:
+            try:
+                from .exportdoc import build_document
+            except ImportError:             # 顶层 commandmap 导入路径
+                from exportdoc import build_document
+            try:
+                from ..common import docexport
+            except ImportError:             # 顶层 commandmap 导入路径
+                from common import docexport
+            self.settings["tag_defs"] = self.tag_defs
+            doc = build_document(self.commands, self.settings, self.usage, self.tag_defs)
+            ok, result = docexport.export_document(
+                self, doc, CFG_DIR, "CommandMap-命令手册", path=path, fmt=fmt)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return False, ""
+        if ok:
+            self._status("已导出命令手册（%d 条命令）：%s" % (len(self.commands), result))
+        elif result:
+            QMessageBox.warning(self, "导出失败", result)
+        return ok, result
+
     # ---------------- 配置快照导入 / 导出 ----------------
     def _current_bundle(self):
         """当前内存配置的普通 dict 快照（深拷贝由 export_bundle 负责）。"""
@@ -3174,11 +3209,18 @@ class CommandPanel(QMainWindow):
 
         # 整段脚本语义：shell 直接把 body 原文交给 bash/sh -c；cmd/python 先落
         # 临时脚本再交给真实解释器。cd / 变量 / 缩进块因此与终端粘贴执行一致。
+        # macOS/Linux 没有 cmd.exe：cmd 类型退化为按 shell 解释 body，不落 .bat，
+        # 并在输出里给出一次提示，避免用户把 sh 的报错当成命令本身出错。
         # PYTHONUNBUFFERED=1：子进程 stdout 不做块缓冲，print 一行就实时转发一行；
         # python 再叠加 -u 双保险；shell/cmd 脚本里内嵌的 python 也因此实时输出。
+        run_as_shell = typ == "shell" or (typ == "cmd" and os.name != "nt")
+        if typ == "cmd" and os.name != "nt":
+            self._feed(state, (
+                "提示：当前系统没有 cmd.exe，cmd 类型命令按 shell 解释；"
+                "Windows 批处理语法不可用。\n").encode("utf-8"), True)
         cmd_env = state.cmd.get("env") or {}
         proc.setProcessEnvironment(_unbuffered_env(cmd_env))
-        if typ != "shell":
+        if not run_as_shell:
             try:
                 state.script_path = prepare_script(state.cmd)
             except Exception as exc:
@@ -3218,14 +3260,13 @@ class CommandPanel(QMainWindow):
         """无 pythonw 代理时的直接启动（非 Windows 或极端回退）。"""
         proc = state.proc
         script = state.script_path
-        if typ == "cmd":
-            if os.name == "nt":
-                proc.setProgram("cmd.exe")
-                proc.setNativeArguments('/c "%s"' % script)
-                proc.start()
-            else:
-                proc.start("sh", [script])
-        elif typ == "shell":
+        if typ == "cmd" and os.name == "nt":
+            proc.setProgram("cmd.exe")
+            proc.setNativeArguments('/c "%s"' % script)
+            proc.start()
+        elif typ in ("cmd", "shell"):
+            # 非 Windows 的 cmd 类型在 _start_line 里已决定按 shell 解释原文，
+            # 这里不能再执行 prepare_script 写出的 .bat（sh 无法解析 CRLF 批处理）。
             proc.start(shutil.which("bash") or shutil.which("sh") or "sh",
                        ["-c", state.cmd["body"]])
         else:

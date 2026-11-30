@@ -29,7 +29,7 @@ for _alias in _ALIASES:
     if getattr(_pkg, _leaf, None) is None:
         setattr(_pkg, _leaf, _SELF)
 
-from .atomic import atomic_write_json
+from .atomic import atomic_write_json, atomic_write_text, atomic_write_bytes
 from .logfile import RotatingLogFile, open_log_file
 from .fields import (
     MISSING, read_json_file, as_str, as_bool, as_int, as_list, as_dict,
@@ -39,10 +39,13 @@ from .qss import UI_FONT, QSS_SNIPPETS, expand_qss, refresh_style
 from .icons import glyph_pixmap, glyph_icon, type_pixmap, type_icon
 from .targets import is_url_target, open_target
 from . import access
+from . import docgen
+from . import docexport
 
 # 子模块别名必须在上述相对导入之后注册：此时它们已按规范名进入 sys.modules，
 # 把另一条路径指向同一对象，避免 from common.X / from ..common.X 各加载一份。
-for _sub in ("atomic", "logfile", "fields", "qss", "icons", "targets", "access"):
+for _sub in ("atomic", "logfile", "fields", "qss", "icons", "targets",
+             "access", "docgen", "docexport"):
     _mod = sys.modules.get(_CANONICAL + "." + _sub)
     if _mod is None:
         continue
@@ -51,7 +54,8 @@ for _sub in ("atomic", "logfile", "fields", "qss", "icons", "targets", "access")
             sys.modules.setdefault(_alias + "." + _sub, _mod)
 
 __all__ = [
-    "atomic_write_json", "RotatingLogFile", "open_log_file",
+    "atomic_write_json", "atomic_write_text", "atomic_write_bytes",
+    "docgen", "docexport", "RotatingLogFile", "open_log_file",
     "MISSING", "read_json_file", "as_str", "as_bool", "as_int", "as_list", "as_dict",
     "str_list", "dedupe_id",
     "UI_FONT", "QSS_SNIPPETS", "expand_qss", "refresh_style",

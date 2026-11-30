@@ -451,8 +451,16 @@ def save_json(path, data):
 
 
 def ensure_configs():
-    CFG_DIR.mkdir(parents=True, exist_ok=True)
     errors = []
+    # 非 Windows 安装目录只读时 common._writable_dir 已回退到用户目录；
+    # 这里仍对每个目录单独容错，避免任何一处 mkdir 失败把整个程序炸掉。
+    for directory in (CFG_DIR, LOG_DIR):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            errors.append("数据目录不可写（%s）：%s" % (directory, exc))
+    if errors:
+        return errors
     if not HOSTS_PATH.exists():
         err = save_json(HOSTS_PATH, {"version": 1, "hosts": default_hosts()})
         if err:

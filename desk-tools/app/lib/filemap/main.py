@@ -15,15 +15,17 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
-from PySide6.QtCore import (QFileSystemWatcher, QMetaObject, QSize, Qt, QThreadPool,
-                            QTimer, Slot)
+from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QFileSystemWatcher,
+                            QMetaObject, QPoint, QPropertyAnimation, QSize, Qt,
+                            QThreadPool, QTimer, Slot)
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout, QInputDialog,
-                               QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-                               QPushButton, QSplitter, QStatusBar, QTabBar,
-                               QTabWidget, QToolBar, QVBoxLayout, QWidget)
-from PySide6.QtGui import QColor, QIcon, QPen
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QGraphicsOpacityEffect,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
+                               QMenu, QMessageBox, QPushButton, QSplitter, QStatusBar,
+                               QTabBar, QTabWidget, QToolBar, QVBoxLayout, QWidget)
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QIcon, QPen
 try:
     from ..common.targets import open_target
 except ImportError:                       # lib.filemap 顶层导入路径
@@ -395,6 +397,63 @@ class PaneTabs(QTabWidget):
             self.main._on_tab_foreground(pane)
 
 
+def _elide_middle(text, limit=48):
+    """文件名过长时中间省略，保留首尾特征，避免把 toast 撑满窗口。"""
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    head = (limit - 1) // 2
+    tail = limit - head - 1
+    return text[:head] + "…" + text[-tail:]
+
+
+class _OpenToast(QWidget):
+    """「正在打开」即时反馈：贴双击位置的置顶屏幕浮层，不抢焦点、鼠标穿透。
+
+    重型应用冷启动后会盖住 FileMap，子部件会跟着一起被遮住，所以这里用
+    无父的 Tool 窗口 + WindowStaysOnTopHint + WA_ShowWithoutActivating：
+    始终可见但不进任务栏、不改变输入焦点。淡入淡出动画
+    QGraphicsOpacityEffect.opacity；颜色/圆角/描边全部由 theme 的 QSS 按
+    objectName 与 state 动态属性决定，这里不出现任何字面色值。
+    """
+    def __init__(self):
+        super().__init__(None)
+        self.setObjectName("openToast")
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint |
+                            Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        if hasattr(Qt, "WindowDoesNotAcceptFocus"):
+            self.setWindowFlag(Qt.WindowDoesNotAcceptFocus, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setProperty("state", "busy")
+        self._effect = QGraphicsOpacityEffect(self)
+        self._effect.setOpacity(0.0)
+        self.setGraphicsEffect(self._effect)
+        self._dot = QLabel(self)
+        self._dot.setObjectName("openToastDot")
+        self._dot.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._dot.setFixedSize(8, 8)
+        self._text = QLabel(self)
+        self._text.setObjectName("openToastText")
+        self._text.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 14, 8)
+        lay.setSpacing(8)
+        lay.addWidget(self._dot)
+        lay.addWidget(self._text, 1)
+
+    def set_state(self, state):
+        """busy / error：父与子都要重新 polish，子选择器才跟着换色。"""
+        self.setProperty("state", state)
+        for w in (self, self._dot, self._text):
+            refresh_style(w)
+
+    def set_message(self, text):
+        self._text.setText(text)
+
+
 class MainWindow(QMainWindow):
     # 帮助对话框展示的产品专属快捷键（与 _shortcuts / 菜单中实际注册项一致）
     EXTRA_SHORTCUTS = (
@@ -570,6 +629,17 @@ class MainWindow(QMainWindow):
         sb.setContextMenuPolicy(Qt.CustomContextMenu)
         sb.customContextMenuRequested.connect(self._status_menu)
 
+        # ---- 打开反馈 toast 的生命周期状态（懒创建控件，不影响启动耗时）----
+        self._open_toast = None
+        self._toast_anchor = None        # 最近一次双击的屏幕坐标（QPoint）
+        self._open_anim = None
+        self._open_tokens = {}          # token -> name，仍在同步打开中的动作
+        self._open_seq = 0
+        self._open_batch = 0            # 1.5s 窗口内累计触发数（含当前）
+        self._open_last_at = 0.0
+        self._open_force_tokens = set()  # 已超时强制淡出的动作；迟到返回不再点亮 toast
+        self._open_out_scheduled = False
+
         self._build_menus()
         self._shortcuts()
         self._restore()
@@ -582,6 +652,145 @@ class MainWindow(QMainWindow):
         self.st_label.setProperty("warning", bool(warning))
         QLabel.setText(self.st_label, text)
         refresh_style(self.st_label)
+
+    # ---- 打开文件即时反馈 toast ------------------------------------------
+    def _open_toast_widget(self):
+        """懒创建：只有真正打开文件时才建浮层，启动路径零开销。"""
+        if self._open_toast is None:
+            self._open_toast = _OpenToast()
+            self._place_open_toast()
+        return self._open_toast
+
+    def _place_open_toast(self):
+        """贴最近一次双击位置（屏幕坐标），靠近边缘时翻转并夹取到可用区。
+
+        浮层是顶层 Tool 窗口，不随 FileMap 窗口缩放/移动，因此新应用盖住
+        主窗口后仍看得见；位置只由触发点决定。
+        """
+        t = self._open_toast
+        if t is None:
+            return
+        anchor = self._toast_anchor
+        screen = (QGuiApplication.screenAt(anchor) if anchor is not None
+                  else None) or QGuiApplication.primaryScreen()
+        hint = t.sizeHint()
+        if screen is None:
+            t.setFixedSize(max(hint.width(), 160), max(hint.height(), 24))
+            return
+        area = screen.availableGeometry()
+        tw = min(max(hint.width(), 160), max(160, area.width() - 24))
+        th = max(hint.height(), 24)
+        t.setFixedSize(tw, th)
+        if anchor is None or anchor.isNull():
+            anchor = area.center()
+        x, y = anchor.x() + 18, anchor.y() + 20
+        if x + tw > area.right() - 12:
+            x = anchor.x() - tw - 18
+        if y + th > area.bottom() - 12:
+            y = anchor.y() - th - 20
+        x = max(area.left() + 12, min(x, area.right() - tw - 12))
+        y = max(area.top() + 12, min(y, area.bottom() - th - 12))
+        t.move(x, y)
+
+    def _open_animate(self, end, duration, *, easing=None, mid=None):
+        """动画 QGraphicsOpacityEffect.opacity；每次先停掉上一条，避免叠加。"""
+        t = self._open_toast_widget()
+        if self._open_anim is not None:
+            try:
+                self._open_anim.stop()
+            except Exception:
+                pass
+        anim = QPropertyAnimation(t._effect, b"opacity", self)
+        anim.setDuration(duration)
+        cur = t._effect.opacity()
+        if mid is None:
+            anim.setStartValue(cur)
+            anim.setEndValue(end)
+        else:
+            anim.setKeyValueAt(0.0, cur)
+            anim.setKeyValueAt(0.5, mid)
+            anim.setKeyValueAt(1.0, end)
+        if easing is not None:
+            anim.setEasingCurve(easing)
+        anim.start()
+        self._open_anim = anim
+        return anim
+
+    def _toast_begin(self, name, anchor=None):
+        """触发一次打开：合并进同一条 toast，返回本次 token。
+
+        anchor 是该次操作的屏幕坐标（双击点），合并时更新为最后一次触发点。
+        """
+        now = time.monotonic()
+        if not self._open_tokens and now - self._open_last_at > 1.5:
+            self._open_batch = 0
+        if anchor is not None:
+            self._toast_anchor = QPoint(anchor)
+        self._open_last_at = now
+        self._open_batch += 1
+        self._open_seq += 1
+        token = self._open_seq
+        self._open_tokens[token] = name
+
+        t = self._open_toast_widget()
+        t.set_state("busy")
+        short = _elide_middle(name)
+        t.set_message("正在打开 %s…" % short if self._open_batch == 1
+                      else "正在打开 %s（还有 %d 个）" % (short, self._open_batch - 1))
+        self._place_open_toast()
+        t.show()
+        self._open_out_scheduled = False
+        if t._effect.opacity() < 0.95:
+            self._open_animate(1.0, 120, easing=QEasingCurve.OutQuad)
+        QTimer.singleShot(3000, lambda: self._toast_force_fade(token))
+        return token
+
+    def _toast_finish(self, token, err, name):
+        """一次打开返回：状态栏留痕；toast 原地切错误态或等最后一个完成后淡出。"""
+        self._open_tokens.pop(token, None)
+        if err:
+            self._set_status("打开失败 " + name, warning=True)
+        else:
+            self._set_status("已打开 " + name)
+        if token in self._open_force_tokens:
+            self._open_force_tokens.discard(token)
+            return
+        t = self._open_toast
+        if t is None:
+            return
+        if err:
+            t.set_state("error")
+            t.set_message("无法打开 %s：%s" % (_elide_middle(name),
+                                               _elide_middle(str(err), 36)))
+            self._place_open_toast()
+            self._open_animate(1.0, 150, mid=0.5)
+        if not self._open_tokens:
+            self._schedule_toast_out()
+
+    def _schedule_toast_out(self):
+        """最短显示 700ms（从本批最后一次触发算起，合并时最后一条也够看），
+        到点且无在途动作才淡出。"""
+        if self._open_out_scheduled:
+            return
+        elapsed = (time.monotonic() - self._open_last_at) * 1000
+        self._open_out_scheduled = True
+        QTimer.singleShot(max(0, int(700 - elapsed)), self._toast_fade_out_if_idle)
+
+    def _toast_fade_out_if_idle(self):
+        self._open_out_scheduled = False
+        if self._open_tokens or self._open_toast is None:
+            return
+        self._open_animate(0.0, 240)
+
+    def _toast_force_fade(self, token):
+        """3s 兜底：动作仍未返回就淡出；迟到返回只写状态栏，不再点亮 toast。"""
+        if token not in self._open_tokens:
+            return
+        self._open_tokens.pop(token, None)
+        self._open_force_tokens.add(token)
+        self._open_out_scheduled = False
+        if self._open_toast is not None:
+            self._open_animate(0.0, 240)
 
     def _maybe_onboarding(self):
         """首次启动三技巧提示：不弹模态框，状态栏提示 + 可点的「?」按钮。"""
@@ -628,6 +837,7 @@ class MainWindow(QMainWindow):
         m_file.addAction("解压到此处", self.unpack_here)
         m_file.addSeparator()
         m_file.addAction("在此处打开终端", lambda: self.active_pane().open_terminal())
+        m_file.addSeparator()
         m_file.addAction("退出\tAlt+F4", self.close)
 
         m_edit = mb.addMenu("编辑")
@@ -685,6 +895,10 @@ class MainWindow(QMainWindow):
         m_help = mb.addMenu("帮助")
         m_help.addAction("帮助 / 关于（F1）", self.show_help)
         m_help.addAction("快速上手（三个技巧）", self.show_onboarding)
+        m_help.addSeparator()
+        m_help.addAction("导出 Markdown…", lambda _checked=False: self._export_document(fmt="md"))
+        m_help.addAction("导出 HTML（单文件）…", lambda _checked=False: self._export_document(fmt="html"))
+        m_help.addSeparator()
         m_help.addAction("关于 FileMap", self.show_about)
 
     def show_onboarding(self):
@@ -1013,6 +1227,8 @@ class MainWindow(QMainWindow):
         self._watch_timer.stop()
         for p in list(self._dir_watcher.directories()):
             self._dir_watcher.removePath(p)
+        if self._open_toast is not None:   # 顶层浮层无父，主窗口关闭时显式收掉
+            self._open_toast.close()
         super().closeEvent(ev)
 
     # ---- 面板定位 --------------------------------------------------------
@@ -1108,17 +1324,31 @@ class MainWindow(QMainWindow):
             self._shell_open(entry.path)
 
     def _shell_open(self, path):
+        """双击/回车/右键「打开」的文件分支。
+
+        先让出一帧显示 toast，再同步执行 open_target：ShellExecute/DDE 握手
+        会堵住 Qt 事件循环 1~2s，不先绘制反馈就会像没点中。打开本身仍在
+        主线程（本轮不改架构），返回值语义保持 None。
+        """
         link = tags.link_by_path(self.cfg, path)
         if link:
-            err = open_target(str(link.get("url") or ""))
+            target = str(link.get("url") or "")
+            name = str(link.get("name") or os.path.basename(path))
+        else:
+            target = path
+            name = os.path.basename(path)
+        token = self._toast_begin(name, QCursor.pos())
+
+        def do_open():
+            try:
+                err = open_target(target)
+            except Exception as exc:          # open_target 通常返回文本，这里兜底
+                err = str(exc)
+            self._toast_finish(token, err, name)
             if err:
                 QMessageBox.warning(self, "打开失败", err)
-                return
-            self._set_status("已在浏览器打开：" + str(link.get("name") or path))
-            return
-        err = open_target(path)
-        if err:
-            QMessageBox.warning(self, "打开失败", err)
+
+        QTimer.singleShot(30, do_open)
 
     def copy_selected(self):
         pane = self.active_pane()
@@ -2067,6 +2297,29 @@ class MainWindow(QMainWindow):
         self._set_status("已清理 %d 条记录（标签 %d / 收藏 %d%s）"
                               % (n, removed["tag"], removed["fav"], extra))
         return removed
+
+    def _export_document(self, path=None, fmt=None):
+        """导出目录结构/标签/链接/智能文件夹的可读文档；返回 (成功?, 路径)。"""
+        try:
+            try:
+                from .exportdoc import build_document
+            except ImportError:             # 顶层 filemap 导入路径
+                from exportdoc import build_document
+            try:
+                from ..common import docexport
+            except ImportError:             # 顶层 filemap 导入路径
+                from common import docexport
+            doc = build_document(self.cfg)
+            ok, result = docexport.export_document(
+                self, doc, config.CFG_DIR, "FileMap-目录手册", path=path, fmt=fmt)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return False, ""
+        if ok:
+            self._set_status("已导出目录手册：%s" % result)
+        elif result:
+            QMessageBox.warning(self, "导出失败", result)
+        return ok, result
 
     def export_summary(self):
         """汇总导出：Markdown（人读）+ JSON（全量快照），带时间戳。"""
