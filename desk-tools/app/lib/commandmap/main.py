@@ -29,6 +29,10 @@ try:
     from ..common.targets import open_target
 except ImportError:                       # 顶层 commandmap 导入路径
     from common.targets import open_target
+try:
+    from ..common.fields import read_json_file
+except ImportError:                       # 顶层 commandmap 导入路径
+    from common.fields import read_json_file
 from .config import (load_config, save_config, migrate_config,
                      unique_id, fmt_elapsed, export_bundle, validate_import_bundle,
                      merge_import_bundle, clean_smart_rule)
@@ -260,6 +264,24 @@ class CommandPanel(QMainWindow):
         self.ui_theme = name
         self._persist_access_state()
         apply_theme(QApplication.instance(), name, self.ui_font_scale)
+        self._refresh_theme_icons()
+
+    def _refresh_theme_icons(self):
+        """主题切换后清缓存并重建图标：已 setIcon 的控件不会随缓存失效自动换图。"""
+        try:
+            from .icons import clear_section_icon_cache
+            clear_section_icon_cache()
+        except ImportError:
+            pass
+        try:
+            from ..common.icons import clear_type_icon_cache
+        except ImportError:
+            from common.icons import clear_type_icon_cache
+        clear_type_icon_cache()
+        if hasattr(self, "nav_tree"):
+            self._build_tree()
+        if hasattr(self, "cmd_list"):
+            self._refresh_left()
 
     def zoom_in(self):
         self._set_font_scale(self.ui_font_scale + 1)
@@ -941,12 +963,15 @@ class CommandPanel(QMainWindow):
                     if isinstance(c, dict)))
 
     def _all_sets(self):
-        """配置里有 sets 就用它；否则按多成员标签派生一层，零侵入用户配置。
+        """配置里有 sets（或已被用户物化过）就用它；否则按多成员标签派生一层。
 
         旧实现对每个标签都全表 sum() 一遍，3000 条命令时一次搜索会退化到
         O(命令数²)（实测 40+ 秒）。这里改成单遍分组 + 缓存，命令变更后失效。
+
+        setsCustomized 标记用户已对派生集合做过删除/改名：此后即使 sets 被删空，
+        也不能再按标签派生回来，否则"删除收藏集"看起来永远无效。
         """
-        if self.sets:
+        if self.sets or self.settings.get("setsCustomized"):
             return self.sets
         fp = self._sets_fingerprint()
         cached = getattr(self, "_derived_sets_cache", None)
@@ -960,6 +985,24 @@ class CommandPanel(QMainWindow):
                    for tag, ids in sorted(members.items()) if len(ids) >= 2]
         self._derived_sets_cache = (fp, derived)
         return derived
+
+    def _is_derived_set(self, node):
+        """节点是否来自标签派生（不在用户 sets 配置里，改动会随缓存清空丢失）。"""
+        if not isinstance(node, dict) or self.sets or self.settings.get("setsCustomized"):
+            return False
+        cached = getattr(self, "_derived_sets_cache", None)
+        return cached is not None and any(n is node for n in cached[1])
+
+    def _materialize_set(self, node):
+        """编辑/删除派生集合前先落成真实集合，让操作能真正持久化。"""
+        if not self._is_derived_set(node):
+            return node
+        fresh = {"name": node.get("name", ""), "ids": list(node.get("ids") or []),
+                 "children": [], "note": node.get("note", "")}
+        self.sets.append(fresh)
+        self.settings["setsCustomized"] = True
+        self._derived_sets_cache = None
+        return fresh
 
     def _set_member_ids(self, node, seen=None):
         """收藏集成员 = 显式 ids + 所有子集合成员（递归，按节点身份带环保护）。
@@ -1331,6 +1374,10 @@ class CommandPanel(QMainWindow):
         if badge:
             text += "  [%s]" % badge
         if count is not None:
+            # count 恒为标量：历史调用曾把成员 id 列表直接传进来，
+            # 节点文本变成「收藏集  ['b01', 'b02']」且无法编辑/删除。
+            if isinstance(count, (list, tuple, set)):
+                count = len(count)
             text += "  %s%s" % (count, suffix)
         item = QTreeWidgetItem([text])
         item.setData(0, Qt.UserRole, self._nav_key(kind, key, path))
@@ -1406,7 +1453,7 @@ class CommandPanel(QMainWindow):
             path = parent_path + "." + name
             own = node.get("ids") or []
             item = self._make_nav_item(
-                name, "set", name, path, "folder", self._set_member_ids(node), depth=depth,
+                name, "set", name, path, "folder", len(self._set_member_ids(node)), depth=depth,
                 tip=self._desc_tip(name, node.get("note", ""),
                                    "单击筛选；右键可编辑描述"))
             item.setData(0, Qt.UserRole + 2, token)
@@ -1906,6 +1953,7 @@ class CommandPanel(QMainWindow):
         node = old if isinstance(old, dict) else self._nav_member_node(old)
         if node is None:
             return
+        node = self._materialize_set(node)
         label = node.get("name", "")
         dlg = NameDescDialog(
             self, title="编辑收藏集 — %s" % label, name=label,
@@ -1935,6 +1983,7 @@ class CommandPanel(QMainWindow):
         node = name if isinstance(name, dict) else self._nav_member_node(name)
         if node is None:
             return
+        node = self._materialize_set(node)
         label = node.get("name", "")
         dlg = NameDescDialog(self, title="编辑描述 — %s" % label, name=label,
                              note=node.get("note", ""), read_only=True,
@@ -1949,6 +1998,7 @@ class CommandPanel(QMainWindow):
             node = self._nav_set_node_by_path(path, name)
         if node is None:
             return
+        node = self._materialize_set(node)
         label = node.get("name", name)
         if QMessageBox.question(self, "删除收藏集",
                                 "删除收藏集「%s」？（不会删除其中的命令本体）" % label) != QMessageBox.Yes:
@@ -1995,6 +2045,7 @@ class CommandPanel(QMainWindow):
             node = value if isinstance(value, dict) else self._nav_member_node(value)
             if node is None:
                 return
+            node = self._materialize_set(node)
             label = node.get("name", value)
             ids = node.setdefault("ids", [])
             if cid in ids:
@@ -2456,7 +2507,9 @@ class CommandPanel(QMainWindow):
                 self._card_pool[cmd["id"]] = card
         card.set_selected(cmd["id"] == self.selected_id)
         item = QListWidgetItem()
-        item.setSizeHint(QSize(10, 54))
+        # 长别名/长摘要按实际内容撑高，避免固定 54px 把文本裁掉。
+        row_h = card.sizeHint().height() if attach else 54
+        item.setSizeHint(QSize(10, max(54, row_h)))
         item.setData(Qt.UserRole, cmd["id"])
         self.cmd_list.addItem(item)
         if attach:
@@ -2492,9 +2545,6 @@ class CommandPanel(QMainWindow):
                 widget = self.cmd_list.itemWidget(item)
                 if widget is None:
                     continue
-                # 可见卡片直接 setParent(None) 会瞬间变成顶层窗口（标题 python），
-                # 点击运行时会闪框；必须先隐藏、解绑，再摘到 viewport 复用。
-                widget.hide()
                 self.cmd_list.setItemWidget(item, None)
                 widget.setParent(self.cmd_list.viewport())
                 cid = item.data(Qt.UserRole)
@@ -3229,6 +3279,11 @@ class CommandPanel(QMainWindow):
         if state.stop_reason is None:
             self._bump_usage(state.cmd["id"])
             persisted = self._persist()
+            # 执行次数/最近使用已变：左树「常用 / 最近」的子节点与计数
+            # 只在 _build_tree 里生成，必须在此主动重建，否则要等下次点导航。
+            # 桩对象/嵌入方可能没有完整树，缺失时跳过而不影响收尾。
+            if hasattr(self, "_build_tree"):
+                self._build_tree()
         states = self.active_by_id.get(state.cmd["id"])
         if states is not None:
             states.discard(state)
@@ -3266,6 +3321,19 @@ class CommandPanel(QMainWindow):
             self.run_command(cmd["id"])
 
 
+def _saved_access_state():
+    """构造窗口前读取主题/字体档位，让首屏图标按真实主题绘制而非默认 dark。"""
+    try:
+        raw, _err = read_json_file(CONFIG_PATH)
+        ui = raw.get("ui") if isinstance(raw, dict) else None
+        ui = ui if isinstance(ui, dict) else {}
+        theme = ui.get("theme", "dark")
+        return (theme if theme in ("dark", "light") else "dark",
+                clamp_font_scale(ui.get("fontScale", 0)))
+    except Exception:
+        return "dark", 0
+
+
 def main():
     rotate_log_if_needed()   # 启动时检查一次；超限则旧文件转 .old，本次从空文件开始
     atexit.register(close_log)
@@ -3289,8 +3357,10 @@ def main():
     app = QApplication(sys.argv)
     app.setFont(system_font())
     app.setWindowIcon(make_app_icon())
-    app.setStyleSheet(QSS)          # 唯一一次全局样式设置
+    # 主题/字体档位必须在构造窗口前落地：图标工厂读 app.property("theme")，
+    # 构造期创建的 QIcon 会按主题缓存，晚一步设置会让浅色用户首屏拿到暗色图标。
+    saved_theme, saved_scale = _saved_access_state()
+    apply_theme(app, saved_theme, saved_scale)   # 唯一一次全局样式设置
     window = CommandPanel()
-    apply_theme(app, window.ui_theme, window.ui_font_scale)
     window.show()
     sys.exit(app.exec())

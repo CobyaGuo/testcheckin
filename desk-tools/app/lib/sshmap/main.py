@@ -4,6 +4,10 @@ try:
     from ..common.qss import refresh_style
 except ImportError:
     from common.qss import refresh_style
+try:
+    from ..common.fields import read_json_file
+except ImportError:
+    from common.fields import read_json_file
 from .common import *
 from .common import _log_event
 from .config import *
@@ -231,6 +235,17 @@ class SSHMap(QMainWindow):
         self.ui_theme = name
         self._persist_access_state()
         apply_theme(QApplication.instance(), name, self.ui_font_scale)
+        self._refresh_theme_icons()
+
+    def _refresh_theme_icons(self):
+        """切主题后清公共类型图标缓存并重建左树，已 setIcon 的项不会自动换图。"""
+        try:
+            from ..common.icons import clear_type_icon_cache
+        except ImportError:
+            from common.icons import clear_type_icon_cache
+        clear_type_icon_cache()
+        if hasattr(self, "nav_tree"):
+            self._rebuild_nav()
 
     def zoom_in(self):
         self._set_font_scale(self.ui_font_scale + 1)
@@ -2534,6 +2549,10 @@ class SSHMap(QMainWindow):
                 self.pills_layout.addWidget(widget)
             for widget in drawer:
                 self.drawer_pills_layout.addWidget(widget)
+            # detach 时显式 hide() 过，addWidget 不保证恢复可见；
+            # 否则快捷命令区会出现「控件还在但看不到」。
+            for widget in main + drawer:
+                widget.show()
             if getattr(self, "pending_risk", None) is not None:
                 for widget in main + drawer:
                     _safe_set_enabled(widget, False)
@@ -3046,6 +3065,10 @@ class SSHMap(QMainWindow):
         self.settings["recent_ids"] = list(self.recent_ids)
         self._visible_cache = None
         self._schedule_usage_persist()
+        # 常用/最近的子节点由导航指纹决定：只写数据不刷 UI 时，
+        # 用户要等切 tab / 点导航才看到更新。指纹未变时此调用是 O(1)。
+        if hasattr(self, "_refresh_nav_if_changed"):
+            self._refresh_nav_if_changed()
 
     def _risk_gate(self, session, text, source, cmd_id=None):
         """高危命令先拦截，返回 True 表示可以直接发送。"""
@@ -3544,6 +3567,19 @@ class SSHMap(QMainWindow):
             super().closeEvent(event)
 
 
+def _saved_access_state():
+    """构造窗口前读主题/字体档位，避免类型图标按默认 dark 缓存首帧。"""
+    try:
+        raw, _err = read_json_file(SETTINGS_PATH)
+        ui = raw.get("ui") if isinstance(raw, dict) else None
+        ui = ui if isinstance(ui, dict) else {}
+        theme = ui.get("theme", "dark")
+        return (theme if theme in ("dark", "light") else "dark",
+                clamp_font_scale(ui.get("fontScale", 0)))
+    except Exception:
+        return "dark", 0
+
+
 def main():
     for message in ensure_configs():
         print(message, file=sys.stderr)
@@ -3565,7 +3601,9 @@ def main():
     app = QApplication(sys.argv)
     app.setFont(QFont(UI_FONT, 9))
     app.setWindowIcon(make_app_icon())
+    # 主题必须早于窗口构造：图标工厂读 app.property("theme") 并按主题缓存。
+    saved_theme, saved_scale = _saved_access_state()
+    apply_theme(app, saved_theme, saved_scale)  # 唯一一次全局样式设置
     window = SSHMap()
-    apply_theme(app, window.ui_theme, window.ui_font_scale)  # 唯一一次全局样式设置
     window.show()
     sys.exit(app.exec())

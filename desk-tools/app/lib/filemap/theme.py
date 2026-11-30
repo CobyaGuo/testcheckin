@@ -149,6 +149,12 @@ def apply_theme(app, name="dark", scale=0):
     try:
         from . import icons
         icons._CACHE.clear()
+        icons._MAC_CACHE.clear()       # dot / tagged 图标同样按主题着色
+    except Exception:
+        pass
+    try:
+        from . import fsmodel
+        fsmodel._ICON_CACHE.clear()    # 目录/扩展名图标缓存里也存着主题相关 QIcon
     except Exception:
         pass
     try:

@@ -22,15 +22,18 @@ CFG_DIR = _TOOLS_DIR / "cfg"
 CONFIG_PATH = CFG_DIR / "filemap.json"
 LEGACY_CONFIG_PATH = CFG_DIR / "commander.json"   # 品牌改名前的用户配置，首次运行自动接管
 
+# 默认值只存 ~ 占位符：模块导入期就 expanduser 会把当前电脑的用户名固化进
+# 配置，换电脑/换账户后这些绝对路径全部失效。真正的解析放在 load() 里按
+# 当前运行环境完成，必要时按名称回退到系统标准目录。
 DEFAULTS = {
     "favorites": [
-        {"name": "桌面", "path": os.path.expanduser("~/Desktop")},
-        {"name": "下载", "path": os.path.expanduser("~/Downloads")},
-        {"name": "文档", "path": os.path.expanduser("~/Documents")},
+        {"name": "桌面", "path": "~/Desktop"},
+        {"name": "下载", "path": "~/Downloads"},
+        {"name": "文档", "path": "~/Documents"},
     ],
     "panes": [
-        {"tabs": [{"path": os.path.expanduser("~")}]},
-        {"tabs": [{"path": os.path.expanduser("~")}]},
+        {"tabs": [{"path": "~"}]},
+        {"tabs": [{"path": "~"}]},
     ],
     "active_pane": 0,
     "show_hidden": False,
@@ -70,6 +73,73 @@ def _valid_favorite(fav):
     return (isinstance(fav, dict)
             and isinstance(fav.get("name"), str) and fav["name"].strip()
             and isinstance(fav.get("path"), str) and fav["path"].strip())
+
+
+_STANDARD_FOLDERS = (
+    ("桌面", "DesktopLocation"), ("下载", "DownloadLocation"),
+    ("文档", "DocumentsLocation"), ("图片", "PicturesLocation"),
+    ("音乐", "MusicLocation"), ("视频", "VideosLocation"),
+)
+
+
+def _standard_folder(name):
+    """按中文收藏名取当前系统的真实位置（覆盖 OneDrive/重定向目录）。"""
+    text = str(name or "")
+    if not text:
+        return ""
+    try:
+        from PySide6.QtCore import QStandardPaths
+        for label, attr in _STANDARD_FOLDERS:
+            if label in text:
+                loc = QStandardPaths.writableLocation(getattr(QStandardPaths, attr))
+                if loc:
+                    return os.path.normpath(loc)
+    except Exception:
+        pass
+    for label, folder in (("桌面", "Desktop"), ("下载", "Downloads"),
+                          ("文档", "Documents"), ("图片", "Pictures"),
+                          ("音乐", "Music"), ("视频", "Videos")):
+        if label in text:
+            return os.path.normpath(os.path.join(os.path.expanduser("~"), folder))
+    return ""
+
+
+def _resolve_favorite_path(path, name=None):
+    """解析收藏路径：先展开 ~ / 环境变量，失效时按名称重定位到当前电脑。"""
+    raw = str(path or "").strip()
+    if not raw:
+        return raw
+    resolved = os.path.expandvars(os.path.expanduser(raw))
+    if os.path.isdir(resolved):
+        return resolved
+    alt = _standard_folder(name)
+    if alt and os.path.isdir(alt):
+        return alt
+    return resolved
+
+
+def _resolve_pane_path(path):
+    """解析标签页路径；旧机器的 C:\\Users\\<别人> 映射到当前用户同名子目录。"""
+    raw = str(path or "").strip()
+    if not raw:
+        return raw
+    resolved = os.path.expandvars(os.path.expanduser(raw))
+    if os.path.isdir(resolved):
+        return resolved
+    home = os.path.normpath(os.path.expanduser("~"))
+    parent = os.path.dirname(home)
+    try:
+        rel = os.path.relpath(resolved, parent)
+    except ValueError:                       # 跨盘符，无法相对
+        return resolved
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return resolved
+    parts = rel.split(os.sep)
+    if parts and os.path.normcase(parts[0]) != os.path.normcase(os.path.basename(home)):
+        candidate = os.path.normpath(os.path.join(home, *parts[1:]))
+        if os.path.isdir(candidate):
+            return candidate
+    return resolved
 
 
 def load(defaults=None):
@@ -113,8 +183,7 @@ def load(defaults=None):
                 good.append(fav)
             else:
                 _warn("已忽略第 %d 条无效收藏（缺少名称或路径）" % (i + 1))
-        if len(good) != len(favs):
-            merged["favorites"] = good
+        merged["favorites"] = good
     elif favs is not None:
         _warn("收藏配置格式错误，已按默认常用目录启动")
         merged["favorites"] = json.loads(json.dumps(
@@ -168,6 +237,18 @@ def load(defaults=None):
     if idx != active or idx not in (0, 1):
         _warn("活动面板配置无效（%r），已归一到 %d" % (active, max(0, min(1, idx))))
     merged["active_pane"] = max(0, min(1, idx))
+
+    # 路径统一在此解析一次（覆盖用户配置与兜底默认值）：~ 占位符展开，
+    # 旧电脑的绝对路径按收藏名/用户目录重定位到当前电脑，避免换机后点不动。
+    for fav in merged.get("favorites", []):
+        if isinstance(fav, dict) and isinstance(fav.get("path"), str):
+            fav["path"] = _resolve_favorite_path(fav["path"], fav.get("name"))
+    for pane in merged.get("panes", []):
+        if not isinstance(pane, dict):
+            continue
+        for tab in pane.get("tabs", []):
+            if isinstance(tab, dict) and isinstance(tab.get("path"), str):
+                tab["path"] = _resolve_pane_path(tab["path"])
 
     # 旧颜色标签 → 命名层级标签：启动时一次性迁移并落盘
     from . import tags

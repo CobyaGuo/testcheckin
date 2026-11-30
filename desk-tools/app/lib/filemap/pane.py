@@ -117,6 +117,37 @@ class _FileDragViewMixin:
             self.setDropIndicatorShown(True)
             self.setDefaultDropAction(Qt.MoveAction)
 
+    def _event_pos(self, event):
+        try:
+            return event.position().toPoint()
+        except AttributeError:               # 旧版 PySide6
+            return event.pos()
+
+    def mousePressEvent(self, event):
+        # 记录按下点是否落在已选中项上：从已选中项起拖 = 拖放文件；
+        # 从未选中项起拖 = 橡皮筋框选。Qt 默认在 dragEnabled 时把后者
+        # 也吃掉当拖放，导致「在文件上按下拖动多选」完全不可用。
+        self._drag_press_on_selected = False
+        index = self.indexAt(self._event_pos(event))
+        if index.isValid() and self.selectionModel() is not None:
+            self._drag_press_on_selected = bool(self.selectionModel().isSelected(index))
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        ctrl = bool(event.modifiers() & Qt.ControlModifier)
+        if (not getattr(self, "_drag_press_on_selected", True)
+                and not ctrl and self.dragEnabled()
+                and (event.buttons() & Qt.LeftButton)):
+            # 临时关闭拖放，让 QAbstractItemView 进入 ExpandingState 画橡皮筋；
+            # 拖放手势本身仍保留（从已选中项起拖，或按住 Ctrl 起拖）。
+            self.setDragEnabled(False)
+            try:
+                super().mouseMoveEvent(event)
+            finally:
+                self.setDragEnabled(True)
+            return
+        super().mouseMoveEvent(event)
+
     def _drag_entries(self):
         out, seen = [], set()
         # selectedRows() 只在整行被选中时返回行（编程式 select(index) 不算），
@@ -878,7 +909,7 @@ class FilePane(QWidget):
         path = path.strip()
         if not path:
             return
-        path = os.path.normpath(os.path.expandvars(path))
+        path = os.path.normpath(os.path.expandvars(os.path.expanduser(path)))
         if not os.path.isdir(path):
             self._set_path_text(self.model.path)
             return

@@ -3,7 +3,24 @@
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication
+try:
+    from ..common.icons import (glyph_pixmap as _glyph_pixmap, glyph_icon as _glyph_icon,
+                                emoji_font_available as _emoji_font_available)
+except ImportError:
+    from common.icons import (glyph_pixmap as _glyph_pixmap, glyph_icon as _glyph_icon,
+                              emoji_font_available as _emoji_font_available)
 _CACHE = {}
+
+# 恢复 emoji 观感：同名优先用彩色字形；缺字体时回退下方 QPainter 矢量路径。
+_GLYPH_EMOJI = {
+    "rename": "✏️", "view": "👁️", "edit": "📝", "copy": "📋", "move": "📦",
+    "folder_new": "📁", "folder": "📁", "explorer": "🗂️", "trash": "🗑️",
+    "search": "🔍", "columns": "↔️", "tree": "🌳", "up": "⬆️",
+    "back": "⬅️", "forward": "➡️", "refresh": "🔄", "terminal": "⌨️",
+    "globe": "🌐", "tag": "🏷️", "monitor": "🖥️", "download": "⬇️",
+    "photo": "🖼️", "music": "🎵", "film": "🎬", "list": "📜", "link": "🔗",
+    "home": "🏠", "settings": "⚙️", "info": "ℹ️", "ok": "✅",
+}
 _MAC_CACHE = {}
 _PAL = {
     "dark": {"stroke": "#8b93a5", "accent": "#7cb0ff", "danger": "#f87171", "edge": "#0000003c", "paper": "#e8eaf0"},
@@ -83,7 +100,17 @@ def _vector_pixmap(shape, size):
     p.end()
     return pm
 def icon(name):
-    name = str(name or ""); key = ("vec", name)
+    name = str(name or "")
+    glyph = _GLYPH_EMOJI.get(name, "")
+    if glyph and _emoji_font_available():
+        key = ("emoji", glyph)
+        if key in _CACHE: return _CACHE[key]
+        ic = QIcon()
+        for sz in (16, 20, 32, 64):
+            ic.addPixmap(_glyph_pixmap(glyph, sz, min_pixel=8))
+        _CACHE[key] = ic
+        return ic
+    key = ("vec", name)
     if key in _CACHE: return _CACHE[key]
     ic = QIcon()
     for sz in (16, 20, 32, 64): ic.addPixmap(_vector_pixmap(_EMOJI.get(name, "dot"), sz))

@@ -193,6 +193,8 @@ class MidEntry(QFrame):
         icon = _type_icon_label(_cmd_type(cmd), 16)
         name = QLabel(cmd["alias"])
         name.setObjectName("alias")
+        name.setWordWrap(True)          # 长别名换行展示，固定行高不再裁掉尾部
+        name.setMinimumWidth(1)
         head.addWidget(icon)
         head.addWidget(name, 1)
         self._hits = []
@@ -207,6 +209,7 @@ class MidEntry(QFrame):
         root.addLayout(head)
         info_label = QLabel(info)
         info_label.setObjectName("muted")
+        info_label.setWordWrap(True)
         self.setToolTip(_desc_tooltip(cmd))
         root.addWidget(info_label)
         self._icon = icon

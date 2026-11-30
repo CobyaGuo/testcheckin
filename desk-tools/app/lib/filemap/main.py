@@ -28,6 +28,10 @@ try:
     from ..common.targets import open_target
 except ImportError:                       # lib.filemap 顶层导入路径
     from common.targets import open_target
+try:
+    from ..common.fields import read_json_file
+except ImportError:                       # lib.filemap 顶层导入路径
+    from common.fields import read_json_file
 from . import icons
 
 from . import config
@@ -1641,6 +1645,17 @@ class MainWindow(QMainWindow):
         self.cfg["theme"] = name
         self._persist_access_state()
         apply_theme(QApplication.instance(), name, self.ui_font_scale)
+        self._refresh_theme_icons()
+
+    def _refresh_theme_icons(self):
+        """主题切换后重设已创建的 QIcon（清缓存不会自动刷新已 setIcon 的控件）。"""
+        for btn in self.findChildren(QPushButton):
+            name = btn.objectName() or ""
+            if name.startswith("act:"):
+                btn.setIcon(icons.icon(name[4:]))
+        if hasattr(self, "fav_bar"):
+            self._rebuild_fav_bar()
+        self.update()
 
     def zoom_in(self):
         self._set_font_scale(self.ui_font_scale + 1)
@@ -2674,6 +2689,19 @@ def _register_app_identity():
         pass
 
 
+def _saved_access_state():
+    """窗口构造前读主题/字体档位，避免图标工厂按默认 dark 缓存首帧。"""
+    try:
+        raw, _err = read_json_file(config.CONFIG_PATH)
+        ui = raw.get("ui") if isinstance(raw, dict) else None
+        ui = ui if isinstance(ui, dict) else {}
+        theme = raw.get("theme", "dark") if isinstance(raw, dict) else "dark"
+        return (theme if theme in ("dark", "light") else "dark",
+                clamp_font_scale(ui.get("fontScale", 0)))
+    except Exception:
+        return "dark", 0
+
+
 def main():
     # 尽早注册：早于 QApplication / 任何窗口创建，更理想是在 FileMap.pyw
     # 入口最顶部（那里已调用 _early_app_identity），此处为 -m/直接运行的兜底。
@@ -2682,8 +2710,10 @@ def main():
         sys.exit(0)
     app = QApplication(sys.argv)
     app.setApplicationName("filemap")
-    # 主题在窗口构造完成后应用一次（见下方 apply_theme）：避免启动阶段重复
-    # setStyleSheet（约 32ms/次），light 用户也不会先闪一帧 dark。
+    # 唯一一次全局主题应用，早于窗口构造：图标工厂读 app.property("theme")
+    # 并按主题缓存，构造后再设置会让浅色用户首屏拿到暗色/通用图标。
+    saved_theme, saved_scale = _saved_access_state()
+    apply_theme(app, saved_theme, saved_scale)
     # 图标只在 app 上设置一次（单例 QIcon），窗口继承应用图标；不要在
     # MainWindow.__init__ 里再构造第二份 QIcon，两份实例会导致窗口级图标
     # 可能为空而覆盖应用级设置。
@@ -2691,8 +2721,6 @@ def main():
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
     win = MainWindow()
-    # 唯一一次全局主题应用：构造期保持 app.styleSheet 不变（X-07 约定）。
-    apply_theme(app, win.cfg.get("theme", "dark"), win.ui_font_scale)
     win.show()
     _register_window_handle(int(win.winId()))
     sys.exit(app.exec())

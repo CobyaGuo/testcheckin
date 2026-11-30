@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """SSHMap：左树矢量图标与窗口图标（纯 QPainter 绘制，不依赖字体）。"""
 try:
-    from ..common.icons import type_pixmap, type_icon
+    from ..common.icons import type_pixmap, type_icon, glyph_icon, emoji_font_available
 except ImportError:
-    from common.icons import type_pixmap, type_icon
+    from common.icons import type_pixmap, type_icon, glyph_icon, emoji_font_available
 from .common import *
 
 # ---------------------------------------------------------------------------
@@ -11,9 +11,22 @@ from .common import *
 # ---------------------------------------------------------------------------
 _ICON_CACHE = {}
 
+# 导航分区恢复 emoji 观感；缺字体时自动走下方 QPainter 矢量路径。
+_NAV_EMOJI = {
+    "stats": "📊", "frequent": "🔥", "freq": "🔥", "recent": "🕒",
+    "sets": "📁", "set": "📁", "smarts": "⭐", "smart": "⭐",
+    "tags": "🏷️", "tag": "🏷️", "env": "📁", "group": "🏷️",
+    "hosts": "🖥️", "host": "🖥️", "commands": "⌨️", "command": "⌨️",
+    "sessions": "🔗", "session": "🔗", "new": "➕", "send": "➤",
+    "fill": "⬇️", "risk": "⚠️",
+}
+
 
 def nav_icon(kind, size=16):
-    """按导航分区返回 QIcon；图形与 CommandMap 类型图标同一套手绘风格。"""
+    """按导航分区返回 QIcon：emoji 优先，缺字体时回退 QPainter 矢量。"""
+    glyph = _NAV_EMOJI.get(str(kind or ""), "")
+    if glyph and emoji_font_available():
+        return glyph_icon(glyph, size, min_pixel=13)
     key = (kind, size)
     icon = _ICON_CACHE.get(key)
     if icon is not None:

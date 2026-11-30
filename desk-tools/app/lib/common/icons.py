@@ -4,6 +4,8 @@
 CommandMap 与 SSHMap 的 type_pixmap 原本逐行相同；三模块的 emoji 绘制也只
 差字号下限。这里统一实现，模块入口只做缓存与别名，视觉输出保持不变。
 """
+import os
+
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap,
@@ -15,6 +17,37 @@ _TYPE_PIXMAP_CACHE = {}
 
 _EMOJI_FAMILIES = ["Segoe UI Emoji", "Apple Color Emoji",
                    "Noto Color Emoji", "Segoe UI Symbol"]
+
+# 产品决策：UI 图标恢复 emoji 字形；矢量绘制保留为缺字体环境的回退，
+# 避免旧版缺字体时渲染成方框。类型 emoji 与矢量类型一一对应。
+_TYPE_EMOJI = {
+    "shell": "🖥️", "cmd": "💻", "python": "🐍",
+    "open": "🌐", "file": "📄",
+}
+_EMOJI_FONT_OK = None
+
+
+def emoji_font_available():
+    """系统是否装了 emoji 字体；缺字体时调用方应回退到 QPainter 矢量图标。"""
+    global _EMOJI_FONT_OK
+    if _EMOJI_FONT_OK is None:
+        try:
+            from PySide6.QtGui import QFontDatabase  # noqa: F401
+            from PySide6.QtWidgets import QApplication
+            if QApplication.instance() is None:
+                return False          # QFontDatabase 需要 app；不缓存，等 app 建好再判
+            families = {str(f).lower() for f in QFontDatabase.families()}
+            _EMOJI_FONT_OK = any(str(f).lower() in families for f in _EMOJI_FAMILIES)
+        except Exception:
+            return False              # 异常也不缓存，避免测试/嵌入方提前触发后永久降级
+        if not _EMOJI_FONT_OK and os.name == "nt":
+            # Windows 的 Segoe UI Emoji 有时不出现在 families() 里（fallback 字体），
+            # 直接认字体文件，避免明明有 emoji 却退回矢量。
+            windir = os.environ.get("WINDIR", r"C:\Windows")
+            _EMOJI_FONT_OK = any(
+                os.path.exists(os.path.join(windir, "Fonts", name))
+                for name in ("seguiemj.ttf", "seguiemj.ttc"))
+    return _EMOJI_FONT_OK
 
 # 类型图标底色/描边按主题取色，缓存键必须带上主题；浅色主题沿用 FileMap 的
 # 米灰纸感（#f3f6fb 底、#9aa6b8 边），不再把深色板 #111a2c 硬编码进去。
@@ -189,5 +222,10 @@ def type_pixmap(typ, size=16):
 
 
 def type_icon(typ, size=16):
-    """类型图标的 QIcon 形式（树节点/工具栏用）。"""
+    """类型图标：优先 emoji 字形，缺字体时回退 QPainter 矢量绘制。"""
+    typ = (typ or "").lower()
+    if typ not in _TYPE_EMOJI:
+        typ = "file"
+    if emoji_font_available():
+        return glyph_icon(_TYPE_EMOJI[typ], size)
     return QIcon(type_pixmap(typ, size))

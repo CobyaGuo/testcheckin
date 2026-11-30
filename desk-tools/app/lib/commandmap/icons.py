@@ -5,9 +5,11 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen
 from PySide6.QtWidgets import QApplication
 
 try:
-    from ..common.icons import glyph_pixmap as _glyph_pixmap, type_pixmap, type_icon
+    from ..common.icons import (glyph_pixmap as _glyph_pixmap, glyph_icon, type_pixmap,
+                                type_icon, emoji_font_available)
 except ImportError:
-    from common.icons import glyph_pixmap as _glyph_pixmap, type_pixmap, type_icon
+    from common.icons import (glyph_pixmap as _glyph_pixmap, glyph_icon, type_pixmap,
+                              type_icon, emoji_font_available)
 
 # ---- 左树图标：emoji 渲染成 16px 小 QIcon（对齐 filemap 原生树风格）----
 # 原生 QTreeWidget 用 setIcon 显示，不再自绘大 emoji / 虚线大括号 / 彩色分区框。
@@ -35,6 +37,14 @@ _SECTION_PALETTES = {
 }
 _SECTION_ICON_CACHE = {}
 
+# 左树分区恢复 emoji 观感；缺字体时自动走下方 QPainter 矢量路径。
+_SECTION_EMOJI = {
+    "freq": "🔥", "recent": "🕒", "sets": "📁", "set": "📁", "folder": "📁",
+    "smart": "⭐", "smarts": "⭐", "tags": "🏷️", "tag": "🏷️",
+    "link": "🌐", "links": "🌐", "all": "📊", "stats": "📊",
+    "cmd": "📄", "command": "⌨️", "new": "➕", "send": "➤",
+}
+
 
 def _section_theme():
     try:
@@ -56,9 +66,12 @@ def clear_section_icon_cache(theme=None):
 
 
 def section_icon(kind, size=16):
-    """按分区/节点语义返回矢量 QIcon；纯 QPainter 路径，无 emoji、无内联色值。"""
+    """按分区/节点语义返回图标：emoji 优先，缺字体时回退 QPainter 矢量。"""
     kind = kind or ""
     size = int(size)
+    glyph = _SECTION_EMOJI.get(kind, "")
+    if glyph and emoji_font_available():
+        return glyph_icon(glyph, size, min_pixel=13)
     theme = _section_theme()
     key = (kind, size, theme)
     icon = _SECTION_ICON_CACHE.get(key)
