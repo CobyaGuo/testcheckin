@@ -31,9 +31,9 @@
     { "name": "最近搜索", "short_name": "搜索", "url": "./index.html?action=search" }
   ],
   "icons": [
-    { "src": "./marknote-notes-192.20261130-192307-213.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "./marknote-notes-512.20261130-192307-213.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "./marknote-notes-maskable-512.20261130-192307-213.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
-    { "src": "./marknote-notes.20261130-192307-213.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+    { "src": "./marknote-notes-192.20261130-195137-249.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./marknote-notes-512.20261130-195137-249.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./marknote-notes-maskable-512.20261130-195137-249.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "./marknote-notes.20261130-195137-249.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
   ]
 }
