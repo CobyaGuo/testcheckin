@@ -237,6 +237,15 @@ class MidEntry(QFrame):
             self._hits = []
             for hit in hits:
                 self._add_hit(hit)
+        # 复用卡片文本变长（别名换行 / 摘要换行 / 新增命中小签）后必须同步
+        # 重算布局：updateGeometry() 只异步发请求，_append_card 紧接着取
+        # sizeHint() 时拿到的仍是旧值，QListWidget 会沿用旧行高把条目裁掉，
+        # 表现为「执行后内容变化的那条被裁、看起来只剩一条」。
+        layout = self.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+        self.updateGeometry()
         return True
 
     def mousePressEvent(self, event):

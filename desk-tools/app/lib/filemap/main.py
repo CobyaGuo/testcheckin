@@ -98,33 +98,39 @@ def make_app_icon():
     app / window 用的是同一个 QIcon 对象。图标外观：文件夹 + 双栏分隔。
     """
     global _APP_ICON
-    if _APP_ICON is not None:
+    if _APP_ICON is not None and not _APP_ICON.isNull():
         return _APP_ICON
     from PySide6.QtCore import QRectF
     from PySide6.QtGui import QPainter, QPixmap, QBrush
-    pm = QPixmap(128, 128)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    # 文件夹后片（浅色）
-    p.setPen(Qt.NoPen)
-    p.setBrush(QBrush(QColor("#3b82f6")))
-    p.drawRoundedRect(QRectF(12, 26, 104, 82), 12, 12)
-    p.setBrush(QBrush(QColor("#60a5fa")))
-    p.drawRoundedRect(QRectF(12, 20, 56, 26), 10, 10)
-    # 文件夹主体
-    p.setBrush(QBrush(QColor("#1d4ed8")))
-    p.drawRoundedRect(QRectF(8, 40, 112, 72), 12, 12)
-    # 双栏分隔：竖线 + 两条内容线，呼应双栏文件管理器
-    p.setPen(QPen(QColor("#dbeafe"), 4, Qt.SolidLine, Qt.RoundCap))
-    p.drawLine(64, 60, 64, 100)
-    p.setPen(QPen(QColor("#93c5fd"), 5, Qt.SolidLine, Qt.RoundCap))
-    p.drawLine(22, 62, 50, 62)
-    p.drawLine(22, 80, 50, 80)
-    p.drawLine(78, 62, 106, 62)
-    p.drawLine(78, 80, 106, 80)
-    p.end()
-    _APP_ICON = QIcon(pm)
+    # 多尺寸：Windows 任务栏/Alt+Tab/资源管理器在不同 DPI 取不同尺寸，
+    # 单一 128px 在慢机器或高 DPI 下缩放失败会显示默认图标。
+    icon = QIcon()
+    for sz in (16, 32, 48, 64, 128):
+        s = sz / 128.0
+        pm = QPixmap(sz, sz)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        # 文件夹后片（浅色）
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor("#3b82f6")))
+        p.drawRoundedRect(QRectF(12 * s, 26 * s, 104 * s, 82 * s), 12 * s, 12 * s)
+        p.setBrush(QBrush(QColor("#60a5fa")))
+        p.drawRoundedRect(QRectF(12 * s, 20 * s, 56 * s, 26 * s), 10 * s, 10 * s)
+        # 文件夹主体
+        p.setBrush(QBrush(QColor("#1d4ed8")))
+        p.drawRoundedRect(QRectF(8 * s, 40 * s, 112 * s, 72 * s), 12 * s, 12 * s)
+        # 双栏分隔：竖线 + 两条内容线，呼应双栏文件管理器
+        p.setPen(QPen(QColor("#dbeafe"), 4 * s, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(64 * s, 60 * s, 64 * s, 100 * s)
+        p.setPen(QPen(QColor("#93c5fd"), 5 * s, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(22 * s, 62 * s, 50 * s, 62 * s)
+        p.drawLine(22 * s, 80 * s, 50 * s, 80 * s)
+        p.drawLine(78 * s, 62 * s, 106 * s, 62 * s)
+        p.drawLine(78 * s, 80 * s, 106 * s, 80 * s)
+        p.end()
+        icon.addPixmap(pm)
+    _APP_ICON = icon
     return _APP_ICON
 
 

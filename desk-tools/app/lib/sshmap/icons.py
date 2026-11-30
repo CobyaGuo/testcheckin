@@ -131,45 +131,54 @@ def section_icon(kind, size=16):
 # ---- 命令类型图标：shell / cmd / python / open 与 CommandMap 同一套手绘风格 ----
 # type_pixmap / type_icon 已迁至 lib.common.icons；保留符号供现有导入使用。
 
+_APP_ICON = None
+
+
 def make_app_icon():
-    """代码绘制窗口/任务栏图标（无外部资产文件）：终端卡片 + 提示符 + 绿色链路徽标（SSH 连接）。"""
-    from PySide6.QtCore import QRectF
+    """进程内唯一 QIcon（单例）：终端卡片 + 提示符 + 绿色链路徽标（SSH）。
+
+    多尺寸绘制避免慢机器/高 DPI 下单一 128px 缩放失败显示默认图标；
+    入口 AppUserModelID 已在 SSHMap.pyw 顶部（导入 Qt 前）注册。
+    """
+    global _APP_ICON
+    if _APP_ICON is not None and not _APP_ICON.isNull():
+        return _APP_ICON
     from PySide6.QtGui import QIcon, QPainter, QPixmap, QPen
 
-    pm = QPixmap(128, 128)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    # 圆角终端卡片
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor("#111a2c"))
-    p.drawRoundedRect(QRectF(6, 6, 116, 116), 26, 26)
-    # 顶部标题条（上圆角，下补直角）
-    p.setBrush(QColor("#1d2b4a"))
-    p.drawRoundedRect(QRectF(6, 6, 116, 36), 26, 26)
-    p.drawRect(QRectF(6, 26, 116, 16))
-    for idx, color in enumerate(("#ff6b6b", "#f5c04e", "#3ddc97")):
-        p.setBrush(QColor(color))
-        p.drawEllipse(QRectF(22 + idx * 16, 19, 10, 10))
-    # 提示符 ">"
-    p.setPen(QPen(QColor("#e8eef9"), 9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    p.drawLine(32, 60, 54, 78)
-    p.drawLine(54, 78, 32, 96)
-    # 光标 "_"
-    p.setPen(QPen(QColor("#3ddc97"), 9, Qt.SolidLine, Qt.RoundCap))
-    p.drawLine(64, 96, 90, 96)
-    # 右下角绿色圆徽 + 链环（连接/链路意象）
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor("#3ddc97"))
-    p.drawEllipse(QRectF(88, 84, 32, 32))
-    chain_pen = QPen(QColor("#0d1017"), 4.5)
-    p.setPen(chain_pen)
-    p.setBrush(Qt.NoBrush)
-    for cx, cy in ((99.5, 103.5), (108.5, 96.5)):
-        p.save()
-        p.translate(cx, cy)
-        p.rotate(-45)
-        p.drawEllipse(QRectF(-9, -5.5, 18, 11))
-        p.restore()
-    p.end()
-    return QIcon(pm)
+    icon = QIcon()
+    for sz in (16, 32, 48, 64, 128):
+        s = sz / 128.0
+        pm = QPixmap(sz, sz)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#111a2c"))
+        p.drawRoundedRect(QRectF(6 * s, 6 * s, 116 * s, 116 * s), 26 * s, 26 * s)
+        p.setBrush(QColor("#1d2b4a"))
+        p.drawRoundedRect(QRectF(6 * s, 6 * s, 116 * s, 36 * s), 26 * s, 26 * s)
+        p.drawRect(QRectF(6 * s, 26 * s, 116 * s, 16 * s))
+        for idx, color in enumerate(("#ff6b6b", "#f5c04e", "#3ddc97")):
+            p.setBrush(QColor(color))
+            p.drawEllipse(QRectF((22 + idx * 16) * s, 19 * s, 10 * s, 10 * s))
+        p.setPen(QPen(QColor("#e8eef9"), 9 * s, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(32 * s, 60 * s, 54 * s, 78 * s)
+        p.drawLine(54 * s, 78 * s, 32 * s, 96 * s)
+        p.setPen(QPen(QColor("#3ddc97"), 9 * s, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(64 * s, 96 * s, 90 * s, 96 * s)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#3ddc97"))
+        p.drawEllipse(QRectF(88 * s, 84 * s, 32 * s, 32 * s))
+        chain_pen = QPen(QColor("#0d1017"), 4.5 * s)
+        p.setPen(chain_pen)
+        p.setBrush(Qt.NoBrush)
+        for cx, cy in ((99.5, 103.5), (108.5, 96.5)):
+            p.save()
+            p.translate(cx * s, cy * s)
+            p.rotate(-45)
+            p.drawEllipse(QRectF(-9 * s, -5.5 * s, 18 * s, 11 * s))
+            p.restore()
+        p.end()
+        icon.addPixmap(pm)
+    _APP_ICON = icon
+    return icon

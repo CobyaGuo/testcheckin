@@ -1183,16 +1183,22 @@ class CommandPanel(QMainWindow):
         if cid not in self._lazy_rows:
             return
         card = self._card_pool.pop(cid, None)
+        cmd = self._find_command(cid)
+        if cmd is None:
+            return
+        info = self._entry_info(cmd)
         if card is None:
-            cmd = self._find_command(cid)
-            if cmd is None:
-                return
-            info = self._entry_info(cmd)
             card = MidEntry(cmd, info)
             card.clicked.connect(self.select_command)
             card.double_clicked.connect(self._on_mid_double_clicked)
-            card.update_entry(cmd, info)
+        else:
+            # 复用池里的卡片可能停留在上次筛选时的文本/命中标签；物化前
+            # 一律刷新，避免「点开惰性行显示的是旧内容」。
+            card.update_entry(cmd, info, self._hit_fields(cmd))
         self.cmd_list.setItemWidget(item, card)
+        # 惰性行原本是固定 54px 的纯文本占位；挂上真实卡片后必须按卡片
+        # 实际 sizeHint 重设行高，否则长别名/长摘要被裁，看起来「显示不全」。
+        item.setSizeHint(QSize(10, max(54, card.sizeHint().height())))
         self._lazy_rows.discard(cid)
 
     def _on_item_pressed(self, item):
@@ -1541,8 +1547,29 @@ class CommandPanel(QMainWindow):
             default = item.data(0, Qt.UserRole + 1)
             item.setExpanded(bool(expanded_state.get(
                 path, default if default is not None else False)))
-        target = items.get(selected_path) or items.get("freq")
-        self.nav_tree.setCurrentItem(target)
+        target = items.get(selected_path)
+        fallback = target is None
+        if fallback:
+            # 原选中节点在重建后已不存在（派生常用/最近节点因 usage 变化消失、
+            # 集合被删、命令被移除等）。此前无条件回退「常用」，但 blockSignals
+            # 让 _on_nav_changed 不会触发，nav_filter 仍指向旧 cmd/set：左树看着
+            # 选中「常用」、中栏却按旧范围只显示一条，正是「执行后只剩一条」的
+            # 脱节来源。回退时同步 nav_filter/selected_id 到新节点，两边口径一致。
+            target = items.get("freq")
+        if target is not None:
+            self.nav_tree.setCurrentItem(target)
+            if fallback:
+                kind2, key2, path2 = self._nav_data(target)
+                self.nav_filter = {"kind": kind2, "key": key2, "path": path2}
+                if kind2 == "set":
+                    token2 = target.data(0, Qt.UserRole + 2)
+                    if isinstance(token2, str) and token2:
+                        self.nav_filter["sid"] = token2
+                if kind2 in ("cmd", "link") and key2:
+                    self.selected_id = key2
+                else:
+                    ids = [c["id"] for c in self._filtered_commands()]
+                    self.selected_id = ids[0] if ids else None
         self.nav_tree.blockSignals(False)
 
     def _on_nav_changed(self, current, previous):

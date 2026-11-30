@@ -1429,6 +1429,13 @@ class SSHMap(QMainWindow):
                     break
         if target is not None:
             self.nav_tree.setCurrentItem(target)
+        else:
+            # 原选中节点被删（如常用里的命令被移除）且无同类节点可回退：
+            # blockSignals 让 _on_nav_changed 不触发，_nav_scope 会停在旧
+            # 节点上，与空选中态脱节。清成「全部」并写回存档，避免中栏
+            # 继续按已不存在的范围筛选、出现「看不到但数据还在」的错觉。
+            self._nav_scope = {"kind": "all", "key": ""}
+            ui["navSelected"] = "all"
         self.nav_tree.blockSignals(False)
         self._nav_fp = self._nav_fingerprint()
 
