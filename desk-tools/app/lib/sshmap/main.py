@@ -91,6 +91,9 @@ class SSHMap(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SSHMap 控制台")
+        # 与 CommandMap/FileMap 一致：窗口自身持有 HICON，不依赖 main() 的全局
+        # app.setWindowIcon。绕过 main() 的启动路径也能拿到专用任务栏图标。
+        self.setWindowIcon(make_app_icon())
         self.resize(1120, 760)
         self.setMinimumSize(840, 540)
         self.status_bar = QStatusBar()

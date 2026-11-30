@@ -61,6 +61,11 @@ from .widgets import (MidEntry, RunRecord,
                       system_font, _type_label)
 from .dialogs import TagStatsDialog, CommandDialog, NameDescDialog
 from .theme import QSS, LIGHT_QSS, apply_theme
+
+# 无标签命令在「标签」分区下的只读伪节点。用控制字符做 key，避免与用户
+# 可能建的普通标签（含「未分类」）撞名；显示名单独写，不把哨兵写进标签池。
+UNTAGGED_KEY = "\x00untagged"
+UNTAGGED_LABEL = "未分类（无标签）"
 try:
     from ..common.access import (BASE_SHORTCUTS, HelpDialog, clamp_font_scale,
                                  install_base_shortcuts)
@@ -114,6 +119,11 @@ class CommandPanel(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("CommandMap — 命令地图")
+        # 任务栏按钮图标取窗口自身 HICON，不保证继承 QApplication.windowIcon：
+        # 单实例二次唤起、runner、-m 直接运行等路径可能绕过 main() 的全局设置，
+        # 窗口一旦没有 HICON，Explorer 就回退通用应用图标。这里让窗口自己持有
+        # 图标，任何构造路径都能拿到专用图标（app.setWindowIcon 仍保留作双保险）。
+        self.setWindowIcon(make_app_icon())
         self.resize(1060, 720)
         self.setMinimumSize(800, 540)
 
@@ -300,6 +310,9 @@ class CommandPanel(QMainWindow):
             self._build_tree()
         if hasattr(self, "cmd_list"):
             self._refresh_left()
+        # 语法高亮的颜色在格式对象里，不随 QSS 刷新；主题切换必须重建。
+        if getattr(self, "_code_hl", None) is not None:
+            self._code_hl.refresh_theme()
 
     def zoom_in(self):
         self._set_font_scale(self.ui_font_scale + 1)
@@ -857,7 +870,7 @@ class CommandPanel(QMainWindow):
         TagStatsDialog(self, self._tag_stats()).exec()
 
     def _bump_usage(self, cid):
-        """正常结束时累计次数并刷新时间戳；与 HISTORY_LIMIT 内存窗口互不混用。"""
+        """每次实际启动过的执行都累计次数并刷新时间戳（含主动中断）；与 HISTORY_LIMIT 内存窗口互不混用。"""
         old = self.usage.get(cid)
         count = old.get("count", 0) + 1 if isinstance(old, dict) else 1
         self.usage[cid] = {"count": count, "last_ts": datetime.now().timestamp()}
@@ -1126,6 +1139,10 @@ class CommandPanel(QMainWindow):
         if kind in ("cmd", "link"):
             return {key} if key else set()
         if kind == "tag":
+            # 「未分类」伪节点放行所有没打标签的命令；否则新建时没选标签的命令
+            # 在常用/最近/标签/收藏集/智能都找不到，只剩全局搜索一条路。
+            if key == UNTAGGED_KEY:
+                return {c["id"] for c in self.commands if not c.get("tags")}
             # 父标签必须命中所有子孙标签的命令，与 _tag_stats/_build_tree 同口径。
             return {c["id"] for c in self.commands
                     if isinstance(key, str) and any(
@@ -1396,6 +1413,20 @@ class CommandPanel(QMainWindow):
         for i in range(1, len(chain)):
             state["tags." + chain[i - 1]] = True
 
+    def _reveal_untagged_command(self, cid):
+        """新建无标签命令后直接把它所在的「未分类」分区选中并落盘。"""
+        state = self.nav.get("expanded")
+        if not isinstance(state, dict):
+            state = self.nav["expanded"] = {}
+        state["tags"] = True
+        self.nav_filter = {"kind": "tag", "key": UNTAGGED_KEY,
+                           "path": "tags." + UNTAGGED_KEY}
+        self.selected_id = cid
+        self._build_tree()
+        self._refresh_left()
+        self._refresh_detail()
+        self._save_nav()
+
     def _make_nav_item(self, label, kind, key, path, emoji="", count=None, color=None,
                        depth=1, badge="", suffix="", icon=None, tip=None):
         """原生树节点：小 QIcon + 名字 + 次数/派生签拼进文本（对齐 filemap 风格）。"""
@@ -1546,6 +1577,14 @@ class CommandPanel(QMainWindow):
                 tag, "tag", tag, "tags." + tag, "tag", count,
                 tip=self._desc_tip(tag, self._tag_note(tag),
                                    "单击筛选；右键可编辑描述", prefix="标签")))
+        # 没有任何标签的命令也必须有一个稳定入口，否则新建时忘打标签就会
+        # 「在任何地方都找不到」；只读伪节点不进入标签池/配置，打标签后自动消失。
+        untagged = [c for c in self.commands if not c.get("tags")]
+        if untagged:
+            tag_nodes.append(self._make_nav_item(
+                UNTAGGED_LABEL, "tag", UNTAGGED_KEY,
+                "tags." + UNTAGGED_KEY, "tag", len(untagged),
+                tip="未打标签的命令 · 单击查看（给命令打标签后自动移出）"))
         tagged = sum(1 for c in self.commands if c.get("tags"))
         section("tags", "tag", "标签 · 命令分类", "#60a5fa", tag_nodes, tagged,
                 default_open=bool(tags))   # 同 filemap：有标签时分区展开，无标签时收起
@@ -1740,6 +1779,10 @@ class CommandPanel(QMainWindow):
             else:
                 hint = menu.addAction("内置条件（只读，不可编辑/删除）")
                 hint.setEnabled(False)
+            return menu, acts
+        if kind == "tag" and key == UNTAGGED_KEY:
+            hint = menu.addAction("只读分区：无标签命令（给命令打标签后自动移出）")
+            hint.setEnabled(False)
             return menu, acts
         if kind == "tag":
             self._nav_act(menu, acts, "renametag", "编辑名称与描述（同步所有命令）…")
@@ -3027,6 +3070,10 @@ class CommandPanel(QMainWindow):
         if not self._persist():
             return
         self._refresh_all()
+        if is_new and not new_command.get("tags"):
+            # 没打标签的新建命令不会被任何真实标签/收藏集命中，直接切到
+            # 「未分类」分区，保证保存后立刻看得见、选得中。
+            self._reveal_untagged_command(new_command["id"])
         self._status("已保存：%s" % new_command["alias"])
         if dialog.action == "run":
             self.run_command(new_command["id"])
@@ -3350,9 +3397,11 @@ class CommandPanel(QMainWindow):
         record.append_receipt("%s %s · 耗时 %s" % (mark, text, fmt_elapsed(elapsed)), rcolor)
         self._log_finish(state, text, key, elapsed)
         self.last_result[state.cmd["id"]] = {"text": text, "elapsed": elapsed, "key": key}
-        # 只有正常结束（非中断、非超时）才累计 usage；失败退出也计一次执行。
+        # 正常结束、失败退出、用户主动中断都算执行过一次；只有超时（自动兜底
+        # 终止）不计，避免把「没真正跑起来/跑飞了」算成用户的一次主动使用。
+        # 中断也必须落盘并重建左树，否则「最近/常用」看不到刚跑过的命令。
         persisted = True
-        if state.stop_reason is None:
+        if state.stop_reason in (None, "interrupted"):
             self._bump_usage(state.cmd["id"])
             persisted = self._persist()
             # 执行次数/最近使用已变：左树「常用 / 最近」的子节点与计数

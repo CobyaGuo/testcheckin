@@ -6,6 +6,7 @@
 写 ``__COMMON_XXX__`` 占位符，expand_qss() 在末尾统一展开，顺序不变。
 """
 import os
+import re
 
 UI_FONT = "Microsoft YaHei UI" if os.name == "nt" else "SF Pro Text"
 
@@ -255,6 +256,52 @@ QRadioButton, QCheckBox { background: transparent; color: #3a3f4d; }
 QSplitter::handle { background: #d5d9e2; }
 QGroupBox::title { color: #6a7080; }""",
 }
+
+
+# 模块本地 QSS 里有大量带 ID 选择器的硬编码暗色（如 QTreeWidget#navTree），
+# 它们的具体度高于 LIGHT_BASE 的通用规则：只靠末尾追加浅色覆盖压不住。
+# 这里把模块本地暗色令牌逐项换成浅色对应值，规则顺序与结构保持不变。
+LIGHT_LOCAL_COLOR_MAP = {
+    # 背景 / 面板
+    "#141824": "#ffffff", "#1a1d26": "#ffffff", "#1b1e27": "#ffffff",
+    "#1b1f28": "#e9ebf2", "#1c1f27": "#eef0f4", "#1d2536": "#dbeafe",
+    "#1e222c": "#e9ebf2", "#1e2b26": "#dcfce7", "#1f3050": "#dbeafe",
+    "#20242e": "#f4f5f9", "#232838": "#eceff5", "#242834": "#e6e9f0",
+    "#242836": "#e9ebf2", "#263148": "#d6e4fc", "#282c38": "#f1f3f7",
+    "#292e3d": "#dde2ec", "#2a2545": "#ede9fe", "#2b2a1e": "#fef3c7",
+    "#2b3752": "#c7d8f6", "#2c2418": "#fff7ed", "#2c3040": "#d5d9e2",
+    "#2c3140": "#e4e7ef", "#2e3443": "#dde2ec", "#332318": "#fef3c7",
+    "#3a1f24": "#fee2e2", "#6b2830": "#fee2e2",
+    # 边框 / 描边
+    "#2f6b59": "#86c5a8", "#31727d": "#67c7d4", "#33476b": "#9db8e8",
+    "#33507e": "#9db8e8", "#343a4b": "#c3c9d6", "#353b4d": "#c9cdd8",
+    "#394054": "#b9c1d0", "#3a3f4e": "#c9cdd8", "#3b5b8f": "#93b4e6",
+    "#41485c": "#c3c9d6", "#46506a": "#a9b1c2", "#58617a": "#a9b1c2",
+    "#5b4a8f": "#c4b5fd", "#5d5291": "#c4b5fd", "#786336": "#d2a934",
+    "#84506d": "#f0a8c9", "#854f0b": "#f59e0b", "#8a6d1f": "#f59e0b",
+    "#8b3540": "#f87171",
+    # 文字 / 语义色
+    "#34d399": "#15803d", "#3ddc97": "#15803d", "#5b6270": "#6a7080",
+    "#67e8f9": "#0e7490", "#6ee7b7": "#15803d", "#6f7788": "#6a7080",
+    "#7cb0ff": "#1d4ed8", "#7d8598": "#596176", "#8b93a5": "#5b6270",
+    "#9cc3ff": "#1d4ed8", "#a78bfa": "#7c3aed", "#aab1c2": "#4a4f5e",
+    "#b6bdcb": "#3a3f4d", "#c3c9d8": "#3a3f4d", "#c4b5fd": "#7c3aed",
+    "#c6ccda": "#3a3f4d", "#cfe2f7": "#1d4ed8", "#e8eaf0": "#2a2e3a",
+    "#eef1f8": "#1f2430", "#f2f4fa": "#1f2430", "#f59e0b": "#b45309",
+    "#f87171": "#b91c1c", "#f9a8d4": "#be185d", "#fbbf24": "#a16207",
+    "#fcd34d": "#b45309",
+}
+
+
+def lighten_local_qss(text):
+    """把模块本地 QSS 的暗色令牌换成浅色值；主键 #3b82f6/#ffffff 保持不变。
+
+    #3b82f6 是两主题共用的主色；#ffffff 是主色填充上的文字色，个别选中态
+    的白色文字由产品 LIGHT_QSS 末尾的同具体度规则单独覆盖。
+    """
+    for old, new in LIGHT_LOCAL_COLOR_MAP.items():
+        text = re.sub(re.escape(old), new, text, flags=re.IGNORECASE)
+    return text
 
 
 def expand_qss(text, *, font_macro=True, light=False):

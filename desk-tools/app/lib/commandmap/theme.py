@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """CommandMap 本地命令面板：视觉样式：唯一 QSS 常量（公共规则来自 lib.common.qss）。"""
 try:
-    from ..common.qss import UI_FONT, expand_qss
+    from ..common.qss import UI_FONT, expand_qss, lighten_local_qss
     from ..common.access import apply_theme as _apply_access_theme
 except ImportError:
-    from common.qss import UI_FONT, expand_qss
+    from common.qss import UI_FONT, expand_qss, lighten_local_qss
     from common.access import apply_theme as _apply_access_theme
 
 _QSS_SOURCE = r"""
@@ -145,9 +145,11 @@ QMessageBox QPushButton { min-width: 72px; }
 """
 
 QSS = expand_qss(_QSS_SOURCE)
-# 浅色：同一份规则用浅色令牌展开，再追加通用浅色覆盖（规则顺序不变）。
-LIGHT_QSS = expand_qss(_QSS_SOURCE, light=True) + "\n" + expand_qss(
-    "__COMMON_LIGHT_BASE__", light=True)
+# 浅色：公共占位符先用浅色令牌展开，再把模块本地硬编码暗色整体映射为浅色。
+# 模块里的 QTreeWidget#navTree / QFrame#midcol / QPlainTextEdit#codePreview 等
+# 都是 ID 选择器，只靠末尾通用 LIGHT_BASE 压不住，必须同规则就地换色。
+LIGHT_QSS = (lighten_local_qss(expand_qss(_QSS_SOURCE, light=True)) + "\n"
+             + expand_qss("__COMMON_LIGHT_BASE__", light=True))
 
 
 def apply_theme(app, name="dark", scale=0):

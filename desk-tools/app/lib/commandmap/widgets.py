@@ -5,9 +5,10 @@ from datetime import datetime
 from PySide6.QtCore import QRegularExpression, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QFontDatabase, QSyntaxHighlighter,
                            QTextCharFormat, QTextCursor)
-from PySide6.QtWidgets import (QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
-                               QLabel, QLayout, QPushButton, QSpinBox, QTextEdit,
-                               QToolTip, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect,
+                               QHBoxLayout, QLabel, QLayout, QPushButton,
+                               QSpinBox, QTextEdit, QToolTip, QVBoxLayout,
+                               QWidget)
 
 try:
     from ..common.qss import UI_FONT, refresh_style
@@ -404,18 +405,38 @@ class RunRecord(QFrame):
                 self.buffers[is_error] = ""
         self._flush_display()
 
-    # 输出内容级别关键词 → 颜色（按行检测，命中即整行着色；先后顺序即优先级）
+    # 输出内容级别关键词 → 语义色（按行检测，命中即整行着色；顺序即优先级）
     LEVEL_RULES = (
-        (r"\b(?:ERROR|FATAL|CRITICAL)\b|Traceback|Exception|❌|✗|失败|错误", "#f87171"),
-        (r"\bWARN(?:ING)?\b|⚠|警告|已弃用|deprecat", "#f5c04e"),
-        (r"\bINFO\b|退出码|已中断|已超时|已保留", "#6ea8fe"),
-        (r"\bDEBUG\b|调试", "#5f6b85"),
-        (r"\b(?:DONE|OK|Succeeded)\b|✓|成功|完成", "#3ddc97"),
+        (r"\b(?:ERROR|FATAL|CRITICAL)\b|Traceback|Exception|❌|✗|失败|错误", "error"),
+        (r"\bWARN(?:ING)?\b|⚠|警告|已弃用|deprecat", "warn"),
+        (r"\bINFO\b|退出码|已中断|已超时|已保留", "info"),
+        (r"\bDEBUG\b|调试", "debug"),
+        (r"\b(?:DONE|OK|Succeeded)\b|✓|成功|完成", "success"),
     )
     _LEVEL_RES = tuple((QRegularExpression(p), c) for p, c in LEVEL_RULES)
 
-    TS_COLOR = "#55607a"        # 时间戳：暗灰蓝、小一号
-    OUT_COLOR = "#c3c9d8"       # 普通 stdout
+    TS_COLOR = "#55607a"        # 暗色时间戳（保留常量供既有引用）
+    OUT_COLOR = "#c3c9d8"       # 暗色普通 stdout
+    OUTPUT_COLORS = {
+        "dark": {"ts": TS_COLOR, "out": OUT_COLOR, "error": "#f87171",
+                 "warn": "#f5c04e", "info": "#6ea8fe", "debug": "#5f6b85",
+                 "success": "#3ddc97", "system": "#fbbf24"},
+        "light": {"ts": "#6a7080", "out": "#2a2e3a", "error": "#b91c1c",
+                  "warn": "#a16207", "info": "#1d4ed8", "debug": "#596176",
+                  "success": "#15803d", "system": "#b45309"},
+    }
+    # 调用方（append_system / append_receipt）仍传暗色语义色，统一在这里归类是哪个语义。
+    _SEMANTIC_OF_COLOR = {
+        "#fbbf24": "system", "#f87171": "error", "#f5c04e": "warn",
+        "#6ea8fe": "info", "#5f6b85": "debug", "#3ddc97": "success",
+        OUT_COLOR.lower(): "out",
+    }
+
+    def _output_palette(self):
+        return self.OUTPUT_COLORS["light" if _theme_is_light() else "dark"]
+
+    def _resolve_color(self, key):
+        return self._output_palette().get(key, key)
 
     def _append_line(self, line, is_error, color=None):
         # 先只排队：高频输出时每行做一次 cursor/scrollbar 会退化成 O(n²)。
@@ -443,15 +464,15 @@ class RunRecord(QFrame):
         cursor = self.output.textCursor()
         cursor.beginEditBlock()
         cursor.movePosition(QTextCursor.End)
-        # 时间戳：独立样式（暗色、缩小），与正文区分
+        # 时间戳：独立样式（比正文弱、缩小），与正文区分；颜色随主题取
         ts_fmt = QTextCharFormat()
-        ts_fmt.setForeground(QColor(self.TS_COLOR))
+        ts_fmt.setForeground(QColor(self._resolve_color("ts")))
         ts_fmt.setFontPointSize(max(8.0, self.output.fontPointSize() - 1.5))
         # 正文：按来源/级别着色；系统提示行用斜体区分
         body_fmt = QTextCharFormat()
         for ts, text, color, italic in pending:
             cursor.insertText("[%s] " % ts, ts_fmt)
-            body_fmt.setForeground(QColor(color))
+            body_fmt.setForeground(QColor(self._resolve_color(color)))
             body_fmt.setFontItalic(italic)
             cursor.insertText(text, body_fmt)
         cursor.endEditBlock()
@@ -462,15 +483,15 @@ class RunRecord(QFrame):
             bar.setValue(old_value)     # 用户正在回看历史，不抢滚动位置
 
     def _line_color(self, line, is_error, color):
-        """行级颜色：调用方指定 > stderr 红 > 级别关键词 > 普通 stdout。"""
+        """返回语义色键；真正色值到 flush 时按当前主题解析，切换主题也生效。"""
         if color is not None:
-            return color
+            return self._SEMANTIC_OF_COLOR.get(str(color).lower(), color)
         if is_error:
-            return "#f87171"
-        for rx, c in self._LEVEL_RES:
+            return "error"
+        for rx, key in self._LEVEL_RES:
             if rx.match(line).hasMatch():
-                return c
-        return self.OUT_COLOR
+                return key
+        return "out"
 
     def append_receipt(self, text, color):
         """收尾回执行：✓/✗ + 结果 + 耗时，整行斜体着色，与脚本输出区分开。"""
@@ -532,7 +553,7 @@ class TimeoutSpinBox(QSpinBox):
 # 规则是轻量正则集，覆盖运维脚本常用写法即可，不追求编译器级精确；
 # 字符串/注释互斥靠 covered 数组按优先级抢占（三引号 > 行内字符串 > 注释 > 其余）。
 # ---------------------------------------------------------------------------
-HL = {
+HL_DARK = {
     "keyword": "#c792ea",   # 关键字：紫
     "builtin": "#79c0ff",   # 内建命令/函数：蓝
     "string": "#98d8a0",    # 字符串：绿
@@ -542,6 +563,21 @@ HL = {
     "flag": "#56d4dd",      # 选项开关 -x / --xxx / /x：青
     "decor": "#ffd866",     # python 装饰器：亮黄
 }
+# 浅色底上的同语义色：暗色高亮里的亮黄/浅灰在白底上几乎看不见。
+HL_LIGHT = {
+    "keyword": "#7c3aed", "builtin": "#1d4ed8", "string": "#15803d",
+    "comment": "#6a7080", "number": "#b45309", "var": "#c2410c",
+    "flag": "#0e7490", "decor": "#a16207",
+}
+
+
+def _theme_is_light():
+    app = QApplication.instance()
+    return app is not None and app.property("theme") == "light"
+
+
+def _hl_palette():
+    return HL_LIGHT if _theme_is_light() else HL_DARK
 
 _PY_KEYWORDS = (
     r"\b(?:False|None|True|and|as|assert|async|await|break|class|continue|def|del|"
@@ -601,45 +637,51 @@ class CodeHighlighter(QSyntaxHighlighter):
 
     # -------- 语言规则装配 --------
     def set_language(self, typ):
-        kw, bi, cc = _fmt(HL["keyword"], bold=True), _fmt(HL["builtin"]), None
+        self._language = typ
+        pal = _hl_palette()
+        kw, bi, cc = _fmt(pal["keyword"], bold=True), _fmt(pal["builtin"]), None
         self._strings = [(
-            QRegularExpression(r'"(?:[^"\\\n]|\\.)*"'), _fmt(HL["string"])),
-            (QRegularExpression(r"'(?:[^'\\\n]|\\.)*'"), _fmt(HL["string"]))]
+            QRegularExpression(r'"(?:[^"\\\n]|\\.)*"'), _fmt(pal["string"])),
+            (QRegularExpression(r"'(?:[^'\\\n]|\\.)*'"), _fmt(pal["string"]))]
         self._comment = None
         self._triple = None
         if typ == "python":
-            self._triple = _fmt(HL["string"])
-            self._comment = (QRegularExpression(r"#[^\n]*"), _fmt(HL["comment"]))
+            self._triple = _fmt(pal["string"])
+            self._comment = (QRegularExpression(r"#[^\n]*"), _fmt(pal["comment"]))
             self._others = [
                 (QRegularExpression(_PY_KEYWORDS), kw, None),
                 (QRegularExpression(_PY_BUILTINS), bi, None),
-                (QRegularExpression(r"@[A-Za-z_][\w.]*"), _fmt(HL["decor"]), None),
-                (QRegularExpression(_RX_VAR_SH), _fmt(HL["var"]), None),
-                (QRegularExpression(_RX_FLAG_SH), _fmt(HL["flag"]), None),
-                (QRegularExpression(_RX_NUMBER), _fmt(HL["number"]), None),
+                (QRegularExpression(r"@[A-Za-z_][\w.]*"), _fmt(pal["decor"]), None),
+                (QRegularExpression(_RX_VAR_SH), _fmt(pal["var"]), None),
+                (QRegularExpression(_RX_FLAG_SH), _fmt(pal["flag"]), None),
+                (QRegularExpression(_RX_NUMBER), _fmt(pal["number"]), None),
             ]
         elif typ == "cmd":
             ci = QRegularExpression.CaseInsensitiveOption
             self._comment = (QRegularExpression(
-                r"^\s*(?:rem\b.*|::.*)$", ci), _fmt(HL["comment"], italic=True))
+                r"^\s*(?:rem\b.*|::.*)$", ci), _fmt(pal["comment"], italic=True))
             kwc = QRegularExpression(_CMD_KEYWORDS); kwc.setPatternOptions(ci)
             bic = QRegularExpression(_CMD_BUILTINS); bic.setPatternOptions(ci)
             self._others = [
                 (kwc, kw, None), (bic, bi, None),
-                (QRegularExpression(_RX_VAR_CMD), _fmt(HL["var"]), None),
-                (QRegularExpression(_RX_FLAG_CMD), _fmt(HL["flag"]), None),
-                (QRegularExpression(_RX_NUMBER), _fmt(HL["number"]), None),
+                (QRegularExpression(_RX_VAR_CMD), _fmt(pal["var"]), None),
+                (QRegularExpression(_RX_FLAG_CMD), _fmt(pal["flag"]), None),
+                (QRegularExpression(_RX_NUMBER), _fmt(pal["number"]), None),
             ]
         else:  # shell
-            self._comment = (QRegularExpression(r"#[^\n]*"), _fmt(HL["comment"]))
+            self._comment = (QRegularExpression(r"#[^\n]*"), _fmt(pal["comment"]))
             self._others = [
                 (QRegularExpression(_SH_KEYWORDS), kw, None),
                 (QRegularExpression(_SH_BUILTINS), bi, None),
-                (QRegularExpression(_RX_VAR_SH), _fmt(HL["var"]), None),
-                (QRegularExpression(_RX_FLAG_SH), _fmt(HL["flag"]), None),
-                (QRegularExpression(_RX_NUMBER), _fmt(HL["number"]), None),
+                (QRegularExpression(_RX_VAR_SH), _fmt(pal["var"]), None),
+                (QRegularExpression(_RX_FLAG_SH), _fmt(pal["flag"]), None),
+                (QRegularExpression(_RX_NUMBER), _fmt(pal["number"]), None),
             ]
         self.rehighlight()
+
+    def refresh_theme(self):
+        """主题切换后按新色板重建格式并整篇重绘（语言保持不变）。"""
+        self.set_language(getattr(self, "_language", "shell"))
 
     # -------- 逐块上色 --------
     def highlightBlock(self, text):

@@ -4,6 +4,7 @@ import tempfile
 
 from .common import *
 from .common import _get_paramiko, _log_event
+from PySide6.QtWidgets import QApplication
 
 # known_hosts 进程内互斥 + 同目录临时文件 replace：多会话并发保存不互相截断。
 _HOST_KEYS_LOCK = threading.RLock()
@@ -68,6 +69,36 @@ _SGR_BG = {
     40: "#14161d", 41: "#5e2730", 42: "#175347", 43: "#5c4b1c",
     44: "#1e3a8a", 45: "#581c87", 46: "#164e63", 47: "#c3c9d8",
 }
+# 浅色主题的终端是白底：ANSI 亮色系的浅灰/浅黄在白底上几乎不可读，
+# 这里给出同编号的深色对应值；格式缓存以颜色为键，切换主题后新行自动用新色。
+_SGR_FG_LIGHT = {
+    30: "#e9ebf2", 31: "#b91c1c", 32: "#15803d", 33: "#a16207",
+    34: "#1d4ed8", 35: "#7c3aed", 36: "#0e7490", 37: "#2a2e3a",
+    90: "#6a7080", 91: "#b91c1c", 92: "#15803d", 93: "#b45309",
+    94: "#1d4ed8", 95: "#7c3aed", 96: "#0e7490", 97: "#1f2430",
+}
+_SGR_BG_LIGHT = {
+    40: "#e9ebf2", 41: "#fee2e2", 42: "#dcfce7", 43: "#fef3c7",
+    44: "#dbeafe", 45: "#ede9fe", 46: "#cffafe", 47: "#d5d9e2",
+}
+_HIGHLIGHT_LIGHT = {
+    "#3b5991": "#dbeafe", "#5e2730": "#fee2e2", "#3a2f1a": "#fef3c7",
+}
+_SYSTEM_COLOR_LIGHT = {
+    "#5eead4": "#0f766e", "#f87171": "#b91c1c", "#f5c04e": "#a16207",
+    "#34d399": "#15803d", "#fbbf24": "#b45309", "#8b93a5": "#5b6270",
+}
+
+
+def _theme_is_light():
+    app = QApplication.instance()
+    return app is not None and app.property("theme") == "light"
+
+
+def _sgr_palettes():
+    if _theme_is_light():
+        return _SGR_FG_LIGHT, _SGR_BG_LIGHT
+    return _SGR_FG, _SGR_BG
 
 
 class TerminalView(QTextEdit):
@@ -113,6 +144,8 @@ class TerminalView(QTextEdit):
             self._push(text)
 
     def append_system(self, text, color="#5eead4"):
+        if _theme_is_light():
+            color = _SYSTEM_COLOR_LIGHT.get(str(color).lower(), color)
         fmt = QTextCharFormat()
         fmt.setForeground(QColor(color))
         cursor = self.textCursor()
@@ -177,6 +210,8 @@ class TerminalView(QTextEdit):
         flags = QTextDocument.FindFlag(0) if getattr(self, "_find_ci", True) \
             else QTextDocument.FindCaseSensitively
         for term, color in terms:
+            if _theme_is_light():
+                color = _HIGHLIGHT_LIGHT.get(color, color)
             cursor = QTextCursor(self.document())
             while True:
                 found = self.document().find(term, cursor, flags)
@@ -319,6 +354,7 @@ class TerminalView(QTextEdit):
 
     def _csi(self, params, final):
         if final == "m":
+            fg_map, bg_map = _sgr_palettes()
             codes = [int(p) if p.isdigit() else 0 for p in params.split(";")] if params else [0]
             for code in codes:
                 if code == 0:
@@ -331,10 +367,10 @@ class TerminalView(QTextEdit):
                     self._attrs["fg"] = None
                 elif code == 49:
                     self._attrs["bg"] = None
-                elif code in _SGR_FG:
-                    self._attrs["fg"] = _SGR_FG[code]
-                elif code in _SGR_BG:
-                    self._attrs["bg"] = _SGR_BG[code]
+                elif code in fg_map:
+                    self._attrs["fg"] = fg_map[code]
+                elif code in bg_map:
+                    self._attrs["bg"] = bg_map[code]
         elif final == "J" and params in ("", "2"):
             self.clear_display()                  # \x1b[2J 清屏后重绘
         elif final == "K":

@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """SSHMap：视觉样式，唯一 QSS 常量（公共规则来自 lib.common.qss）。"""
 try:
-    from ..common.qss import UI_FONT, expand_qss
+    from ..common.qss import UI_FONT, expand_qss, lighten_local_qss
     from ..common.access import apply_theme as _apply_access_theme
 except ImportError:
-    from common.qss import UI_FONT, expand_qss
+    from common.qss import UI_FONT, expand_qss, lighten_local_qss
     from common.access import apply_theme as _apply_access_theme
 
 # ---------------------------------------------------------------------------
@@ -215,8 +215,10 @@ QDockWidget::title { background: #1e222c; color: #aab1c2; padding: 7px 10px; }
 """
 
 QSS = expand_qss(_QSS_SOURCE)
-# 浅色：同一份规则用浅色令牌展开，再追加通用浅色覆盖（规则顺序不变）。
-LIGHT_QSS = (expand_qss(_QSS_SOURCE, light=True) + "\n"
+# 浅色：公共占位符先用浅色令牌展开，再把模块本地硬编码暗色整体映射为浅色。
+# QTreeWidget#navTree / QFrame#sessionCard / QTabBar#sessionBar 等 ID 规则
+# 具体度高于通用 LIGHT_BASE，必须就地换色而不是靠末尾覆盖。
+LIGHT_QSS = (lighten_local_qss(expand_qss(_QSS_SOURCE, light=True)) + "\n"
              + expand_qss("__COMMON_LIGHT_BASE__", light=True) + r"""
 /* 产品 id 级规则：比通用浅色覆盖更具体，避免终端/输入框仍用暗底 */
 QPlainTextEdit#input, QTextEdit#terminal {
@@ -227,6 +229,9 @@ QLabel#envChip[env="生产"] { color: #b91c1c; background: #fee2e2; border-color
 QLabel#envChip[env="测试"] { color: #1d4ed8; background: #dbeafe; border-color: #3b82f6; }
 QLabel#envChip[env="跳板"] { color: #7c3aed; background: #ede9fe; border-color: #8b5cf6; }
 QFrame#safetyBar { background: #fef3c7; border: 1px solid #f59e0b; }
+/* 暗色 QSS 里这两处白字是配深色填充的；浅色填充下必须翻成深色 */
+QTabBar#sessionBar::tab:selected { color: #1f2430; }
+QPushButton[role="mini"]:hover { color: #1f2430; }
 """)
 
 
