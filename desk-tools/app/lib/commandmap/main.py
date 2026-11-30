@@ -19,6 +19,24 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QScrollArea, QSplitter,
     QStackedWidget, QStatusBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid as _shiboken_valid
+
+
+def _widget_alive(obj):
+    """PySide6 包装器还在但 C++ 对象已被 deleteLater 销毁时返回 False。
+
+    中栏卡片池用 deleteLater() 异步销毁旧卡；事件循环处理前 Python 包装器
+    仍留在 all_cards/_card_pool 里，若被误复用/遍历就会抛
+    "Internal C++ object already deleted" 或挂出空白框（itemWidget=None）。
+    所有从池取卡、挂载、遍历处统一先过这道关卡。
+    """
+    if obj is None:
+        return False
+    try:
+        return _shiboken_valid(obj)
+    except Exception:
+        return False
+
 
 from .common import *  # noqa: F403 - 常量/路径/日志集中管理
 try:
@@ -1183,18 +1201,23 @@ class CommandPanel(QMainWindow):
         if cid not in self._lazy_rows:
             return
         card = self._card_pool.pop(cid, None)
+        # 池里可能留着上一轮 deleteLater() 已销毁、但包装器还在的僵尸卡；
+        # 直接复用会抛 "Internal C++ object already deleted" 或挂出空框。
+        if not _widget_alive(card):
+            card = None
         cmd = self._find_command(cid)
         if cmd is None:
             return
         info = self._entry_info(cmd)
         if card is None:
-            card = MidEntry(cmd, info)
+            card = MidEntry(cmd, info, running=self.is_running(cid))
             card.clicked.connect(self.select_command)
             card.double_clicked.connect(self._on_mid_double_clicked)
         else:
             # 复用池里的卡片可能停留在上次筛选时的文本/命中标签；物化前
-            # 一律刷新，避免「点开惰性行显示的是旧内容」。
-            card.update_entry(cmd, info, self._hit_fields(cmd))
+            # 一律刷新，避免「点开惰性行显示的是旧内容/旧运行图标」。
+            card.update_entry(cmd, info, self._hit_fields(cmd),
+                              running=self.is_running(cid))
         self.cmd_list.setItemWidget(item, card)
         # 惰性行原本是固定 54px 的纯文本占位；挂上真实卡片后必须按卡片
         # 实际 sizeHint 重设行高，否则长别名/长摘要被裁，看起来「显示不全」。
@@ -2522,12 +2545,18 @@ class CommandPanel(QMainWindow):
         hits = self._hit_fields(cmd)
         card = (self._card_pool.get(cmd["id"]) if not attach
                 else self._card_pool.pop(cmd["id"], None))
-        if card is not None and not card.update_entry(cmd, info, hits):
+        # 僵尸卡（已被 deleteLater 销毁但包装器仍留在池中）不可复用，否则
+        # setItemWidget 挂上无效 C++ 对象 → 空框 / 点不中 / 遍历时崩溃。
+        if not _widget_alive(card):
+            card = None
+        if card is not None and not card.update_entry(
+                cmd, info, hits, running=self.is_running(cmd["id"])):
             self._card_pool.pop(cmd["id"], None)
+            card.hide()
             card.deleteLater()
             card = None
         if card is None:
-            card = MidEntry(cmd, info, hits)
+            card = MidEntry(cmd, info, hits, running=self.is_running(cmd["id"]))
             card.clicked.connect(self.select_command)
             card.double_clicked.connect(self._on_mid_double_clicked)
             if not attach:
@@ -2570,18 +2599,30 @@ class CommandPanel(QMainWindow):
             for i in range(self.cmd_list.count()):
                 item = self.cmd_list.item(i)
                 widget = self.cmd_list.itemWidget(item)
-                if widget is None:
+                if widget is None or not _widget_alive(widget):
+                    # itemWidget 可能是已被 deleteLater 销毁的僵尸（dump 里
+                    # 大量 widget=None 即此）。先解绑，绝不让僵尸回到池里。
+                    self.cmd_list.setItemWidget(item, None)
                     continue
                 self.cmd_list.setItemWidget(item, None)
-                widget.setParent(self.cmd_list.viewport())
+                # setItemWidget(item, None) 只解绑、不隐藏：控件仍挂在 viewport
+                # 上且 visible，会以旧 geometry 盖住列表形成空框幽灵卡。先 hide()
+                # 再 setParent(None) 立刻从控件树摘除，deleteLater 处理前也不会
+                # 被 findChildren 找到（否则类型图标数会残留旧卡）。
+                widget.hide()
+                widget.setParent(None)
                 cid = item.data(Qt.UserRole)
-                if cid is not None:
-                    previous = self._card_pool.get(cid)
-                    if previous is not None and previous is not widget:
-                        previous.deleteLater()
-                    self._card_pool[cid] = widget
-                else:
-                    widget.deleteLater()
+                # 关键：解绑过的 QWidget 绝不能再挂回 _card_pool 复用。
+                # PySide6 的 setItemWidget(item, None) 会在事件循环里异步销毁
+                # 这个 C++ 对象；当下立刻 setItemWidget(item, 同一对象) 虽然
+                # itemWidget() 暂时还能取到，但一次事件循环后该 C++ 对象被销毁，
+                # 行就变成「有选中框、widget=None」的空白卡/点不中（现场 dump
+                # 与最小复现都验证了这一点）。这里直接销毁，下一轮由
+                # _append_card 新建卡片；只在池中复用从未挂载过的惰性卡。
+                previous = self._card_pool.get(cid) if cid is not None else None
+                if previous is widget:
+                    self._card_pool.pop(cid, None)
+                widget.deleteLater()
             # 不能用 QListWidget.clear()：PySide6/Windows 下，item 的
             # itemWidget 已解绑并 deleteLater 后，clear() 的批量销毁路径会
             # 访问悬空的索引控件指针，实测点第二个节点就 access violation
@@ -2592,9 +2633,14 @@ class CommandPanel(QMainWindow):
             self.all_cards = []
             # 已从结果集消失的命令不留卡片；否则万级命令逐键搜索会堆出成千控件。
             for cid, widget in list(self._card_pool.items()):
-                if cid not in kept:
-                    widget.deleteLater()
+                if cid not in kept or not _widget_alive(widget):
+                    # deleteLater 是异步的：事件循环处理前它仍挂在 viewport 上
+                    # 且 visible，会显示成空框盖住正常卡片。先 hide 再销毁；
+                    # 僵尸先从池移除，避免被后续 _append_card 再取出复用。
                     self._card_pool.pop(cid, None)
+                    if _widget_alive(widget):
+                        widget.hide()
+                        widget.deleteLater()
             kind = self.nav_filter.get("kind")
             key = self.nav_filter.get("key")
             if words:
@@ -2632,7 +2678,10 @@ class CommandPanel(QMainWindow):
             return
         self.selected_id = cid
         for card in self.all_cards:
-            card.set_selected(card.cmd_id == cid)
+            # all_cards 可能混进已被 deleteLater 销毁的僵尸卡，直接调
+            # set_selected 会抛 "Internal C++ object already deleted"。
+            if _widget_alive(card):
+                card.set_selected(card.cmd_id == cid)
         self._refresh_detail()
         self._refresh_records_view()
         self._save_nav()

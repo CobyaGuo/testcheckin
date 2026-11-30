@@ -15,7 +15,7 @@ except ImportError:
     from common.qss import UI_FONT, refresh_style
 from .common import TIMEOUT_MAX, is_link_target
 from .config import fmt_elapsed
-from .icons import type_pixmap
+from .icons import running_pixmap, type_pixmap
 
 
 def _cmd_type(cmd):
@@ -180,7 +180,7 @@ class MidEntry(QFrame):
     clicked = Signal(str)
     double_clicked = Signal(str)
 
-    def __init__(self, cmd, info, hits=(), parent=None):
+    def __init__(self, cmd, info, hits=(), running=False, parent=None):
         super().__init__(parent)
         self.setObjectName("card")
         self.cmd_id = cmd["id"]
@@ -197,6 +197,11 @@ class MidEntry(QFrame):
         name.setMinimumWidth(1)
         head.addWidget(icon)
         head.addWidget(name, 1)
+        # 运行中图标懒创建：3000 条列表只挂载前 200 张卡片，若每张都预建
+        # 一个隐藏 QLabel，批量布局实测多花约 100ms（3000 条点击从 0.95s
+        # 涨到 1.1s）。只有真正运行中的命令才需要这个视觉锚点。
+        self._head = head
+        self.run_icon = None
         self._hits = []
         self._hits_box = QWidget()
         self._hits_box.setObjectName("hitBox")
@@ -215,6 +220,7 @@ class MidEntry(QFrame):
         self._icon = icon
         self.alias_label = name
         self.info_label = info_label
+        self.set_running(running)
 
     def _add_hit(self, hit):
         chip = QLabel(hit)
@@ -223,7 +229,22 @@ class MidEntry(QFrame):
         self._hits_layout.addWidget(chip)
         self._hits.append(hit)
 
-    def update_entry(self, cmd, info, hits=()):
+    def set_running(self, running):
+        """运行中图标显隐；首次运行时才创建控件，避免大列表每张卡片都付布局代价。"""
+        if running:
+            if self.run_icon is None:
+                icon = QLabel()
+                icon.setFixedSize(16, 16)
+                icon.setPixmap(running_pixmap(16))
+                icon.setToolTip("运行中")
+                # 别名(name, stretch)之后、命中小签之前，紧挨命令名最醒目
+                self._head.insertWidget(2, icon)
+                self.run_icon = icon
+            self.run_icon.show()
+        elif self.run_icon is not None:
+            self.run_icon.hide()
+
+    def update_entry(self, cmd, info, hits=(), running=False):
         """复用卡片时就地更新文本/图标/命中小签，避免销毁重建整棵控件树。"""
         if self.cmd_id != cmd["id"]:
             return False
@@ -231,6 +252,7 @@ class MidEntry(QFrame):
         self.info_label.setText(info)
         self.setToolTip(_desc_tooltip(cmd))
         self._icon.setPixmap(type_pixmap(_cmd_type(cmd), 16))
+        self.set_running(running)
         hits = list(hits)
         if hits != self._hits:
             clear_layout(self._hits_layout)

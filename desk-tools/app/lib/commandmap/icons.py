@@ -147,6 +147,38 @@ _TYPE_PIXMAP_CACHE = {}
 
 # type_pixmap / type_icon 已迁至 lib.common.icons；保留符号供现有导入使用。
 
+# ---- 运行中指示图标：中栏卡片专用，绿色圆底 + 白色播放三角 ----
+# 纯 QPainter 绘制，不依赖 emoji 字体；颜色固定，深浅主题都醒目且无需切主题清缓存。
+_RUNNING_PIXMAP_CACHE = {}
+
+
+def running_pixmap(size=16):
+    """运行中图标；按尺寸缓存，返回非空 QPixmap。"""
+    size = int(size)
+    cached = _RUNNING_PIXMAP_CACHE.get(size)
+    if cached is not None:
+        return cached
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    s = float(size)
+    p.setPen(QPen(QColor("#15803d"), max(1.0, s / 12.0)))
+    p.setBrush(QColor("#22c55e"))
+    p.drawEllipse(QRectF(0.8, 0.8, s - 1.6, s - 1.6))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#ffffff"))
+    tri = QPainterPath()
+    tri.moveTo(s * 0.36, s * 0.27)
+    tri.lineTo(s * 0.74, s * 0.50)
+    tri.lineTo(s * 0.36, s * 0.73)
+    tri.closeSubpath()
+    p.drawPath(tri)
+    p.end()
+    _RUNNING_PIXMAP_CACHE[size] = pm
+    return pm
+
+
 _APP_ICON = None
 
 
