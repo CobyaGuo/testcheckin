@@ -1,23 +1,22 @@
 # -*- coding: utf-8 -*-
-"""CommandMap 本地命令面板：视觉样式：唯一 QSS 常量。"""
-import os
-UI_FONT = "Microsoft YaHei UI" if os.name == "nt" else "SF Pro Text"
+"""CommandMap 本地命令面板：视觉样式：唯一 QSS 常量（公共规则来自 lib.common.qss）。"""
+try:
+    from ..common.qss import UI_FONT, expand_qss
+    from ..common.access import apply_theme as _apply_access_theme
+except ImportError:
+    from common.qss import UI_FONT, expand_qss
+    from common.access import apply_theme as _apply_access_theme
 
-QSS = r"""
-QWidget {
-    background: #1c1f27;
-    color: #e8eaf0;
-    font-family: "__UI_FONT__";
-    font-size: 12px;
-}
+_QSS_SOURCE = r"""
+__COMMON_WIDGET_BASE__
+__COMMON_MENU_BAR__
 QLabel { background: transparent; }
 QLabel#pillText { background: transparent; color: #aab1c2; font-size: 10px; }
 QPushButton[role="pill"][active="true"] QLabel#pillText { color: #ffffff; }
 QMainWindow { background: #1c1f27; }
 QDialog { background: #20242e; border: 1px solid #353b4d; border-radius: 14px; }
 QWidget#dialogViewport { background: #20242e; }
-QStatusBar { background: #22252f; color: #8b93a5; border-top: 1px solid #2c3040; font-size: 10.5px; }
-QStatusBar QLabel { color: #8b93a5; }
+__COMMON_STATUS_BAR__
 QSplitter::handle { background: #2c3040; width: 1px; }
 
 /* macOS 质感：扁平底色 + 极细边框 + 统一圆角，避免厚重渐变 */
@@ -35,7 +34,7 @@ QFrame#card[selected="true"]:hover { background: #2b3752; }
 #miniFrame, QWidget#metaChips { background: transparent; border: 0; }
 
 QLabel#alias { color: #f2f4fa; font-size: 12px; font-weight: 600; }
-QLabel#muted { color: #6f7788; font-size: 10px; }
+__COMMON_LABEL_MUTED__
 QLabel#sh3 { color: #6f7788; font-size: 9.5px; font-weight: 700; }
 QLabel#cap { color: #6f7788; font-size: 10px; font-weight: 600; }
 /* 与 SSHMap 的 quickLabel 同一套小号灰色分组标题 */
@@ -44,16 +43,9 @@ QLabel#quickLabel { color: #7d8598; font-size: 10px; font-weight: 700; letter-sp
 QLabel#tagWeak { color: #5b6270; font-size: 9.5px; }
 QLabel#field { color: #8b93a5; font-size: 10.5px; }
 QLabel#statNum { color: #e8eaf0; font-size: 18px; font-weight: 600; }
-QLabel#note {
-    background: #2b2721; color: #d6c9a8; border-left: 3px solid #f59e0b;
-    border-radius: 14px; padding: 7px 12px; font-size: 10.5px;
-}
-QLabel#noteTitle { color: #a3863c; font-size: 9px; font-weight: 700; }
+__COMMON_NOTE__
 QLabel[role="badge"] { border-radius: 10px; padding: 2px 9px; font-size: 9.5px; font-weight: 600; }
-QLabel[role="badge"][status="running"] { background: #17305a; color: #7cb0ff; border: 1px solid #3b82f6; }
-QLabel[role="badge"][status="success"] { background: #153a30; color: #34d399; border: 1px solid #34d399; }
-QLabel[role="badge"][status="fail"] { background: #3a1f24; color: #f87171; border: 1px solid #f87171; }
-QLabel[role="badge"][status="warn"] { background: #3a3018; color: #fbbf24; border: 1px solid #fbbf24; }
+__COMMON_BADGE_STATUS__
 QLabel[role="type"] { background: #1f3050; color: #7cb0ff; border-radius: 10px; padding: 2px 9px; font-size: 9.5px; }
 QLabel[role="tag"] { background: #282c38; color: #aab1c2; border-radius: 10px; padding: 2px 9px; font-size: 9.5px; }
 /* 元信息 pill 语义色：类型=蓝 / 标签=黄 / 所属集合=橙 / 智能文件夹=绿 / 状态=金色描边。
@@ -71,24 +63,11 @@ QLabel[role="rundot"] { background: transparent; color: #34d399; font-size: 8px;
 
 /* 注意：Qt 仅在 border-radius ≤ 控件半高时绘制圆角。普通按钮高约 23px，
    所以这里用 11px；14px 在任何常见按钮上都会超半高，实际渲染成直角方形。 */
-QPushButton {
-    background: #2c3140; color: #aab1c2; border: 1px solid #3a3f4e;
-    border-radius: 11px; padding: 5px 14px; font-size: 11px; font-weight: 600;
-}
-QPushButton:hover { background: #343a4b; color: #e8eaf0; }
-QPushButton:pressed { background: #3b82f6; color: #ffffff; }
-QPushButton:disabled { background: #242836; color: #5b6270; border-color: #2c3040; }
+__COMMON_BUTTON_CORE__
 /* 胶囊 + 边框同用时压掉焦点方框，避免胶囊外面再套一个矩形 */
-QPushButton:focus, QComboBox:focus { outline: none; }
-QPushButton[role="primary"] { background: #3b82f6; border: 1px solid #3b82f6; color: #ffffff; }
-QPushButton[role="primary"]:hover { background: #5094ff; border-color: #5094ff; }
-QPushButton[role="danger"] { background: #6b2830; border: 1px solid #8b3540; color: #fecaca; }
-QPushButton[role="danger"]:hover { background: #84323c; }
-QPushButton[role="pill"] {
-    background: #282c38; color: #aab1c2; border: 1px solid #2c3040;
-    border-radius: 8px; padding: 3px 11px; font-size: 10px; font-weight: 500;
-}
-QPushButton[role="pill"]:hover { background: #323749; }
+__COMMON_BUTTON_FOCUS__
+__COMMON_BUTTON_PRIMARY_DANGER__
+__COMMON_BUTTON_PILL__
 QPushButton[role="pill"][active="true"] {
     background: #3b82f6; color: #ffffff; border-color: #3b82f6;
 }
@@ -102,38 +81,21 @@ QPushButton[role="mini"] {
     border-radius: 9px; padding: 0; min-width: 20px; max-width: 20px;
     min-height: 20px; max-height: 20px; font-size: 10px;
 }
-QPushButton[role="link"] {
-    background: transparent; color: #7cb0ff; border: 0;
-    border-radius: 10px; padding: 3px 10px; font-size: 10.5px; font-weight: 500;
-}
-QPushButton[role="link"]:hover { background: transparent; color: #a9cbff; }
-QPushButton[role="link"]:disabled { background: transparent; color: #5b6270; border: 0; }
+__COMMON_BUTTON_LINK__
 
-QLineEdit, QSpinBox, QPlainTextEdit, QTextEdit {
-    background: #1b1e27; color: #e8eaf0; border: 1px solid #2c3040;
-    border-radius: 9px; padding: 5px 9px; font-size: 11px; selection-background-color: #3b82f6;
-}
+__COMMON_INPUT_BASE__
 QLineEdit:focus, QSpinBox:focus, QPlainTextEdit:focus, QTextEdit:focus { border: 1px solid #3b82f6; }
 /* 下拉框与弹层同样胶囊化，避免对话框里出现棱角控件 */
-QComboBox {
-    background: #282c38; color: #e8eaf0; border: 1px solid #3a3f4e;
-    border-radius: 12px; padding: 4px 12px; font-size: 11px;
-}
+__COMMON_COMBO__
 QComboBox:focus { border-color: #3b82f6; }
-QComboBox QAbstractItemView {
-    background: #242836; color: #e8eaf0; border: 1px solid #3a3f4e;
-    border-radius: 10px; padding: 4px;
-}
-QLineEdit#search {
-    background: #282c38; border: 1px solid #313646; border-radius: 8px;
-    padding: 6px 10px; color: #e8eaf0;
-}
+__COMMON_COMBO_POPUP__
+__COMMON_SEARCH__
 QLineEdit#search:focus { border: 1px solid #3b82f6; }
-QPlainTextEdit#code, QTextEdit#output {
+QPlainTextEdit#codePreview, QTextEdit#codePreview {
     background: #1a1d26; color: #c3c9d8; font-family: Consolas;
     font-size: 10.5px; border: 1px solid #2c3040; border-radius: 14px; padding: 9px 14px;
 }
-QTextEdit#output { min-height: 76px; }
+QTextEdit#codePreview { min-height: 76px; }
 
 QListWidget#cmdList { background: transparent; border: 0; padding: 0; }
 QListWidget#cmdList::item { background: transparent; border: 0; }
@@ -154,14 +116,7 @@ QListWidget#midList::item { background: transparent; border: 0; }
 QListWidget#midList::item:selected { background: transparent; }
 QLabel#midTitle { color: #eef1f8; font-size: 12px; font-weight: 600; }
 QLabel#midSub { color: #6f7788; font-size: 10px; }
-QPushButton#scopeChip {
-    background: #242834; color: #6f7788; border: 1px solid #2c3040;
-    border-radius: 7px; padding: 2px 8px; font-size: 9.5px; font-weight: 400;
-}
-QPushButton#scopeChip:hover { color: #c3c9d8; border-color: #3a3f4e; }
-QPushButton#scopeChip[active="true"] {
-    background: #24406d; color: #ffffff; border-color: #3b82f6;
-}
+__COMMON_SCOPE_CHIP__
 QLabel#hit { color: #7cb0ff; background: #1f3050; border-radius: 9px; padding: 2px 8px; font-size: 9px; }
 QScrollArea { background: transparent; border: 0; }
 QScrollBar:vertical { background: transparent; width: 7px; margin: 0; border: 0; }
@@ -184,10 +139,17 @@ QGroupBox {
     margin-top: 10px; padding: 8px; color: #8b93a5;
 }
 QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
-QToolTip {
-    background: #242836; color: #e8eaf0; border: 1px solid #3b82f6;
-    border-radius: 7px; padding: 4px 7px; font-size: 11px;
-}
+__COMMON_TOOLTIP__
 QMessageBox { background: #20242e; border-radius: 11px; }
 QMessageBox QPushButton { min-width: 72px; }
-""".replace("__UI_FONT__", UI_FONT)
+"""
+
+QSS = expand_qss(_QSS_SOURCE)
+# 浅色：同一份规则用浅色令牌展开，再追加通用浅色覆盖（规则顺序不变）。
+LIGHT_QSS = expand_qss(_QSS_SOURCE, light=True) + "\n" + expand_qss(
+    "__COMMON_LIGHT_BASE__", light=True)
+
+
+def apply_theme(app, name="dark", scale=0):
+    """按主题名与字体档位挂 QSS；与 FileMap/SSHMap 同一签名。"""
+    return _apply_access_theme(app, QSS, scale=scale, light_qss=LIGHT_QSS, theme=name)

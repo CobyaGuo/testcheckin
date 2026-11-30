@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """文件面板：路径栏 + 工具栏 + 目录树(可选) + 文件表/图标视图 + 驱动器栏。"""
 import os
+import stat
 import string
-import sys
+import threading
 from datetime import datetime
 
 from PySide6.QtCore import (QDir, QMetaObject, QModelIndex, QPoint, Q_ARG,
@@ -11,7 +12,13 @@ from PySide6.QtCore import (QDir, QMetaObject, QModelIndex, QPoint, Q_ARG,
 from PySide6.QtGui import (QAction, QDrag, QGuiApplication, QColor, QPainter, QPen,
                            QStandardItem, QStandardItemModel)
 from PySide6.QtWidgets import QListView
-from . import icons
+try:
+    from ..common.qss import refresh_style
+    from ..common.targets import open_target
+except ImportError:
+    from common.qss import refresh_style
+    from common.targets import open_target
+from . import icons, theme
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QCompleter, QFileDialog,
                                QFileSystemModel, QHBoxLayout, QHeaderView,
                                QLabel, QLineEdit,
@@ -21,6 +28,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QComp
 
 from .fsmodel import (COL_NAME, COL_SIZE, COL_TYPE, COL_MTIME, Entry, FsModel,
                       FsProxy, _fmt_size, sys_icon)
+from .operations import disk_capacity
 
 VIEW_DETAIL, VIEW_ICONS = "detail", "icons"
 
@@ -263,54 +271,18 @@ def drive_letters():
     return [ch + ":\\" for i, ch in enumerate(string.ascii_uppercase) if mask >> i & 1]
 
 
-def icon_for(is_dir, ext):
-    """轻量图标：用文字符号代替资源文件，避免依赖图标包。"""
-    if is_dir:
-        return "📁"
-    if ext in ("py", "js", "ts", "c", "cpp", "h", "java", "rs", "go", "sh", "bat", "ps1", "cmd"):
-        return "📜"
-    if ext in ("png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "svg"):
-        return "🖼"
-    if ext in ("zip", "rar", "7z", "tar", "gz"):
-        return "🗜"
-    if ext in ("mp3", "wav", "flac", "ogg", "m4a"):
-        return "🎵"
-    if ext in ("mp4", "mkv", "avi", "mov", "webm"):
-        return "🎬"
-    if ext in ("doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "md", "txt"):
-        return "📄"
-    if ext in ("exe", "msi", "lnk"):
-        return "⚙"
-    return "📄"
-
-
 def _fill_drive_tips_async(buttons):
     """后台线程算各驱动器容量后回填 tooltip，避免启动/建面板时卡 UI。"""
     import threading as _th
 
     def work():
         for b, d in buttons:
-            try:
-                import shutil as _sh
-                u = _sh.disk_usage(d)
-                tip = "%s  可用 %.1f GB / 共 %.1f GB" % (
-                    d, u.free / 1073741824.0, u.total / 1073741824.0)
-            except OSError:
-                tip = d
+            cap = disk_capacity(d)
+            tip = ("%s  可用 %.1f GB / 共 %.1f GB" % (d, cap[1] / 1073741824.0,
+                                                   cap[0] / 1073741824.0)) if cap else d
             QMetaObject.invokeMethod(b, "setToolTip",
                                      Qt.QueuedConnection, Q_ARG(str, tip))
     _th.Thread(target=work, daemon=True).start()
-
-
-def drive_tip(d):
-    """驱动器按钮提示：总容量 + 可用空间。"""
-    try:
-        import shutil as _sh
-        u = _sh.disk_usage(d)
-        return "%s  可用 %.1f GB / 共 %.1f GB" % (
-            d, u.free / 1073741824.0, u.total / 1073741824.0)
-    except OSError:
-        return d
 
 
 class CrumbBar(QWidget):
@@ -392,8 +364,7 @@ class CrumbBar(QWidget):
             b.setMinimumWidth(0)
             # 动态属性让主题 QSS 给虚拟段上区别色（不在此处 setStyleSheet）
             b.setProperty("virtual", True)
-            b.style().unpolish(b)
-            b.style().polish(b)
+            refresh_style(b)
             if label == "…":
                 b.setToolTip("折叠了 %d 级标签：%s"
                              % (len(hidden), " / ".join(hidden)))
@@ -518,7 +489,12 @@ class EntryIconModel(FsProxy):
     """图标视图的数据装饰：DisplayRole 渲染成"图标 名称"。"""
 
     def data(self, index, role=Qt.DisplayRole):
-        e = self.sourceModel().entry_at(index.row()) if index.isValid() else None
+        # 一旦图标代理启用排序/过滤，proxy 行号 != source 行号；必须先映射，
+        # 否则图标视图显示/取到的是另一条目的名字与 Entry。
+        e = None
+        if index.isValid():
+            src = self.mapToSource(index)
+            e = self.sourceModel().entry_at(src.row()) if src.isValid() else None
         if role == Qt.DisplayRole and e is not None:
             return e.name
         if role == Qt.UserRole:
@@ -657,7 +633,7 @@ class FilePane(QWidget):
                                     "Ctrl+Enter 应用到两个面板")
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.setMaximumWidth(220)
-        self.filter_edit.textChanged.connect(self.proxy.set_filter)
+        self.filter_edit.textChanged.connect(self.set_filter)
         self.filter_edit.installEventFilter(self)
 
         tools = QHBoxLayout()
@@ -747,6 +723,7 @@ class FilePane(QWidget):
         self.results_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.results_list.customContextMenuRequested.connect(self._results_menu)
         self._smart_epoch = 0
+        self._smart_task = None
         self._smart_info = ("", "", "")
         self._result_mode = "smart"
         self._tag_name = ""
@@ -829,8 +806,17 @@ class FilePane(QWidget):
         a_open = m.addAction("打开 " + d)
         a_open.triggered.connect(lambda: self.navigate(d))
         a_exp = m.addAction("在资源管理器中打开")
-        a_exp.triggered.connect(lambda: os.startfile(d))
+        a_exp.triggered.connect(lambda target=d: self._prompt_open_target(target))
         m.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+
+    def _prompt_open_target(self, target):
+        """统一走公共 open_target；按返回值提示，不再内联平台分支。"""
+        from PySide6.QtWidgets import QMessageBox
+        err = open_target(target)
+        if err:
+            QMessageBox.warning(self, "打开失败", err)
+            return False
+        return True
 
     # ---- 地址栏动作 ----
     def _edit_path(self):
@@ -857,23 +843,21 @@ class FilePane(QWidget):
         path = self.model.path or ""
         if not path or not os.path.isdir(path):
             return ""
-        try:
-            if sys.platform == "win32":
-                os.startfile(path)
-            elif sys.platform == "darwin":
-                from subprocess import Popen
-                Popen(["open", path])
-            else:
-                from subprocess import Popen
-                Popen(["xdg-open", path])
-        except OSError:
-            return ""
-        return path
+        return path if self._prompt_open_target(path) else ""
 
     # ---- 视图模式 --------------------------------------------------------
     def set_view_mode(self, mode):
         self._view_mode = mode
+        # 切换视图时再同步一次：避免有调用方绕过过滤框直接改了某一个代理，
+        # 造成详细列表与图标视图显示/计数不一致。
+        self.set_filter(self.filter_edit.text())
         self.stack.setCurrentIndex(0 if mode == VIEW_DETAIL else 1)
+
+    def set_filter(self, text):
+        """两个视图代理共用同一份过滤条件（详细列表 + 大图标）。"""
+        text = text or ""
+        self.proxy.set_filter(text)
+        self.icon_proxy.set_filter(text)
 
     def _view_menu(self):
         m = QMenu(self)
@@ -974,7 +958,7 @@ class FilePane(QWidget):
         self._result_mode = "smart"   # 防止 _refresh_tag_view 事后把本面板切回旧聚合
         self._tag_name = ""
         self._smart_info = ("", "", "")
-        self._smart_epoch += 1        # 丢弃尚未回传的搜索批次
+        self._cancel_smart()          # 丢弃结果并让后台搜索真正停下
         self.filter_edit.setEnabled(True)
         self.filter_edit.setToolTip(self._filter_tip)
         self.btn_return.setVisible(False)
@@ -1107,46 +1091,64 @@ class FilePane(QWidget):
         QTimer.singleShot(0, lambda p=path: self._restore_nav_state(p))
 
     _drive_info_cache = {}   # 盘符 -> (时间戳, 文本, 百分比)，避免频繁 disk_usage
+    _drive_pending = set()   # 同一盘符的后台取数只发一份
 
     def _update_drive_info(self, path):
-        """刷新驱动器占用信息条（蓝色=已用，剩余=可用）。60 秒缓存。"""
+        """刷新驱动器占用条（蓝色=已用，剩余=可用）。60 秒缓存。
+
+        网络盘/休眠盘的 disk_usage 首访可能阻塞数秒，导航时绝不能在 UI 线程
+        同步调用；缓存未命中改后台取数，先显示「计算中」，结果排队回主线程。
+        """
         try:
             import shutil as _sh
             import time as _time
             drv = os.path.splitdrive(os.path.abspath(path or os.getcwd()))[0].upper()
+            self._drive_requested = drv
             cached = self._drive_info_cache.get(drv)
             if cached and _time.time() - cached[0] < 60:
                 _, text, pct = cached
                 self.drive_info.setText(text)
                 self._apply_drive_style(pct)
                 return
-            u = _sh.disk_usage(path or os.getcwd())
-            pct = int(u.used * 100 / u.total) if u.total else 0
-            text = "%s 已用 %d%%    可用 %.1f GB / 共 %.1f GB" % (
-                os.path.splitdrive(os.path.abspath(path or os.getcwd()))[0],
-                pct, u.free / 1073741824.0, u.total / 1073741824.0)
-            self.drive_info.setText(text)
-            self._apply_drive_style(pct)
-            self._drive_info_cache[drv] = (_time.time(), text, pct)
+            if drv in self._drive_pending:
+                return
+            self._drive_pending.add(drv)
+            self.drive_info.setText("%s 计算中…" % (drv or "磁盘"))
+
+            def work(p=path or os.getcwd(), d=drv):
+                cap = disk_capacity(p)
+                if cap is not None:
+                    total, free, _used, pct = cap
+                    text = "%s 已用 %d%%    可用 %.1f GB / 共 %.1f GB" % (
+                        os.path.splitdrive(os.path.abspath(p))[0],
+                        pct, free / 1073741824.0, total / 1073741824.0)
+                    self._drive_info_cache[d] = (_time.time(), text, pct)
+                    QMetaObject.invokeMethod(self, "_apply_drive_info_cached",
+                                             Qt.QueuedConnection, Q_ARG(str, d))
+                self._drive_pending.discard(d)
+
+            threading.Thread(target=work, daemon=True).start()
         except OSError:
             self.drive_info.setText("")
 
+    @Slot(str)
+    def _apply_drive_info_cached(self, drv):
+        """后台结果回主线程落地；已切到别的盘时丢弃旧结果。"""
+        if getattr(self, "_drive_requested", None) != drv:
+            return
+        cached = self._drive_info_cache.get(drv)
+        if not cached:
+            return
+        _, text, pct = cached
+        self.drive_info.setText(text)
+        self._apply_drive_style(pct)
+
     def _apply_drive_style(self, pct):
-        """占用条配色随主题：深色用压暗警示色，浅色用正常强度色。"""
+        """占用条配色随主题；色值与渐变模板集中于 theme.py 的令牌表。"""
         from PySide6.QtWidgets import QApplication
         light = QApplication.instance().property("theme") == "light"
-        if light:
-            color = "#2563eb" if pct < 80 else ("#b45309" if pct < 92 else "#b91c1c")
-            bg, fg = "#dde2ec", "#3a3f4d"
-        else:
-            color = "#3b82f6" if pct < 80 else ("#a17c26" if pct < 92 else "#a8483c")
-            bg, fg = "#242836", "#aab1c2"
-        p = min(max(pct, 0), 99) / 100.0
         self.drive_info.setStyleSheet(
-            "QLabel#driveInfo{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-            "stop:0 %s, stop:%f %s, stop:%f %s);border-radius:4px;"
-            "color:%s;font-size:9.5px;padding:0 6px;}"
-            % (color, p, color, p + 0.001, bg, fg))
+            theme.drive_info_qss(pct, "light" if light else "dark"))
 
     def _on_load_failed(self, path, err):
         self.path_changed.emit(path)
@@ -1205,35 +1207,50 @@ class FilePane(QWidget):
 
     # ---- 交互 ------------------------------------------------------------
     def _on_double(self, index):
-        e = self.proxy.mapToSource(self.proxy.index(index.row(), 0)).data(Qt.UserRole)
+        # 详细列表与大图标共用本槽，但两者各有代理且排序方向可以不同：
+        # 必须按发送者取对应视图的 Entry，否则降序后图标首行会打开主代理
+        # 同行的另一个文件（如首行 aaa.txt 却打开 ccc.txt）。
+        sender = self.sender()
+        view = sender if sender in (self.table, self.icons) else self._cur_view()
+        e = entry_from_index(view, index)
         if e:
             self.activate.emit(e)
 
     def _context_menu(self, pos: QPoint):
-        e = self.current_entry()
+        # 菜单显示与动作执行必须同口径：主窗口的批量重命名/解压/压缩/MD5
+        # 都作用于 selected_entries()。旧实现只看 current_entry()，右键多选
+        # 时 current ≠ selection，会出现「显示解压 zip、实际处理别的条目」。
+        sel = self.selected_entries()
+        e = sel[0] if len(sel) == 1 else None
         menu = QMenu(self)
-        if e:
-            a_open = menu.addAction("打开" if e.is_dir else "打开（系统默认程序）")
-            a_open.triggered.connect(lambda: self.activate.emit(e))
-            menu.addSeparator()
-            a_copy_name = menu.addAction("复制文件名")
-            a_copy_name.triggered.connect(lambda: QGuiApplication.clipboard().setText(e.name))
-            a_copy_path = menu.addAction("复制完整路径")
-            a_copy_path.triggered.connect(lambda: QGuiApplication.clipboard().setText(e.path))
-            if e.ext.lower() == "url" and getattr(self, "main", None):
+        if sel:
+            suffix = "（%d 项）" % len(sel) if len(sel) > 1 else ""
+            if e is not None:
+                a_open = menu.addAction("打开" if e.is_dir else "打开（系统默认程序）")
+                a_open.triggered.connect(lambda: self.activate.emit(e))
+                menu.addSeparator()
+            a_copy_name = menu.addAction("复制文件名" + suffix)
+            a_copy_name.triggered.connect(
+                lambda s=list(sel): QGuiApplication.clipboard().setText(
+                    "\n".join(x.name for x in s)))
+            a_copy_path = menu.addAction("复制完整路径" + suffix)
+            a_copy_path.triggered.connect(
+                lambda s=list(sel): QGuiApplication.clipboard().setText(
+                    "\n".join(x.path for x in s)))
+            if e is not None and e.ext.lower() == "url" and getattr(self, "main", None):
                 a_link = menu.addAction("复制链接地址")
                 a_link.triggered.connect(lambda: self.main.copy_link_url(e.path))
-            a_rename = menu.addAction("重命名 (F2)")
-            a_rename.triggered.connect(self.main.rename_selected)
+            if e is not None:
+                a_rename = menu.addAction("重命名 (F2)")
+                a_rename.triggered.connect(self.main.rename_selected)
             a_batch = menu.addAction("批量重命名…")
             a_batch.triggered.connect(self.main.batch_rename)
             menu.addSeparator()
-            if not e.is_dir and e.ext == "zip":
+            if any(not x.is_dir and x.ext.lower() == "zip" for x in sel):
                 a_unzip = menu.addAction("解压到此处")
                 a_unzip.triggered.connect(self.main.unpack_here)
-            else:
-                a_zip = menu.addAction("压缩为 ZIP…")
-                a_zip.triggered.connect(self.main.zip_selected)
+            a_zip = menu.addAction("压缩为 ZIP…")
+            a_zip.triggered.connect(self.main.zip_selected)
             a_md5 = menu.addAction("计算 MD5")
             a_md5.triggered.connect(self.main.calc_md5)
             # 标签：命名层级标签，勾选切换 / 底部新建（快捷键 T 复用同一菜单）
@@ -1264,8 +1281,9 @@ class FilePane(QWidget):
             if shutil.which("wt"):
                 subprocess.Popen(["wt.exe", "-d", path or "."], creationflags=flags)
             else:
-                subprocess.Popen(["cmd", "/K", f'cd /d "{path}"'], cwd=path,
-                                 creationflags=flags)
+                # cwd 已经把工作目录设好了，绝不再拼 'cd /d "{path}"'：
+                # 目录名含 " & 时会被 cmd 当成命令分隔符执行任意命令。
+                subprocess.Popen(["cmd", "/K"], cwd=path, creationflags=flags)
         except Exception:
             try:
                 subprocess.Popen(["powershell"], cwd=path, creationflags=flags)
@@ -1273,7 +1291,7 @@ class FilePane(QWidget):
                 pass
 
     # ---- 智能文件夹 / 标签聚合（四列结果视图）----------------------------
-    def _append_result_row(self, e, ghost=False):
+    def _append_result_row(self, e, ghost=False, lookup=None):
         """结果视图追加一行：文件名 + 所在目录 + 大小 + 修改时间；失效项灰显。"""
         from . import tags as _tags
         root = self.results_model.invisibleRootItem()
@@ -1296,12 +1314,13 @@ class FilePane(QWidget):
         mtime.setToolTip("已失效" if ghost else (e.mtime_text() or "未知"))
         if getattr(self, "_result_mode", "") in ("tag", "links"):
             # 聚合/链接视图：完整路径 + 全部标签及各自描述 + 链接描述
-            tip = _tags.file_tooltip(cfg, e.path, ghost=ghost)
+            tip = _tags.file_tooltip(cfg, e.path, ghost=ghost, lookup=lookup)
         else:
             tip = e.path + (("\n" + _tags.GHOST_TEXT) if ghost else "")
         it.setToolTip(tip)
         loc.setToolTip(tip)
-        tag_cell.setToolTip(_tags.file_tooltip(cfg, e.path, ghost=ghost)
+        tag_cell.setToolTip(_tags.file_tooltip(cfg, e.path, ghost=ghost,
+                                               lookup=lookup)
                             if tag_names else "无标签")
         if ghost:
             light = QApplication.instance() is not None and \
@@ -1325,10 +1344,18 @@ class FilePane(QWidget):
         tip.setFlags(Qt.NoItemFlags)
         return [tip] + [QStandardItem("") for _ in range(4)]
 
+    def _cancel_smart(self):
+        """作废旧搜索：epoch 挡住迟到批次，Event 让后台 os.walk 立即停。"""
+        self._smart_epoch += 1
+        task = getattr(self, "_smart_task", None)
+        if task is not None:
+            task.cancel()
+            self._smart_task = None
+
     def show_smart(self, name, scope, query):
         """打开智能文件夹：在 scope 内递归搜索 query，结果展示在当前面板。"""
         scope = os.path.abspath(os.path.expanduser(scope or "."))
-        self._smart_epoch += 1
+        self._cancel_smart()
         self._result_mode = "smart"
         self._tag_name = ""
         self._smart_info = (name, scope, query)
@@ -1341,6 +1368,15 @@ class FilePane(QWidget):
             root.appendRow(self._placeholder_row(f"（无效的搜索范围：{scope}）"))
             self.stack.setCurrentWidget(self.results_list)
             return
+        # 用户给了条件但全部无法解析（如 date:7、未知 tag:）：明确提示而非
+        # 静默展出整棵目录，也不必白跑一遍后台 walk。
+        groups = compile_query(query, getattr(getattr(self, "main", None), "cfg", None))
+        if query_is_never(groups):
+            root.appendRow(self._placeholder_row(
+                "（查询条件无效，未匹配任何文件：请检查 date:/tag: 等写法）"))
+            self.stack.setCurrentWidget(self.results_list)
+            self.status_changed.emit()
+            return
         root.appendRow(self._placeholder_row(
             f"⌛ 正在搜索：{query or '*'} （范围：{scope}）"))
         self.stack.setCurrentWidget(self.results_list)
@@ -1348,35 +1384,40 @@ class FilePane(QWidget):
         task = _SmartSearch(self, self._smart_epoch, scope, query,
                             getattr(self.model, "show_hidden", False),
                             getattr(main, "cfg", None))
+        self._smart_task = task
         QThreadPool.globalInstance().start(task)
 
     def show_tag(self, name, cfg):
         """标签聚合：纯内存字典遍历，零目录扫描；失效项灰显。"""
         from . import tags as _tags
-        self._smart_epoch += 1          # 作废尚未完成的智能搜索
+        self._cancel_smart()            # 作废尚未完成的智能搜索
         self._result_mode = "tag"
         self._tag_name = name
         self._smart_info = (name, "", "")
         self._enter_virtual("tag", name)   # 标签被删/改名也不影响标题：只显示原名
         self._smart_truncated = False
         self.results_model.removeRows(0, self.results_model.rowCount())
-        rows = _tags.aggregate(cfg, name)
+        lookup = _tags.Lookup(cfg)     # 一次聚合只建一次哈希索引 / 每条路径只 stat 一次
+        rows = _tags.aggregate(cfg, name, lookup=lookup)
+        # 同一 lookup 下再算一次全标签聚合：零额外 stat，缓存给状态栏复用，
+        # 避免 smart_status 每次刷新都重新 aggregate 一遍 file_tags。
+        self._tag_stats = _tags.build_tag_stats(cfg, lookup=lookup)
+        self._tag_stats_name = name
         for path, ok in rows:
-            link = _tags.link_by_path(cfg, path)
+            link = _tags.link_by_path(cfg, path, lookup=lookup)
             if link:
                 # 虚拟链接磁盘上不存在：用配置里的名称与时间构造条目，恒不灰显
                 e = Entry(str(link.get("name") or os.path.basename(path)),
                           path, False, 0, float(link.get("created") or 0), False)
-                self._append_result_row(e, ghost=False)
+                self._append_result_row(e, ghost=False, lookup=lookup)
                 continue
-            try:
-                st = os.stat(path) if ok else None
-            except OSError:
-                st, ok = None, False
-            is_dir = bool(st) and os.path.isdir(path)
+            st = lookup.stat(path) if ok else None
+            if ok and st is None:
+                ok = False
+            is_dir = bool(st) and stat.S_ISDIR(st.st_mode)
             e = Entry(os.path.basename(path), path, is_dir,
                       st.st_size if st else 0, st.st_mtime if st else 0, False)
-            self._append_result_row(e, ghost=not ok)
+            self._append_result_row(e, ghost=not ok, lookup=lookup)
         if not rows:
             self.results_model.appendRow(self._placeholder_row("（此标签下暂无文件）"))
         else:
@@ -1387,7 +1428,7 @@ class FilePane(QWidget):
     def show_links(self, cfg):
         """全部虚拟链接：纯配置遍历，零目录扫描、零文件创建。"""
         from . import tags as _tags
-        self._smart_epoch += 1
+        self._cancel_smart()
         self._result_mode = "links"
         self._tag_name = ""
         self._smart_info = ("链接", "", "")
@@ -1395,11 +1436,12 @@ class FilePane(QWidget):
         self._smart_truncated = False
         self.results_model.removeRows(0, self.results_model.rowCount())
         rows = _tags.links(cfg)
+        lookup = _tags.Lookup(cfg)
         for link in rows:
             path = str(link.get("path") or "")
             e = Entry(str(link.get("name") or os.path.basename(path)),
                       path, False, 0, float(link.get("created") or 0), False)
-            self._append_result_row(e, ghost=False)
+            self._append_result_row(e, ghost=False, lookup=lookup)
         if not rows:
             self.results_model.appendRow(
                 self._placeholder_row("（暂无虚拟链接，文件菜单 → 新建链接…）"))
@@ -1419,9 +1461,10 @@ class FilePane(QWidget):
         # epoch 已在 navigate 里作废；这里再按发起时的返回路径校验一次。
         launched_from = getattr(self, "_smart_return_path", None)
         if launched_from and os.path.normcase(self.model.path) != os.path.normcase(launched_from):
-            self._smart_epoch += 1
+            self._cancel_smart()
             return
         if final:
+            self._smart_task = None
             self._smart_truncated = bool(truncated)
         root = self.results_model.invisibleRootItem()
         # 第一批到达时清掉"⌛ 正在搜索"提示行（提示行无 UserRole 数据）
@@ -1554,7 +1597,10 @@ class FilePane(QWidget):
         """结果视图下的状态栏文本。"""
         if getattr(self, "_result_mode", "smart") == "tag":
             from . import tags as _tags
-            ghost = _tags.ghost_count(self.main.cfg, self._tag_name) \
+            stats = getattr(self, "_tag_stats", None)
+            if getattr(self, "_tag_stats_name", None) != self._tag_name:
+                stats = None
+            ghost = _tags.ghost_count(self.main.cfg, self._tag_name, stats=stats) \
                 if getattr(self, "main", None) else 0
             suffix = "（⚠ %d 条记录已失效）" % ghost if ghost else ""
             text = f"标签 [{self._tag_name}]：{self.results_model.rowCount()} 个结果{suffix}"
@@ -1581,9 +1627,10 @@ class FilePane(QWidget):
                                                     self.table.viewport(),
                                                     self.icons.viewport()):
             if self._qs_text and ev.key() in (Qt.Key_Return, Qt.Key_Enter):
-                idx = self._cur_view().currentIndex()
+                view = self._cur_view()
+                idx = view.currentIndex()
                 if idx.isValid():
-                    e = self.model.entry_at(self.proxy.mapToSource(idx).row())
+                    e = entry_from_index(view, idx)
                     if e is not None:
                         self.activate.emit(e)
                         self._qs_text = ""
@@ -1619,10 +1666,12 @@ class FilePane(QWidget):
         if not self._qs_text:
             return False
         low = self._qs_text.lower()
-        n = self.proxy.rowCount()
+        view = self._cur_view()
+        model = view.model()      # 图标视图是 icon_proxy，不能用 self.proxy 的索引
+        n = model.rowCount()
         if not n:
             return False
-        cur = self._cur_view().currentIndex().row()
+        cur = view.currentIndex().row()
         if step:
             cur += -1 if backward else 1
         if backward:
@@ -1632,9 +1681,9 @@ class FilePane(QWidget):
         for r in order:
             if not 0 <= r < n:
                 continue
-            name = self.proxy.index(r, 0).data(Qt.DisplayRole) or ""
+            name = model.index(r, 0).data(Qt.DisplayRole) or ""
             if low in name.lower():
-                self._cur_view().setCurrentIndex(self.proxy.index(r, 0))
+                view.setCurrentIndex(model.index(r, 0))
                 return True
         return False
 
@@ -1652,8 +1701,7 @@ class FilePane(QWidget):
         if self.property("active") == on:
             return
         self.setProperty("active", on)
-        self.style().unpolish(self)
-        self.style().polish(self)
+        refresh_style(self)
         self._glow.setVisible(bool(on))
         if on:
             self._glow.raise_()
@@ -1685,6 +1733,45 @@ class _ActiveGlow(QWidget):
         p.end()
 
 
+def _split_query_terms(text):
+    """按空白/& 切词，但保留 /正则/ 与引号内部的空格。
+
+    不能用 str.split()：/foo bar/ 会被拆成两个坏谓词；也不能用 shlex：
+    posix 模式会把正则里的 \\d 反斜杠吃掉。这里只做最小分词，不改写内容。
+    """
+    out, buf, quote, in_rx, escaped = [], [], "", False, False
+    for ch in text.replace("&", " "):
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_rx and ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'":
+            quote = ch
+            continue
+        if ch == "/" and (in_rx or not buf):   # 词首 / 才开启正则，避开 C:/路径
+            in_rx = not in_rx
+            buf.append(ch)
+            continue
+        if ch.isspace() and not in_rx:
+            if buf:
+                out.append("".join(buf))
+                buf = []
+            continue
+        buf.append(ch)
+    if buf:
+        out.append("".join(buf))
+    return out
+
+
 def compile_query(query, cfg=None):
     """把搜索条件编译为 OR 组：每组是 AND 谓词列表。
 
@@ -1692,11 +1779,28 @@ def compile_query(query, cfg=None):
       ext:py,js / size:>10mb / date:>2025-01-01 / type:dir|file
       tag:用例 / tag:红（兼容旧颜色） / /正则/ / 名称子串 / fnmatch 通配符
     空格与 & 为 AND，分号为 OR。
+
+    空查询返回 [[None]]（匹配全部，与"输入了条件"语义不同）；
+    有查询词但全部无法解析时返回恒假谓词，绝不再退化成匹配全部。
     """
     ors = [t.strip() for t in (query or "").split(";") if t.strip()]
-    return [[p for p in (_SmartSearch._mk_pred(t, cfg)
-                         for t in o.replace("&", " ").split()) if p] or [None]
-            for o in ors] or [[None]]
+    if not ors:
+        return [[None]]
+    groups = []
+    for o in ors:
+        preds = [p for p in (_SmartSearch._mk_pred(t, cfg)
+                             for t in _split_query_terms(o)) if p]
+        # 组里一个有效词都没有（如 "&"、未知 tag:、畸形 date:）→ 恒假，
+        # 不能填 [None] 让整组变成"无条件匹配"。
+        groups.append(preds or [_SmartSearch._never()])
+    return groups
+
+
+def query_is_never(ors):
+    """是否为"给了条件但全部无效"的查询（区别于空查询的匹配全部）。"""
+    return (bool(ors) and ors != [[None]]
+            and all(any(getattr(p, "is_never", False) for p in grp)
+                    for grp in ors))
 
 
 class _SmartSearch(QRunnable):
@@ -1715,7 +1819,8 @@ class _SmartSearch(QRunnable):
     MAX_RESULTS = 2000
     BATCH = 200
 
-    _UNITS = {"": 1, "b": 1, "k": 1024, "m": 1048576, "g": 1073741824}
+    _UNITS = {"": 1, "b": 1, "k": 1024, "m": 1048576,
+              "g": 1073741824, "t": 1099511627776}
 
     class _Sig:
         pass
@@ -1724,10 +1829,29 @@ class _SmartSearch(QRunnable):
         super().__init__()
         self.pane, self.epoch, self.scope = pane, epoch, scope
         self.show_hidden = bool(show_hidden)
+        self.cancelled = threading.Event()
         from . import tags as _tags
         self.or_groups = compile_query(query, cfg or _tags.get_registry())
 
+    def cancel(self):
+        """切目录/换查询时主动停下后台 walk，而不是只靠 epoch 丢弃结果。"""
+        self.cancelled.set()
+
+    def _is_cancelled(self):
+        return self.cancelled.is_set() or getattr(self.pane, "_smart_epoch", self.epoch) != self.epoch
+
     # ---- 条件解析 --------------------------------------------------------
+    @staticmethod
+    def _never():
+        """语法写错时的谓词：恒假。
+
+        不能返回 None——compile_query 会丢掉假谓词，OR 组空了就退化成
+        「匹配全部」；也不能落到名称子串分支把 `type:xyz` 当文件名搜。
+        复用 tags.never_predicate，便于 query_is_never 统一识别。
+        """
+        from . import tags as _tags
+        return _tags.never_predicate
+
     @staticmethod
     def _mk_pred(t, cfg=None):
         t = t.strip()
@@ -1737,6 +1861,8 @@ class _SmartSearch(QRunnable):
         if low.startswith("/"):
             import re
             body = t[1:-1] if len(t) > 1 and t.endswith("/") else t[1:]
+            if not body.strip():           # 单个 "/" 不能编译成匹配一切的空正则
+                return _SmartSearch._never()
             try:
                 rx = re.compile(body, re.I)
             except re.error:
@@ -1748,6 +1874,8 @@ class _SmartSearch(QRunnable):
             v = v.strip()
             if k == "ext":
                 exts = {"." + x.lower().lstrip(".") for x in v.split(",") if x.strip()}
+                if not exts:               # ext: 空集合，显式恒假，别退化成匹配全部
+                    return _SmartSearch._never()
                 return lambda n, p, st, d: (not d) and                     os.path.splitext(n)[1].lower() in exts
             if k == "size":
                 return _SmartSearch._size_pred(v)
@@ -1758,9 +1886,13 @@ class _SmartSearch(QRunnable):
                     return lambda n, p, st, d: d
                 if v.lower().startswith("f"):
                     return lambda n, p, st, d: not d
+                return _SmartSearch._never()   # type:xyz 不当成文件名子串搜
             elif k == "tag":
                 from . import tags as _tags
-                return _tags.make_pred(v, cfg)
+                pred = _tags.make_pred(v, cfg)
+                # 未知标签时 make_pred 返回恒假谓词；这里再兜一层，防止
+                # 将来实现改动又把 None 放回组里导致"匹配全部"。
+                return pred if callable(pred) else _SmartSearch._never()
         # fnmatch 通配符：*.py / report?.txt / [ab]*.log（旧对话框原生支持）
         if any(c in t for c in "*?["):
             import fnmatch
@@ -1771,44 +1903,66 @@ class _SmartSearch(QRunnable):
     def _size_pred(v):
         import operator
         import re
-        m = re.match(r"(>=|<=|>|<)?\s*([\d.]+)\s*([bkmg]?)", v.lower())
+        # 整段匹配：`1.2.3` / `10.5.2mb` 不能截成 `1.2` / `10.5` 后照常搜索；
+        # 支持科学计数法，`size:1e5` 不再被截成 1 字节。
+        m = re.match(
+            r"(>=|<=|>|<)?\s*((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([kmgt]?b?)\s*$",
+            str(v).lower())
         if not m:
-            return None
+            return _SmartSearch._never()
+        try:
+            unit = (m.group(3) or "")[:1] or "b"   # mb/kb 与 m/k 同义
+            val = float(m.group(2)) * _SmartSearch._UNITS.get(unit, 1)
+        except (ValueError, OverflowError):
+            return _SmartSearch._never()
+        if val != val or val in (float("inf"), float("-inf")):
+            return _SmartSearch._never()
         f = {">": operator.gt, "<": operator.lt,
              ">=": operator.ge, "<=": operator.le}[m.group(1) or ">"]
-        val = float(m.group(2)) * _SmartSearch._UNITS[m.group(3) or "b"]
         return lambda n, p, st, d: (not d) and st is not None and f(st.st_size, val)
 
     @staticmethod
     def _date_pred(v):
+        import operator
         import re
-        m = re.match(r"(>=|<=|>|<)?\s*(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?", v)
+        # 整段匹配：date:7 / date:2025abc 这类不支持的写法必须显式恒假，
+        # 不能像旧实现那样返回 None 后被 compile_query 丢掉而匹配全部文件。
+        m = re.match(r"(>=|<=|>|<)?\s*(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?\s*$",
+                     str(v))
         if not m:
-            return None
+            return _SmartSearch._never()
         try:
             ts = datetime(int(m.group(2)), int(m.group(3) or 1),
                           int(m.group(4) or 1)).timestamp()
         except ValueError:
-            return None
-        before = (m.group(1) or ">=")[0] == "<"
-        if before:
-            return lambda n, p, st, d: st is not None and st.st_mtime < ts
-        return lambda n, p, st, d: st is not None and st.st_mtime >= ts
+            return _SmartSearch._never()
+        # > 与 >=、< 与 <= 必须各自保留等号语义，不能只按方向分两类。
+        cmp = {">": operator.gt, ">=": operator.ge,
+               "<": operator.lt, "<=": operator.le}[m.group(1) or ">="]
+        return lambda n, p, st, d: st is not None and cmp(st.st_mtime, ts)
 
     # ---- 执行 ------------------------------------------------------------
     def run(self):
-        from .fsmodel import Entry
+        from .fsmodel import Entry, reparse_dirs
         total = 0
         batch = []
         done = False
+        # os.walk 默认不跟随符号链接；reparse_dirs 再挡住 Windows junction，
+        # 与 FsModel.ScanTask 的 is_dir(follow_symlinks=False) 同口径。
         for root, dirs, files in os.walk(os.path.abspath(self.scope)):
+            if self._is_cancelled():
+                return   # 旧查询已作废：立即退出，别继续把整盘扫完
             # 关闭"显示隐藏"时排除所有点开头目录（.venv/.idea 等），
             # 打开时仍跳过 SKIP_DIRS 里的体积黑洞（.git/node_modules 等）。
             skip = set(self.SKIP_DIRS)
             if not self.show_hidden:
                 skip.update(d for d in dirs if d.startswith("."))
             dirs[:] = sorted(d for d in dirs if d not in skip)
+            # 链接目录仍作为结果条目列出，但不作为下一层继续递归
+            no_recurse = reparse_dirs(root, dirs)
             for n in dirs + files:
+                if self._is_cancelled():
+                    return
                 p = os.path.join(root, n)
                 is_dir = n in dirs
                 try:
@@ -1825,8 +1979,11 @@ class _SmartSearch(QRunnable):
                     if total >= self.MAX_RESULTS:
                         done = True
                         break
+            dirs[:] = [d for d in dirs if d not in no_recurse]
             if done:
                 break
+        if self._is_cancelled():
+            return
         if batch:
             self.pane.smart_done.emit(self.epoch, batch, False, False)
         self.pane.smart_done.emit(self.epoch, [], True, total >= self.MAX_RESULTS)
@@ -1868,9 +2025,15 @@ class FileSystemTree(QWidget):
             self.navigate.emit(path)
 
     def sync(self, path):
-        """面板切换目录后同步选中节点。"""
+        """面板切换目录后同步选中节点；重建/恢复期间不触发业务信号。"""
         if path:
-            self.tree.setCurrentIndex(self.tree_model.index(path))
+            idx = self.tree_model.index(path)
+            if idx.isValid():
+                self.tree.blockSignals(True)
+                try:
+                    self.tree.setCurrentIndex(idx)
+                finally:
+                    self.tree.blockSignals(False)
 
     def _menu(self, pos):
         idx = self.tree.indexAt(pos)

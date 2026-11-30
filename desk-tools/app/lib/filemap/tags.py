@@ -30,6 +30,18 @@ GHOST_TEXT = "⚠ 已不存在"
 LINK_NOTES = "link_notes"           # 文件级描述（.url 标准格式无法内嵌）
 DEFAULT_LINKS_DIR = os.path.join(os.path.expanduser("~"), "Links")
 
+
+def never_predicate(_name, _path, _st, _is_dir):
+    """无法识别的查询条件对应的恒假谓词。
+
+    不能返回 None —— 调用方会丢掉假谓词，OR 组空了就退化成「匹配全部」。
+    标记 is_never 供 UI 区分「空查询（匹配全部）」与「全无效查询（空结果）」。
+    """
+    return False
+
+
+never_predicate.is_never = True
+
 _REGISTRY = {}                      # 当前生效的配置字典（供搜索谓词读取）
 
 
@@ -268,16 +280,16 @@ def tag_node_tooltip(cfg, name, exists=os.path.exists, stats=None):
     return "\n".join(lines)
 
 
-def file_tooltip(cfg, path, ghost=None):
+def file_tooltip(cfg, path, ghost=None, lookup=None):
     """聚合视图文件行：完整路径 + 全部标签及各自描述 + 链接描述。"""
     path = str(path or "")
-    entry = link_by_path(cfg, path)
+    entry = link_by_path(cfg, path, lookup=lookup)
     if ghost is None:
-        ghost = not alive(cfg, path)
+        ghost = not alive(cfg, path, lookup=lookup)
     lines = [path]
     if entry:
         lines.append("链接地址：%s" % entry.get("url", ""))
-    link = link_note(cfg, path)
+    link = link_note(cfg, path, lookup=lookup)
     if link:
         lines.append("链接描述：%s" % link)
     recs = ((cfg or {}).get("file_tags") or {}).get(norm_path(path), [])
@@ -306,9 +318,55 @@ def links(cfg):
     return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
 
 
-def link_by_path(cfg, path):
+def link_by_path(cfg, path, lookup=None):
+    if lookup is not None:
+        return lookup.link(path)
     key = norm_path(path)
     return next((x for x in links(cfg) if norm_path(x.get("path")) == key), None)
+
+
+class Lookup:
+    """一次聚合内的链接 / 存在性缓存。
+
+    show_tag 旧实现对 N 个结果逐个 link_by_path（每次重建 M 条链接列表）
+    再逐个 exists/stat，500 条链接时退化为 O(N×M)。这里把链接索引化成
+    哈希，并让每条路径最多 stat 一次，整次聚合降为 O(N+M)。
+    """
+
+    def __init__(self, cfg):
+        self._links = {}
+        for x in links(cfg):
+            try:
+                self._links[norm_path(x.get("path"))] = x
+            except (TypeError, ValueError):
+                continue
+        self._exists = {}
+        self._stats = {}
+
+    def link(self, path):
+        return self._links.get(norm_path(path))
+
+    def stat(self, path):
+        """每条路径最多一次 stat；虚拟链接视为存在但不产生磁盘 stat。"""
+        key = norm_path(path)
+        if key not in self._exists:
+            if key in self._links:
+                self._exists[key] = True
+                self._stats[key] = None
+            else:
+                try:
+                    self._stats[key] = os.stat(path)
+                    self._exists[key] = True
+                except OSError:
+                    self._stats[key] = None
+                    self._exists[key] = False
+        return self._stats[key]
+
+    def exists(self, path):
+        key = norm_path(path)
+        if key not in self._exists:
+            self.stat(path)
+        return self._exists[key]
 
 
 def is_virtual(cfg, path):
@@ -372,13 +430,15 @@ def remove_link(cfg, path):
     return True
 
 
-def alive(cfg, path, exists=os.path.exists):
+def alive(cfg, path, exists=os.path.exists, lookup=None):
     """虚拟链接恒视为存在；其余路径走 exists 校验。"""
+    if lookup is not None:
+        return lookup.link(path) is not None or bool(lookup.exists(path))
     return is_virtual(cfg, path) or bool(exists(path))
 
 
-def link_note(cfg, path):
-    entry = link_by_path(cfg, path)
+def link_note(cfg, path, lookup=None):
+    entry = link_by_path(cfg, path, lookup=lookup)
     if entry:
         return str(entry.get("note") or "")
     return str(((cfg or {}).get(LINK_NOTES) or {}).get(norm_path(path)) or "")
@@ -570,13 +630,19 @@ def tagged_paths(cfg, name):
             if any(_prefix_match(r.get("t"), name) for r in recs)]
 
 
-def build_tag_stats(cfg, exists=os.path.exists):
+def build_tag_stats(cfg, exists=os.path.exists, lookup=None):
     """一次遍历算全：每条路径只 exists 一次，按标签层级分发计数与最近打标。
 
     返回 {标签名(casefold): {"count": 存在数, "ghost": 失效数, "last": 时间戳}}。
     父标签自动累加子层级（与 _prefix_match 语义一致），因此收藏树展开几十个
     节点只做 N 次 stat，而不是每个节点都全量扫一遍 file_tags。
+
+    未传 lookup 且 exists 为默认实现时，内部自动建一次 Lookup：链接查询哈希化，
+    避免 500 链接 × 500 路径退化成 25 万次 link_by_path 线性比较。调用方注入
+    exists 时保留原语义（仍走传入的 exists，不偷偷换成 os.stat）。
     """
+    if lookup is None and exists is os.path.exists:
+        lookup = Lookup(cfg)
     stats = {}
     ftags = (cfg or {}).get("file_tags") or {}
     if not isinstance(ftags, dict):
@@ -588,7 +654,7 @@ def build_tag_stats(cfg, exists=os.path.exists):
         p = str(path or "")
         if p not in cache:
             try:
-                cache[p] = alive(cfg, p, exists)
+                cache[p] = alive(cfg, p, exists, lookup)
             except Exception:
                 cache[p] = False       # 网络盘/权限异常按失效处理，不阻断整棵树
         ok = cache[p]
@@ -611,9 +677,12 @@ def build_tag_stats(cfg, exists=os.path.exists):
     return stats
 
 
-def aggregate(cfg, name, exists=os.path.exists):
-    """标签聚合结果：[(路径, 是否存在)]，存在项在前、按文件名排序。"""
-    out = [(p, alive(cfg, p, exists)) for p in tagged_paths(cfg, name)]
+def aggregate(cfg, name, exists=os.path.exists, lookup=None):
+    """标签聚合结果：[(路径, 是否存在)]，存在项在前、按文件名排序。
+
+    传入 Lookup 时链接查询与 stat 都走缓存，避免每条结果重复遍历链接表。
+    """
+    out = [(p, alive(cfg, p, exists, lookup)) for p in tagged_paths(cfg, name)]
     out.sort(key=lambda x: (not x[1], os.path.basename(x[0]).lower(), x[0]))
     return out
 
@@ -668,6 +737,10 @@ def rename_tag(cfg, old, new):
     if not new or new == old or old not in defs or new in defs:
         return False
     mapping = {n: new + n[len(old):] for n in list(defs) if _prefix_match(n, old)}
+    # 顶层 new 已挡住；子层级目标（运维/日志2/系统）已存在时必须拒绝，
+    # 否则 dict 推导会静默覆盖掉另一条标签的定义。
+    if any(target in defs and target not in mapping for target in mapping.values()):
+        return False
     renamed = {mapping.get(n, n): info for n, info in defs.items()}
     cfg["tag_defs"] = renamed
     for recs in (cfg.get("file_tags") or {}).values():
@@ -740,25 +813,54 @@ def toggle(cfg, path, name):
 
 
 def _map_key(key, changes):
-    """把一条规范路径按变更表改写；返回 (新键或 None, 是否命中)。"""
-    for old, new in changes.items():
-        if key == old:
-            return new, True
-        if key.startswith(old.rstrip(os.sep) + os.sep):
-            return (new + key[len(old):]) if new else None, True
-    return key, False
+    """把一条规范路径按变更表改写；返回 (最终新键或 None, 是否命中)。
+
+    目录改名产生的子路径会先命中父映射，再按新路径继续匹配后续映射，
+    链式变更（A→B、B→C）因此与字典遍历顺序无关。
+    """
+    current = key
+    hit = False
+    used = set()                             # 每条变更最多应用一次
+    while True:
+        nxt = None
+        found = False
+        for idx, (old, new) in enumerate(changes.items()):
+            if idx in used:                  # 目录移进自身子目录时不能反复套娃
+                continue
+            if current == old:
+                nxt, found = new, True
+            elif current.startswith(old.rstrip(os.sep) + os.sep):
+                nxt = (new + current[len(old):]) if new else None
+                found = True
+            if found:
+                used.add(idx)
+                break
+        if not found:
+            return current, hit
+        hit = True
+        if nxt is None:
+            return None, True
+        current = nxt
 
 
 def _apply_list_paths(data, changes):
-    """file_tags：值是一组打标记录，按标签名去重合并。"""
+    """file_tags：值是一组打标记录，按标签名去重合并。
+
+    两遍处理：先把未命中（含已存在的目标键）原样落盘，再合并迁移记录；
+    否则 src→dst 且 dst 原本有标签时，会出现「只留 dst 标签」或顺序相反的
+    丢标签问题。
+    """
     out = {}
     changed = False
+    moves = []
     for key, recs in data.items():
         new_key, hit = _map_key(key, changes)
         if not hit:
-            out[key] = recs
+            out[key] = list(recs) if isinstance(recs, list) else recs
             continue
         changed = True
+        moves.append((new_key, recs))
+    for new_key, recs in moves:
         if new_key is None:
             continue
         dest = out.setdefault(new_key, [])
@@ -770,15 +872,18 @@ def _apply_list_paths(data, changes):
 
 
 def _apply_value_paths(data, changes):
-    """link_notes：值是描述文本，目标已存在时以新值为准。"""
+    """link_notes：值是描述文本，目标已存在时以迁移来的新值为准。"""
     out = {}
     changed = False
+    moves = []
     for key, value in data.items():
         new_key, hit = _map_key(key, changes)
         if not hit:
             out[key] = value
             continue
         changed = True
+        moves.append((new_key, value))
+    for new_key, value in moves:
         if new_key is not None:
             out[new_key] = value
     return out, changed
@@ -839,7 +944,8 @@ def make_pred(value, cfg=None):
         if cn in low or low in cn:
             colors.add(cv)
     if not colors:
-        return None
+        # 未知 tag: 必须匹配空集，不能退化成名称子串或"匹配全部"。
+        return never_predicate
 
     def color_pred(_name, path, _st, _is_dir, _colors=colors):
         recs = ftags.get(norm_path(path), [])

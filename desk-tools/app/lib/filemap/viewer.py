@@ -1,17 +1,55 @@
 # -*- coding: utf-8 -*-
 """快速查看器（F3：文本/图片）与文件搜索对话框。"""
+import locale
 import os
+import threading
 
 import time
 
-from PySide6.QtCore import QObject, Qt, QRunnable, Signal
-from PySide6.QtGui import QPixmap, QTextCursor
+from PySide6.QtCore import QObject, Qt, QRunnable, QThreadPool, Signal
+from PySide6.QtGui import QImage, QPixmap, QTextCursor
 from PySide6.QtWidgets import (QCompleter, QDialog, QHBoxLayout, QLabel, QLineEdit,
                                QPlainTextEdit, QPushButton, QTreeWidget,
                                QStackedWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 TEXT_MAX = 4 * 1024 * 1024        # 文本预览上限 4MB
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".svg"}
+
+
+class ImageReadSignals(QObject):
+    done = Signal(str, int, object)  # path, epoch, QImage（空图表示读取/解码失败）
+
+
+class ImageReadTask(QRunnable):
+    """后台读取+缩放图片预览：QImage 可在工作线程解码，UI 线程只转 QPixmap。
+
+    大尺寸 TIFF/PSD 的解码与缩放都在线程池完成；epoch 与 cancelled 双重到期，
+    关闭窗口/切换条目后排队信号不会打到已销毁的预览控件。
+    """
+
+    def __init__(self, path, epoch, max_side=780):
+        super().__init__()
+        self.path = path
+        self.epoch = epoch
+        self.max_side = max_side
+        self.cancelled = threading.Event()
+        self.sig = ImageReadSignals()
+
+    def run(self):
+        if self.cancelled.is_set():
+            return
+        img = QImage()
+        try:
+            img = QImage(self.path)
+            if self.cancelled.is_set():
+                return
+            if not img.isNull() and max(img.width(), img.height()) > self.max_side:
+                img = img.scaled(self.max_side, self.max_side, Qt.KeepAspectRatio,
+                                 Qt.SmoothTransformation)
+        except Exception:
+            img = QImage()
+        if not self.cancelled.is_set():
+            self.sig.done.emit(self.path, self.epoch, img)
 
 
 class TextReadSignals(QObject):
@@ -25,20 +63,36 @@ class TextReadTask(QRunnable):
         super().__init__()
         self.path = path
         self.limit = limit
+        self.cancelled = threading.Event()
         self.sig = TextReadSignals()
 
     def run(self):
         try:
             with open(self.path, "rb") as f:
                 data = f.read(self.limit + 1)
+            if self.cancelled.is_set():
+                return
             if len(data) > self.limit:
-                text = (data[:self.limit].decode("utf-8", "replace")
+                text = (_decode_preview(data[:self.limit])
                         + "\n\n— 文件过大已截断（仅显示前 %s）—" % _fmt_size(self.limit))
             else:
-                text = data.decode("utf-8", "replace")
+                text = _decode_preview(data)
         except (OSError, ValueError) as exc:
             text = "无法读取：%s" % exc
-        self.sig.done.emit(self.path, text)
+        if not self.cancelled.is_set():
+            self.sig.done.emit(self.path, text)
+
+
+def _decode_preview(data):
+    """文本预览解码：UTF-8 优先，失败回退本地编码/GBK（中文 Windows 常见）。"""
+    for enc in ("utf-8-sig", locale.getpreferredencoding(False), "gbk"):
+        if not enc:
+            continue
+        try:
+            return data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return data.decode("utf-8", "replace")
 
 
 def _fmt_size(n):
@@ -57,15 +111,14 @@ class ViewerDialog(QDialog):
 
         ext = os.path.splitext(path)[1].lower()
         if ext in IMG_EXTS:
-            pix = QPixmap(path)
-            lab = QLabel()
-            if not pix.isNull():
-                lab.setPixmap(pix.scaled(780, 540, Qt.KeepAspectRatio,
-                                         Qt.SmoothTransformation))
-            else:
-                lab.setText("无法加载图片：" + path)
+            lab = QLabel("正在加载图片…")
             lab.setAlignment(Qt.AlignCenter)
             v.addWidget(lab)
+            # 不在 UI 线程同步解码大尺寸 TIFF/PSD：读取+缩放走后台。
+            self._image_task = ImageReadTask(path, 0, max_side=780)
+            self._image_task.sig.done.connect(
+                lambda p, _e, img, l=lab: self._on_image_done(l, p, img))
+            QThreadPool.globalInstance().start(self._image_task)
         else:
             edit = QPlainTextEdit()
             edit.setObjectName("viewerText")
@@ -76,7 +129,6 @@ class ViewerDialog(QDialog):
             self._read_task = TextReadTask(path, TEXT_MAX)   # 持有引用防止被 GC
             self._read_task.sig.done.connect(lambda _p, text, e=edit: (
                 e.setPlainText(text), e.moveCursor(QTextCursor.Start)))
-            from PySide6.QtCore import QThreadPool
             QThreadPool.globalInstance().start(self._read_task)
 
         btn = QPushButton("关闭 (Esc)")
@@ -85,6 +137,27 @@ class ViewerDialog(QDialog):
         h.addStretch(1)
         h.addWidget(btn)
         v.addLayout(h)
+
+    def _on_image_done(self, lab, path, img):
+        """后台图片就绪：UI 线程只做 QPixmap 转换，不再同步解码。"""
+        if img.isNull():
+            lab.setText("无法加载图片：" + path)
+        else:
+            lab.setPixmap(QPixmap.fromImage(img))
+
+    def closeEvent(self, event):
+        # 关闭后后台任务若还在跑，排队的 done 信号会打到已销毁的预览控件；
+        # 文本与图片两条读取路径都要取消并断信号。
+        for name in ("_read_task", "_image_task"):
+            task = getattr(self, name, None)
+            if task is None:
+                continue
+            task.cancelled.set()
+            try:
+                task.sig.done.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        super().closeEvent(event)
 
 
 class SearchDialog(QDialog):
@@ -194,7 +267,7 @@ class SearchDialog(QDialog):
                 "*.py / report?.txt ：通配符\n"
                 "ext:py,js ：扩展名\n"
                 "size:>10mb ：大小（b/k/m/g）\n"
-                "date:>2025-01-01 / date:7 ：修改时间\n"
+                "date:>2025-01-01 ：修改时间（YYYY[-MM[-DD]]）\n"
                 "type:dir|file ：类型\n"
                 "tag:用例 ：标签（含子层级前缀）\n"
                 "/正则/ ：正则匹配\n"
@@ -259,6 +332,7 @@ class SearchDialog(QDialog):
         import threading
 
         def work():
+            from .fsmodel import reparse_dirs
             found = 0
             scanned = 0
             begin = time.monotonic()
@@ -269,6 +343,7 @@ class SearchDialog(QDialog):
                     dirs[:] = [d for d in dirs if not d.startswith(".")]
                 if excludes:
                     dirs[:] = [d for d in dirs if d.casefold() not in excludes]
+                no_recurse = reparse_dirs(dirpath, dirs)
                 for n in dirs + files:
                     if self._stop:
                         break
@@ -285,6 +360,7 @@ class SearchDialog(QDialog):
                         self.item_found.emit(dirpath, n)
                     if scanned % 200 == 0:
                         self.scan_progress.emit(scanned, time.monotonic() - begin)
+                dirs[:] = [d for d in dirs if d not in no_recurse]
             self.scan_progress.emit(scanned, time.monotonic() - begin)
             self.search_done.emit(found, self._stop)
 
@@ -311,8 +387,14 @@ class SearchDialog(QDialog):
             self.result_opened.emit(path)   # 非模态：主面板定位，对话框不关闭
 
     def closeEvent(self, event):
-        # 用户中途关窗时让后台搜索尽快退出，避免线程继续 emit 到已关闭窗口
+        # 用户中途关窗时让后台搜索尽快退出；已经排队但未派发的信号必须拆掉，
+        # 否则会在窗口销毁后投递到 _add_ui 的已销毁 QTreeWidgetItem。
         self._stop = True
+        for sig in (self.item_found, self.search_done, self.scan_progress):
+            try:
+                sig.disconnect()
+            except (RuntimeError, TypeError):
+                pass
         super().closeEvent(event)
 
 
@@ -327,6 +409,8 @@ class QuickViewerPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._read_epoch = 0
+        self._read_task = None
+        self._image_task = None
         self.setObjectName("quickViewer")
         self.lb_cap = QLabel("快速查看")
         self.lb_cap.setObjectName("cap")
@@ -353,6 +437,12 @@ class QuickViewerPanel(QWidget):
         v.addLayout(h)
         v.addWidget(self.stack, 1)
 
+    def _cancel_pending(self):
+        """切换条目/关闭前取消在途读取，避免旧结果覆盖新预览。"""
+        for task in (self._read_task, self._image_task):
+            if task is not None:
+                task.cancelled.set()
+
     def _on_read_done(self, epoch, text):
         if epoch != self._read_epoch:
             return
@@ -362,7 +452,23 @@ class QuickViewerPanel(QWidget):
         text = text.replace("— 文件过大已截断", "— 已截断")
         self.text.setPlainText(text)
 
+    def _on_image_done(self, epoch, path, img):
+        if epoch != self._read_epoch:
+            return
+        self.image.clear()
+        if img.isNull():
+            self.stack.setCurrentIndex(0)
+            self.text.setPlainText("无法加载图片：%s" % path)
+        else:
+            self.image.setPixmap(QPixmap.fromImage(img))
+            self.stack.setCurrentIndex(1)
+
     def show_entry(self, entry):
+        self._read_epoch += 1
+        self._cancel_pending()
+        self._read_task = None
+        self._image_task = None
+        epoch = self._read_epoch
         if entry is None:
             self.lb_name.setText("—")
             return
@@ -372,14 +478,14 @@ class QuickViewerPanel(QWidget):
             self.stack.setCurrentIndex(0)
             self.text.setPlainText("〔文件夹〕%s" % entry.path)
         elif ext in IMG_EXTS:
-            pix = QPixmap(entry.path)
-            if pix.isNull():
-                self.stack.setCurrentIndex(0)
-                self.text.setPlainText("无法加载图片：%s" % entry.path)
-            else:
-                self.image.setPixmap(pix.scaled(560, 360, Qt.KeepAspectRatio,
-                                                Qt.SmoothTransformation))
-                self.stack.setCurrentIndex(1)
+            # 图片同样后台读取+缩放；UI 线程不解码大尺寸 TIFF/PSD。
+            self.image.clear()
+            self.image.setText("正在加载图片…")
+            self.stack.setCurrentIndex(1)
+            self._image_task = ImageReadTask(entry.path, epoch, max_side=560)
+            self._image_task.sig.done.connect(
+                lambda path, e, img: self._on_image_done(e, path, img))
+            QThreadPool.globalInstance().start(self._image_task)
         else:
             self.stack.setCurrentIndex(0)
             if entry.size > self.SKIP_SIZE:
@@ -387,10 +493,11 @@ class QuickViewerPanel(QWidget):
                                        % (entry.size / 1048576.0, entry.path))
                 return
             self.text.setPlainText("正在读取…")
-            self._read_epoch += 1
-            epoch = self._read_epoch
             self._read_task = TextReadTask(entry.path, self.TEXT_LIMIT)  # 持有引用防 GC
             self._read_task.sig.done.connect(
                 lambda _p, text, e=epoch: self._on_read_done(e, text))
-            from PySide6.QtCore import QThreadPool
             QThreadPool.globalInstance().start(self._read_task)
+
+    def closeEvent(self, event):
+        self._cancel_pending()
+        super().closeEvent(event)

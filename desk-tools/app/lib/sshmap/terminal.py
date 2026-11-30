@@ -1,7 +1,59 @@
 # -*- coding: utf-8 -*-
 """SSHMap：简化 VT 终端视图与 SSH 会话（读线程 → Qt 信号 → 终端）。"""
+import tempfile
+
 from .common import *
-from .common import _get_paramiko
+from .common import _get_paramiko, _log_event
+
+# known_hosts 进程内互斥 + 同目录临时文件 replace：多会话并发保存不互相截断。
+_HOST_KEYS_LOCK = threading.RLock()
+HOST_KEY_CONFIRM_TIMEOUT = 15          # 没有 UI 通道时最多等这么久，超时按拒绝处理
+HIGHLIGHT_QUIET_MS = 300              # 输出静默后才扫描，避免 tail -f 反复遍历回滚区
+
+try:
+    from shiboken6 import isValid as _qt_is_valid
+except ImportError:                        # 非 PySide6 环境下退化为仅捕获异常
+    _qt_is_valid = None
+
+
+def _emit_signal(session, signal, *args):
+    """工作线程向可能已析构的 QObject 发信号时静默跳过。
+
+    关闭会话后线程仍可能在收尾中 emit；Qt 会抛 ``Signal source has been
+    deleted``，此前该异常从 daemon 线程打印到 stderr，偶发导致解释器关闭时
+    ``_enter_buffered_busy`` 致命错误。状态字段仍由调用方先行更新。
+    """
+    try:
+        if _qt_is_valid is not None and not _qt_is_valid(session):
+            return
+        signal.emit(*args)
+    except RuntimeError:
+        pass
+
+
+
+def _save_host_keys_atomic(keys, path):
+    """与公共底座同协议：同目录临时文件 → fsync → os.replace，带进程内互斥。
+
+    paramiko 的 HostKeys.save() 直接以 "w" 打开目标文件，两个连接线程并发时
+    会互相截断；先写到独立临时文件再原子替换即可杜绝半截文件。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _HOST_KEYS_LOCK:
+        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+        os.close(fd)
+        try:
+            keys.save(tmp)
+            with open(tmp, "rb+") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
 # ---------------------------------------------------------------------------
 # 简化 VT：SGR 颜色 + \r 覆盖 + \x1b[2J 清屏，其他控制序列静默吞掉
@@ -41,7 +93,7 @@ class TerminalView(QTextEdit):
         self.zoom = 0
         self._highlight_timer = QTimer(self)
         self._highlight_timer.setSingleShot(True)
-        self._highlight_timer.timeout.connect(self._apply_highlights)  # 高频输出批量高亮
+        self._highlight_timer.timeout.connect(self._apply_highlights)  # 输出静默后才批量高亮
         self.verticalScrollBar().valueChanged.connect(self._on_scroll)
 
     # -- 对外 ---------------------------------------------------------------
@@ -144,7 +196,11 @@ class TerminalView(QTextEdit):
         self.setExtraSelections(selections)
 
     def _trim_scrollback(self):
-        """回滚缓冲上限：超过 MAX_SCROLLBACK 行时从头部整块裁剪，避免长会话内存无限增长。"""
+        """回滚缓冲上限：每攒够 TRIM_BATCH 行从头部整块裁剪一次。
+
+        QTextDocument 的块删除是 O(n)：若超过 4200 后每来一行就删一行，
+        tail -f 的稳态会退化成逐行删除，CPU 随刷屏时长持续上涨。
+        """
         doc = self.document()
         excess = doc.blockCount() - MAX_SCROLLBACK
         if excess <= 0:
@@ -172,12 +228,18 @@ class TerminalView(QTextEdit):
         for token, info in list(self.receipts.items()):
             if token not in line:
                 continue
-            # 真正的退出码标记以 \x01 开头；shell 回显里的 \001 是字面反斜杠，
+            # 真正的标记以 \x01 开头；shell 回显里的 \001 是字面反斜杠，
             # 不能把回显误当成完成标记（否则标记输出行会漏解析、回显会被吞掉）。
             match = None
+            begin = False
             if line.startswith("\x01"):
+                begin = re.search(r"CPB\s+" + re.escape(token) + r"\b", line) is not None
                 match = re.search(r"CPE\s+" + re.escape(token) + r"\s+(\d+)", line)
             replacement = info["display"]         # 包装命令回显 → 还原成用户原命令
+            if begin:
+                # 起始标记只用于配对：远端 shell 已回显过整行包装命令，
+                # 这里不能再画一次 prompt + 原命令，否则同一行显示两遍。
+                replacement = ""
             if match:
                 self.receipt_ready.emit(token, int(match.group(1)),
                                         time.monotonic() - info["started"])
@@ -230,10 +292,12 @@ class TerminalView(QTextEdit):
         cursor.insertText(text)
         if self._auto_scroll:
             self.ensureCursorVisible()
-        if self.document().blockCount() > MAX_SCROLLBACK + 200:
+        if self.document().blockCount() > MAX_SCROLLBACK + TRIM_BATCH:
             self._trim_scrollback()
-        if (self.find_term or self.highlight_enabled) and not self._highlight_timer.isActive():
-            self._highlight_timer.start(80)   # 批量：80ms 内的多次 insert 只重扫一次
+        if self.find_term or self.highlight_enabled:
+            # 每次输出都重启单 Shot 定时器：高频 tail -f 期间一次都不扫，
+            # 静默 300ms 后才对整份文档做一次高亮，杜绝 4000 行回滚区被反复遍历。
+            self._highlight_timer.start(HIGHLIGHT_QUIET_MS)
 
     def _carriage_return(self):
         cursor = self.textCursor()
@@ -353,6 +417,8 @@ class Session(QObject):
     data_received = Signal(object, bytes)
     state_changed = Signal(object, str, str)     # session, state, reason
     password_needed = Signal(object)
+    # session, host, old_fp, new_fp；决定对象挂在 session._host_key_decision 上
+    host_key_changed = Signal(object, str, str, str)
 
     def __init__(self, host, parent=None):
         super().__init__(parent)
@@ -370,6 +436,11 @@ class Session(QObject):
         self.history = []                        # 每会话独立输入历史（内存）
         self.pinned = False                      # 钉住后豁免空闲自动断开
         self.idle_warned = False
+        self.shell_is_bash = None                # 连接后探测：echo $0
+        self.receipt_supported = True            # 非 bash 自动退化为「不包装、不回执」
+        self.receipt_degrade_notified = False
+        self.receipt_unsafe_notified = False     # 行尾 # / 续行 / 奇数引号只提示一次
+        self._host_key_decision = None           # {"event": Event, "accepted": bool}
         self._stop = threading.Event()
         self._reader = None
 
@@ -380,7 +451,7 @@ class Session(QObject):
     def _set_state(self, state, reason=""):
         self.state = state
         self.reason = reason
-        self.state_changed.emit(self, state, reason)
+        _emit_signal(self, self.state_changed, self, state, reason)
 
     def _auth_failure(self, exc):
         _p = _get_paramiko()
@@ -402,6 +473,69 @@ class Session(QObject):
         self._set_state("connecting", "正在连接…")
         threading.Thread(target=self._connect_worker, args=(password, auto_retry), daemon=True).start()
 
+    def _make_host_key_policy(self, paramiko):
+        """新密钥记日志后接收；已记录主机的指纹变化必须确认，绝不静默接受。"""
+        port = self.host.get("port", 22)
+        session = self
+        ssh_error = getattr(paramiko, "SSHException", RuntimeError)
+
+        class _GuardedAutoAdd(paramiko.AutoAddPolicy):
+            @staticmethod
+            def _fingerprint(key):
+                try:
+                    return key.get_fingerprint().hex()
+                except Exception:
+                    return ""
+
+            def _confirm_change(self, client, hostname, key, fp):
+                old_fp = ""
+                try:
+                    known = client.get_host_keys().lookup(hostname, key.get_name())
+                    if known is not None:
+                        old_fp = self._fingerprint(known)
+                except Exception:
+                    old_fp = ""
+                if not old_fp or old_fp == fp:
+                    return
+                decision = {"event": threading.Event(), "accepted": False}
+                session._host_key_decision = decision
+                _emit_signal(session, session.host_key_changed, session, hostname, old_fp, fp)
+                # 无 UI 通道/用户不响应时按拒绝处理，绝不回落到自动接受。
+                decision["event"].wait(HOST_KEY_CONFIRM_TIMEOUT)
+                if not decision["accepted"]:
+                    _log_event("⚠ 主机 %s 密钥指纹由 %s 变为 %s，已拒绝连接（未自动接受）"
+                               % (hostname, old_fp, fp))
+                    raise ssh_error("主机密钥指纹变更，已拒绝自动接受：%s" % hostname)
+                _log_event("⚠ 用户确认接受主机 %s 的密钥指纹变更 %s → %s"
+                           % (hostname, old_fp, fp))
+
+            def missing_host_key(self, client, hostname, key):
+                fp = self._fingerprint(key)
+                self._confirm_change(client, hostname, key, fp)
+                _log_event("🔑 首次连接新主机 %s:%s，已自动接收密钥（指纹 %s）"
+                           % (hostname, port, fp))
+                return super().missing_host_key(client, hostname, key)
+
+            def changed_host_key(self, client, hostname, key):
+                fp = self._fingerprint(key)
+                self._confirm_change(client, hostname, key, fp)
+                return super().changed_host_key(client, hostname, key)
+
+        return _GuardedAutoAdd()
+
+    @staticmethod
+    def _probe_bash(client):
+        """连接时探测远端登录 shell，避免把 bash 回执包装发给 cmd/PowerShell。"""
+        try:
+            stdin, stdout, stderr = client.exec_command("echo $0", timeout=5)
+            out = stdout.read(256).decode("utf-8", "replace").strip().lower()
+            stdin.close()
+            stdout.close()
+            stderr.close()
+            return ("bash" in out) or out.endswith("/sh") or out == "sh"
+        except Exception:
+            return False
+
     def _connect_worker(self, password, auto_retry):
         p = _get_paramiko()
         if p is None:
@@ -411,10 +545,10 @@ class Session(QObject):
         try:
             if KNOWN_HOSTS_PATH.exists():
                 client.load_host_keys(str(KNOWN_HOSTS_PATH))  # 坏的 known_hosts 不阻断连接
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_event("known_hosts 读取失败，已忽略：%s" % exc)
         try:
-            client.set_missing_host_key_policy(p.AutoAddPolicy())
+            client.set_missing_host_key_policy(self._make_host_key_policy(p))
             kwargs = dict(
                 hostname=self.host["host"], port=self.host["port"],
                 username=self.host["user"], timeout=CONNECT_TIMEOUT,
@@ -431,11 +565,16 @@ class Session(QObject):
             transport = client.get_transport()
             if transport is not None:
                 transport.set_keepalive(KEEPALIVE_SECONDS)
+            self.shell_is_bash = self._probe_bash(client)
+            self.receipt_supported = self.shell_is_bash
+            _log_event("远端 shell 探测：%s；执行回执%s" % (
+                "bash" if self.shell_is_bash else "非 bash",
+                "可用" if self.receipt_supported else "已自动关闭"))
             channel = client.invoke_shell(term="xterm", width=200, height=50)
             try:                                   # known_hosts 副本存 cfg/
-                client.get_host_keys().save(str(KNOWN_HOSTS_PATH))
-            except Exception:
-                pass
+                _save_host_keys_atomic(client.get_host_keys(), KNOWN_HOSTS_PATH)
+            except Exception as exc:
+                _log_event("known_hosts 保存失败：%s" % exc)
         except Exception as exc:
             try:
                 client.close()
@@ -445,14 +584,14 @@ class Session(QObject):
                 if password is not None and self.password and not auto_retry:
                     # 用户刚输入的密码错了：保留输入框结果，提示重输
                     self._set_state("disconnected", "认证失败：%s" % exc)
-                    self.password_needed.emit(self)
+                    _emit_signal(self, self.password_needed, self)
                 elif self.password and not self.auto_retry_used and not auto_retry:
                     # 断线后自动重试一次（用内存里的密码），失败才弹框
                     self.auto_retry_used = True
                     self._connect_worker(self.password, True)
                 else:
                     self._set_state("disconnected", "需要密码：%s" % exc)
-                    self.password_needed.emit(self)
+                    _emit_signal(self, self.password_needed, self)
             else:
                 self._set_state("disconnected", "连接失败：%s" % exc)
             return
@@ -480,7 +619,7 @@ class Session(QObject):
                 break
             self.last_activity = time.monotonic()
             self.idle_warned = False
-            self.data_received.emit(self, data)
+            _emit_signal(self, self.data_received, self, data)
 
     def send_text(self, text):
         """主线程直接 send，不等回显；invoke_shell 自己回显，本地绝不重复画。"""
@@ -504,17 +643,20 @@ class Session(QObject):
         try:
             if self.channel is not None:
                 self.channel.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_event("关闭通道失败 · %s：%s" % (self.host.get("name", "?"), exc))
         try:
             if self.client is not None:
                 self.client.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_event("关闭 SSH 客户端失败 · %s：%s" % (self.host.get("name", "?"), exc))
 
-    def close(self):
+    def close(self, deadline=None):
+        """收尾 reader；批量关闭时所有会话共享一个 deadline，避免 N×0.5s 串行等待。"""
         self._stop.set()
         self.close_resources()
         reader = self._reader
         if reader is not None and reader.is_alive() and reader is not threading.current_thread():
-            reader.join(0.5)
+            timeout = 0.5 if deadline is None else max(0.0, deadline - time.monotonic())
+            if timeout:
+                reader.join(timeout)

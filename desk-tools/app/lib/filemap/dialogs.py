@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """工具对话框：批量重命名、MD5 校验、标签管理。"""
 import os
+import re
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QCompleter, QDialog, QFileDialog,
@@ -10,6 +11,54 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QCompleter, QDialog, QFileD
 
 from .operations import Md5Task
 from PySide6.QtCore import QThreadPool
+
+
+def _bad_rename(new):
+    """拒绝路径分隔符与相对跳转，避免重命名把文件挪出当前目录。"""
+    return not new or new in (".", "..") or "/" in new or "\\" in new
+
+
+def _dst_key(path):
+    """目标判重键：按 Windows 文件系统语义大小写不敏感。"""
+    return os.path.normcase(os.path.abspath(path)).casefold()
+
+
+def dedupe_jobs(jobs):
+    """落盘前统一检查所有 job 的目标互撞（含大小写不敏感）。"""
+    seen, kept, errs = {}, [], []
+    for src, dst, name in jobs:
+        key = _dst_key(dst)
+        if key in seen:
+            errs.append("目标重名，跳过：%s（与 %s 冲突）" % (name, seen[key]))
+            continue
+        seen[key] = name
+        kept.append((src, dst, name))
+    return kept, errs
+
+
+def order_chain_jobs(jobs):
+    """按依赖顺序排列改名：目标命中另一 job 的源时，后者必须先执行。
+
+    A→B、B→C 中 B 必须让出路径，A→B 才能落到 B 上。互换名字（A→B、B→A）
+    会形成环，保持原顺序交给 RenameTask 报错/跳过，绝不覆盖丢数据。
+    """
+    by_src = {}
+    for i, (src, _dst, _name) in enumerate(jobs):
+        by_src.setdefault(_dst_key(src), []).append(i)
+    deps = [set() for _ in jobs]
+    for i, (_src, dst, _name) in enumerate(jobs):
+        for k in by_src.get(_dst_key(dst), ()):
+            if k != i:
+                deps[i].add(k)
+    ordered, done = [], set()
+    while len(ordered) < len(jobs):
+        ready = [i for i in range(len(jobs)) if i not in done and deps[i] <= done]
+        if not ready:
+            break
+        for i in ready:
+            ordered.append(jobs[i])
+            done.add(i)
+    return ordered + [j for i, j in enumerate(jobs) if i not in done]
 
 
 class BatchRenameDialog(QDialog):
@@ -41,8 +90,7 @@ class BatchRenameDialog(QDialog):
 
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
-        self.preview.setStyleSheet("QPlainTextEdit{background:#181b22;"
-                                   "font-family:Consolas;font-size:11px;}")
+        self.preview.setObjectName("codePreview")   # 背景色随主题由 QSS 提供
 
         btn = QPushButton("执行重命名")
         btn.setObjectName("accent")
@@ -72,8 +120,9 @@ class BatchRenameDialog(QDialog):
         stem, ext = os.path.splitext(name)
         find, repl = self.ed_find.text(), self.ed_repl.text()
         if find:
-            stem = stem.replace(find, repl)
-            stem = stem.replace(find.lower(), repl)   # 忽略大小写兜底
+            # 单次大小写不敏感替换：既不因替换串含查找串而二次放大，也能命中 aBc。
+            stem = re.sub(re.escape(find), repl.replace("\\", "\\\\"),
+                          stem, flags=re.IGNORECASE)
         stem = self.ed_prefix.text() + stem
         return stem, ext
 
@@ -83,24 +132,46 @@ class BatchRenameDialog(QDialog):
         for i, e in enumerate(self.entries):
             stem, ext = self._new_name(e.name)
             new = "%s%02d%s" % (stem, start + i, ext) if stem else e.name
-            mark = "  ✔" if new != e.name else ""
+            mark = "  ✖ 非法名称" if _bad_rename(new) else ("  ✔" if new != e.name else "")
             lines.append("%s  →  %s%s" % (e.name, new, mark))
         self.preview.setPlainText("\n".join(lines) or "（无选中项）")
 
-    def _apply(self):
-        jobs = []
-        errs = []
+    def _build_jobs(self):
+        """生成落盘清单；统一检查目标互撞，并支持 A→B、B→C 链式改名。"""
+        jobs, errs = [], []
         start = self.sp_num.value()
+        candidates = []
+        # 全体目标中，本次会被移走的源路径集合：目标落入其中即视为「腾空后可用」。
+        # 仅凭当前 lexists(dst) 会把链式改名的第一跳当成占用而静默跳过。
+        vacated = set()
         for i, e in enumerate(self.entries):
             stem, ext = self._new_name(e.name)
             new = "%s%02d%s" % (stem, start + i, ext) if stem else e.name
             if new == e.name:
                 continue
-            dst = os.path.join(os.path.dirname(e.path), new)
-            if os.path.lexists(dst):
-                errs.append("已存在，跳过：%s" % new)
+            if _bad_rename(new):
+                errs.append("非法名称，跳过：%s" % new)
                 continue
-            jobs.append((e.path, dst, e.name))
+            vacated.add(_dst_key(e.path))
+            candidates.append((os.path.join(os.path.dirname(e.path), new),
+                               e.path, e.name))
+        checked = []
+        for dst, src, name in candidates:
+            # Windows 文件系统大小写不敏感，abc→ABC 会被 lexists 当成"已存在"
+            # 而静默跳过；同一路径仅改大小写必须放行。
+            same_path = _dst_key(dst) == _dst_key(src)
+            if (os.path.lexists(dst) and not same_path
+                    and _dst_key(dst) not in vacated):
+                errs.append("已存在，跳过：%s" % os.path.basename(dst))
+                continue
+            checked.append((src, dst, name))
+        kept, clashes = dedupe_jobs(checked)
+        errs.extend(clashes)
+        jobs.extend(order_chain_jobs(kept))
+        return jobs, errs
+
+    def _apply(self):
+        jobs, errs = self._build_jobs()
         if not jobs:
             if errs:
                 from PySide6.QtWidgets import QMessageBox
@@ -112,6 +183,8 @@ class BatchRenameDialog(QDialog):
         from .operations import RenameTask
         from .progress import ProgressDialog
         task = RenameTask(jobs)
+        if hasattr(task, "set_interactive"):
+            task.set_interactive(True)   # 让「重试 / 跳过」回调真正驱动落盘
         parent = self.parent()
         if parent is not None and hasattr(parent, "_on_paths_moved"):
             task.sig.moved.connect(parent._on_paths_moved)   # 标签路径同步
@@ -119,13 +192,73 @@ class BatchRenameDialog(QDialog):
         dlg.setModal(True)
         task.sig.progress.connect(dlg.set_progress)
         task.sig.file_done.connect(dlg.add_log)
+        if hasattr(task.sig, "error") and hasattr(dlg, "on_error"):
+            task.sig.error.connect(dlg.on_error)
+        if hasattr(task.sig, "status") and hasattr(dlg, "set_status"):
+            task.sig.status.connect(dlg.set_status)
         task.sig.finished.connect(dlg.on_finished)
         task.sig.finished.connect(dlg.close)
         if errs:
-            dlg.lb_log.setText("跳过 %d 项（目标已存在），详见完成后提示" % len(errs))
+            dlg.lb_log.setText("跳过 %d 项（非法/已存在/目标重名），详见完成后提示" % len(errs))
         dlg.show()
         QThreadPool.globalInstance().start(task)
         self.accept()
+
+
+class ImportSnapshotDialog(QDialog):
+    """从 JSON 备份导入：选文件 + 选择合并/替换，替换后再落盘。"""
+
+    def __init__(self, cfg, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.setWindowTitle("从备份导入")
+        self.resize(480, 210)
+
+        self.path_edit = QLineEdit(self)
+        self.path_edit.setPlaceholderText("选择 filemap 全量快照 JSON")
+        b_browse = QPushButton("浏览…", self)
+        b_browse.clicked.connect(self._browse)
+
+        self.mode_combo = QComboBox(self)
+        self.mode_combo.addItem("合并（保留本地未冲突数据）", "merge")
+        self.mode_combo.addItem("替换（覆盖快照包含的数据表）", "replace")
+        self.mode_combo.setToolTip("替换会整体覆盖快照中包含的标签/收藏/链接表，请先确认备份来源")
+
+        b_ok = QPushButton("导入", self)
+        b_ok.setObjectName("accent")
+        b_ok.clicked.connect(self.accept)
+        b_cancel = QPushButton("取消", self)
+        b_cancel.clicked.connect(self.reject)
+
+        path_row = QHBoxLayout()
+        path_row.addWidget(self.path_edit, 1)
+        path_row.addWidget(b_browse)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_row.addWidget(b_cancel)
+        btn_row.addWidget(b_ok)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(8)
+        v.addWidget(QLabel("备份文件："))
+        v.addLayout(path_row)
+        v.addWidget(QLabel("导入方式："))
+        v.addWidget(self.mode_combo)
+        v.addWidget(QLabel("导入前会校验快照；校验失败不会改动现有配置。", self))
+        v.addStretch(1)
+        v.addLayout(btn_row)
+
+    def _browse(self):
+        from . import tags as _tags
+        start = self.path_edit.text().strip() or _tags.links_dir(self.cfg)
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 filemap 备份", start, "JSON 备份 (*.json);;所有文件 (*)")
+        if path:
+            self.path_edit.setText(path)
+
+    def values(self):
+        return {"path": self.path_edit.text().strip(),
+                "mode": self.mode_combo.currentData() or "merge"}
 
 
 class TagCreateDialog(QDialog):
@@ -367,8 +500,7 @@ class Md5Dialog(QDialog):
         self.resize(680, 400)
         self.edit = QPlainTextEdit()
         self.edit.setReadOnly(True)
-        self.edit.setStyleSheet("QPlainTextEdit{background:#181b22;"
-                                "font-family:Consolas;font-size:11px;}")
+        self.edit.setObjectName("codePreview")   # 背景色随主题由 QSS 提供
         btn_copy = QPushButton("复制全部")
         btn_copy.clicked.connect(self._copy)
         btn_close = QPushButton("关闭")
@@ -385,17 +517,19 @@ class Md5Dialog(QDialog):
 
         self.task = Md5Task(paths)
         self.task.sig.one.connect(self._on_one)
-        self.task.sig.finished.connect(lambda: self.edit.setPlainText(
-            self.edit.toPlainText() + "\n— 完成 —"))
+        self.task.sig.finished.connect(lambda: self.edit.appendPlainText("— 完成 —"))
         QThreadPool.globalInstance().start(self.task)
 
     def _on_one(self, path, md5):
-        self.edit.setPlainText(self.edit.toPlainText() +
-                               "%s  %s\n" % (md5, os.path.basename(path)))
+        self.edit.appendPlainText("%s  %s" % (md5, os.path.basename(path)))
 
     def _copy(self):
         from PySide6.QtGui import QGuiApplication
         QGuiApplication.clipboard().setText(self.edit.toPlainText())
+
+    def accept(self):
+        self.task.cancelled.set()
+        super().accept()
 
     def reject(self):
         self.task.cancelled.set()
@@ -424,8 +558,9 @@ class HealthCheckDialog(QDialog):
         label.setWordWrap(True)
 
         self.list = QListWidget(self)
+        kind_label = {"tag": "标签", "link": "链接", "fav": "收藏"}
         for r in self._rows:
-            kind = "标签" if r.get("kind") == "tag" else "收藏"
+            kind = kind_label.get(r.get("kind"), "收藏")
             text = "[%s] %s  —  属于：%s" % (
                 kind, r.get("path") or "(空路径)", r.get("owner") or "-")
             it = QListWidgetItem(text, self.list)
@@ -545,7 +680,8 @@ class SmartFolderDialog(QDialog):
         self.scope_edit = QLineEdit(scope or self.default_scope)
         self.scope_edit.setPlaceholderText("递归搜索的起始目录")
         self.query_edit = QLineEdit(query)
-        self.query_edit.setPlaceholderText("留空表示全部；如 ext:py date:7 size:>10mb")
+        self.query_edit.setPlaceholderText(
+            "留空表示全部；如 ext:py date:>2025-01-01 size:>10mb")
 
         browse = QPushButton("浏览…")
         browse.clicked.connect(self._browse)
@@ -556,7 +692,7 @@ class SmartFolderDialog(QDialog):
         scope_row.addWidget(here)
         scope_row.addWidget(browse)
 
-        hint = QLabel("多个条件用空格（与）或分号 / 逗号（或）连接；"
+        hint = QLabel("多个条件用空格（与）或分号（或）连接；"
                       "支持 ext: / size: / date: / type: / tag: / /正则/")
         hint.setObjectName("muted")
         hint.setWordWrap(True)

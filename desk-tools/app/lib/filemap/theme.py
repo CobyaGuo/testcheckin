@@ -5,21 +5,19 @@
 主色 #3b82f6 / 成功 #34d399 / 失败 #f87171 / 警示 #fbbf24。
 所有视觉样式集中在此唯一 QSS 常量，其余代码不调用 setStyleSheet。
 """
-import os
+try:
+    from ..common.qss import UI_FONT, expand_qss
+    from ..common.access import apply_theme as _apply_access_theme, clamp_font_scale
+except ImportError:
+    from common.qss import UI_FONT, expand_qss
+    from common.access import apply_theme as _apply_access_theme, clamp_font_scale
 
-UI_FONT = "Microsoft YaHei UI" if os.name == "nt" else "SF Pro Text"
-
-QSS = r"""
-QWidget {
-    background: #1c1f27;
-    color: #e8eaf0;
-    font-family: "__UI_FONT__";
-    font-size: 12px;
-}
+QSS = expand_qss(r"""
+__COMMON_WIDGET_BASE__
 QMainWindow { background: #1c1f27; }
 QDialog { background: #20242e; border: 1px solid #353b4d; border-radius: 12px; }
 QLabel { background: transparent; }
-QLabel#muted { color: #6f7788; font-size: 10px; }
+__COMMON_LABEL_MUTED__
 QLabel#cap { color: #7d8598; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
 
 QSplitter::handle { background: #2c3040; }
@@ -30,34 +28,21 @@ QSplitter::handle:vertical { height: 1px; }
 #actionsBar { background: #1e222c; border-bottom: 1px solid #2c3040; spacing: 2px; padding: 2px 6px; }
 #actionsBar QPushButton { background: transparent; border: 0; color: #aab1c2; font-size: 14px; }
 #actionsBar QPushButton:hover { background: #262b38; border-radius: 6px; }
-QStatusBar { background: #22252f; color: #8b93a5; border-top: 1px solid #2c3040; font-size: 10.5px; }
-QStatusBar QLabel { color: #8b93a5; font-size: 10.5px; }
+__COMMON_STATUS_BAR__
+QStatusBar QLabel { font-size: 10.5px; }   /* 差异：FileMap 状态栏小字 */
+QStatusBar QLabel[warning="true"] { color: #e6a23c; }
 
-QPushButton {
-    background: #262b38; color: #c6ccda;
-    border: 1px solid #2c3040; border-radius: 7px;
-    padding: 4px 10px; font-size: 11px;
-}
-QPushButton:hover { background: #2c3344; border-color: #394054; color: #e8eaf0; }
-QPushButton:pressed { background: #1f2430; }
-QPushButton:disabled { color: #4c5262; background: #22262f; border-color: #272b36; }
-QPushButton[role="accent"] { background: #3b82f6; border-color: #3b82f6; color: #ffffff; font-weight: 600; }
-QPushButton[role="accent"]:hover { background: #4b8ef8; }
+__COMMON_BUTTON_CORE__
+/* 差异用更选择性规则覆盖：强调按钮走 setObjectName("accent")，不是 role 属性 */
+QPushButton#accent { background: #3b82f6; border-color: #3b82f6; color: #ffffff; font-weight: 600; }
+QPushButton#accent:hover { background: #4b8ef8; }
 QPushButton:flat, QPushButton[flat="true"] { background: transparent; border: 0; color: #8b93a5; padding: 3px 7px; }
 QPushButton:flat:hover { color: #e8eaf0; background: #262b38; border-radius: 6px; }
 
-QLineEdit, QComboBox, QSpinBox {
-    background: #1a1d26; color: #c3c9d8;
-    border: 1px solid #2c3040; border-radius: 7px;
-    padding: 4px 8px; font-size: 11px;
-    selection-background-color: #3b82f6;
-}
+__COMMON_INPUT_BASE__
+__COMMON_COMBO__
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #3b82f6; }
-QPlainTextEdit {
-    background: #1a1d26; color: #c3c9d8;
-    border: 1px solid #2c3040; border-radius: 7px;
-    padding: 4px 8px; font-size: 11px;
-}
+QPlainTextEdit#codePreview { font-family: Consolas, monospace; }
 QComboBox::drop-down { border: 0; width: 18px; }
 QComboBox QAbstractItemView {
     background: #242836; border: 1px solid #2c3040;
@@ -125,10 +110,7 @@ QProgressBar {
 }
 QProgressBar::chunk { background: #3b82f6; border-radius: 5px; }
 
-QToolTip {
-    background: #242836; color: #c6ccda; border: 1px solid #353b4d;
-    border-radius: 6px; padding: 4px 8px; font-size: 10.5px;
-}
+__COMMON_TOOLTIP__
 FilePane { border: 1px solid transparent; }
 FilePane[active="true"] { border: 2px solid #46608c; border-radius: 6px; background: rgba(90,130,190,0.06); }
 QMessageBox { background: #20242e; }
@@ -144,47 +126,46 @@ QPlainTextEdit#viewerText {
     font-family: Consolas, monospace; font-size: 11px;
 }
 QLabel#driveInfo { color: #aab1c2; font-size: 9.5px; padding: 0 6px; }
-"""
+""", font_macro=False)
 
 
 THEMES = ("dark", "light")
 
 
-def apply_theme(app, name="dark"):
-    """给 QApplication 挂主题（dark / light）；可重复调用以切换。
+def apply_theme(app, name="dark", scale=0):
+    """给 QApplication 挂主题（dark / light）与字体档位；可重复调用以切换。
 
-    同时把主题名存到 app 属性上，供动态样式（如驱动器占用条）读取。
+    同时把主题名/字体档位存到 app 属性上，供动态样式（如驱动器占用条）读取。
     """
-    from PySide6.QtGui import QFont
-    # 幂等：同一主题重复调用时跳过全量 setStyleSheet（大样式表约 30ms/次），
+    # 幂等：同一主题与档位重复调用时跳过全量 setStyleSheet（大样式表约 30ms/次），
     # 避免启动阶段与运行时切换主题的无谓开销；图标缓存也不必重复清空。
-    if app.property("theme") == name and app.styleSheet():
+    scale = clamp_font_scale(scale)
+    if (app.property("theme") == name and app.property("fontScale") == scale
+            and app.styleSheet()):
         return
-    qss = QSS if name == "dark" else LIGHT_QSS
-    app.setStyleSheet(qss.replace("__UI_FONT__", UI_FONT))
-    app.setFont(QFont(UI_FONT, 9))
-    app.setProperty("theme", name)
-    # 线性图标随主题着色：切换后清缓存重绘
+    _apply_access_theme(app, QSS, scale=scale, light_qss=LIGHT_QSS, theme=name)
+    # 图标随主题着色：emoji 叠加缓存与公共类型图标缓存都要清空重绘。
+    # 公共 type_pixmap 的缓存键含主题维度，但已绘制的 pixmap 仍需失效。
     try:
         from . import icons
         icons._CACHE.clear()
     except Exception:
         pass
+    try:
+        from ..common import icons as _common_icons
+    except ImportError:
+        from common import icons as _common_icons
+    _common_icons.clear_type_icon_cache()
 
 # ---------------------------------------------------------------------------
 # 浅色主题：米灰纸感，非纯白，与暗色同一套组件命名。
 # ---------------------------------------------------------------------------
-LIGHT_QSS = r"""
-QWidget {
-    background: #eef0f4;
-    color: #2a2e3a;
-    font-family: "__UI_FONT__";
-    font-size: 12px;
-}
+LIGHT_QSS = expand_qss(r"""
+__COMMON_WIDGET_BASE_LIGHT__
 QMainWindow { background: #eef0f4; }
 QDialog { background: #f4f5f9; border: 1px solid #c9cdd8; border-radius: 12px; }
 QLabel { background: transparent; }
-QLabel#muted { color: #7a8091; font-size: 10px; }
+__COMMON_LABEL_MUTED__
 QLabel#cap { color: #6a7080; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
 
 QSplitter::handle { background: #d5d9e2; }
@@ -195,34 +176,21 @@ QSplitter::handle:vertical { height: 1px; }
 #actionsBar { background: #e9ebf2; border-bottom: 1px solid #d5d9e2; spacing: 2px; padding: 2px 6px; }
 #actionsBar QPushButton { background: transparent; border: 0; color: #4a4f5e; font-size: 14px; }
 #actionsBar QPushButton:hover { background: #dde2ec; border-radius: 6px; }
-QStatusBar { background: #e3e6ee; color: #6a7080; border-top: 1px solid #d5d9e2; font-size: 10.5px; }
-QStatusBar QLabel { color: #6a7080; font-size: 10.5px; }
+__COMMON_STATUS_BAR__
+QStatusBar QLabel { font-size: 10.5px; }   /* 差异：FileMap 状态栏小字 */
+QStatusBar QLabel[warning="true"] { color: #a16207; }
 
-QPushButton {
-    background: #e4e7ef; color: #3a3f4d;
-    border: 1px solid #c9cdd8; border-radius: 7px;
-    padding: 4px 10px; font-size: 11px;
-}
-QPushButton:hover { background: #dbe0ea; border-color: #aeb6c8; color: #1f2430; }
-QPushButton:pressed { background: #d0d6e2; }
-QPushButton:disabled { color: #a8aebc; background: #e8eaf0; border-color: #dcdee6; }
-QPushButton[role="accent"] { background: #3b82f6; border-color: #3b82f6; color: #ffffff; font-weight: 600; }
-QPushButton[role="accent"]:hover { background: #4b8ef8; }
+__COMMON_BUTTON_CORE__
+/* 差异用更选择性规则覆盖：强调按钮走 setObjectName("accent")，不是 role 属性 */
+QPushButton#accent { background: #3b82f6; border-color: #3b82f6; color: #ffffff; font-weight: 600; }
+QPushButton#accent:hover { background: #4b8ef8; }
 QPushButton:flat, QPushButton[flat="true"] { background: transparent; border: 0; color: #6a7080; padding: 3px 7px; }
 QPushButton:flat:hover { color: #1f2430; background: #dde1ea; border-radius: 6px; }
 
-QLineEdit, QComboBox, QSpinBox {
-    background: #ffffff; color: #2a2e3a;
-    border: 1px solid #c9cdd8; border-radius: 7px;
-    padding: 4px 8px; font-size: 11px;
-    selection-background-color: #3b82f6; selection-color: #ffffff;
-}
+__COMMON_INPUT_BASE__
+__COMMON_COMBO__
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #3b82f6; }
-QPlainTextEdit {
-    background: #ffffff; color: #2a2e3a;
-    border: 1px solid #c9cdd8; border-radius: 7px;
-    padding: 4px 8px; font-size: 11px;
-}
+QPlainTextEdit#codePreview { font-family: Consolas, monospace; }
 QComboBox::drop-down { border: 0; width: 18px; }
 QComboBox QAbstractItemView {
     background: #ffffff; border: 1px solid #c9cdd8;
@@ -262,14 +230,7 @@ QTabBar::tab:hover { background: #dde2ec; border-color: #b6bdd0; }
 QTabBar::tab:selected { background: #ffffff; border-color: #b9c6dc; color: #1f2430; }
 QTabWidget::pane { border: 0; border-top: 1px solid #d5d9e2; }
 
-QMenuBar { background: #e9ebf2; color: #4a4f5e; border-bottom: 1px solid #d5d9e2; font-size: 11.5px; }
-QMenuBar::item { background: transparent; padding: 4px 9px; border-radius: 5px; }
-QMenuBar::item:selected { background: #d6e4fc; color: #1f2430; }
-QMenu { background: #ffffff; border: 1px solid #c9cdd8; border-radius: 8px; padding: 4px; }
-QMenu::item { padding: 5px 22px 5px 12px; border-radius: 5px; font-size: 11.5px; }
-QMenu::item:selected { background: #d6e4fc; color: #1f2430; }
-QMenu::item:disabled { color: #a8aebc; }
-QMenu::separator { height: 1px; background: #d5d9e2; margin: 4px 6px; }
+__COMMON_MENU_BAR__
 
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
 QScrollBar::handle:vertical { background: #c3c9d6; border-radius: 4px; min-height: 24px; }
@@ -286,10 +247,7 @@ QProgressBar {
 }
 QProgressBar::chunk { background: #3b82f6; border-radius: 5px; }
 
-QToolTip {
-    background: #ffffff; color: #3a3f4d; border: 1px solid #c9cdd8;
-    border-radius: 6px; padding: 4px 8px; font-size: 10.5px;
-}
+__COMMON_TOOLTIP__
 FilePane { border: 1px solid transparent; }
 FilePane[active="true"] { border: 2px solid #b9c6dc; border-radius: 6px; background: rgba(150,170,205,0.08); }
 QMessageBox { background: #f4f5f9; }
@@ -306,4 +264,30 @@ QPlainTextEdit#viewerText {
 }
 QLabel#driveInfo { color: #3a3f4d; font-size: 9.5px; padding: 0 6px; }
 QTableView::item:selected { background: #d6e4fc; color: #1f2430; }
-"""
+""", font_macro=False, light=True) + "\n" + expand_qss(
+    "__COMMON_LIGHT_BASE__", light=True)
+
+
+# ---- 驱动器占用条：渐变色值集中令牌 -------------------------------------
+# 占用条按百分比动态生成 QSS，无法用静态属性表达；色值与模板统一收在这里，
+# pane.py 只调用 drive_info_qss()，不再内联 qlineargradient 与硬编码颜色。
+DRIVE_USAGE_TOKENS = {
+    "dark": {"ok": "#3b82f6", "warn": "#a17c26", "danger": "#a8483c",
+             "bg": "#242836", "fg": "#aab1c2"},
+    "light": {"ok": "#2563eb", "warn": "#b45309", "danger": "#b91c1c",
+              "bg": "#dde2ec", "fg": "#3a3f4d"},
+}
+_DRIVE_GRADIENT_QSS = (
+    "QLabel#driveInfo{{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+    "stop:0 {color}, stop:{p:.3f} {color}, stop:{p2:.3f} {bg});"
+    "border-radius:4px;color:{fg};font-size:9.5px;padding:0 6px;}}"
+)
+
+
+def drive_info_qss(pct, theme="dark"):
+    """按占用率生成驱动器信息条 QSS；色值只取自 DRIVE_USAGE_TOKENS。"""
+    tok = DRIVE_USAGE_TOKENS.get(theme) or DRIVE_USAGE_TOKENS["dark"]
+    color = tok["ok"] if pct < 80 else (tok["warn"] if pct < 92 else tok["danger"])
+    p = min(max(pct, 0), 99) / 100.0
+    return _DRIVE_GRADIENT_QSS.format(color=color, p=p, p2=p + 0.001,
+                                      bg=tok["bg"], fg=tok["fg"])

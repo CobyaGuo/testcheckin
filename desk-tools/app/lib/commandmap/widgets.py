@@ -2,26 +2,36 @@
 """CommandMap 本地命令面板：展示控件：卡片、条目、徽章、运行记录、语法高亮。"""
 import re
 from datetime import datetime
-from PySide6.QtCore import QEvent, QRegularExpression, Qt, QSize, Signal
-from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QSyntaxHighlighter,
+from PySide6.QtCore import QRegularExpression, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFont, QFontDatabase, QSyntaxHighlighter,
                            QTextCharFormat, QTextCursor)
-from PySide6.QtWidgets import (QCheckBox, QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
+from PySide6.QtWidgets import (QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
                                QLabel, QLayout, QPushButton, QSpinBox, QTextEdit,
-                               QVBoxLayout, QWidget)
+                               QToolTip, QVBoxLayout, QWidget)
 
-UI_FONT = "Microsoft YaHei UI"  # 与 theme.QSS 一致，Windows 中文衬线回退
+try:
+    from ..common.qss import UI_FONT, refresh_style
+except ImportError:
+    from common.qss import UI_FONT, refresh_style
+from .common import TIMEOUT_MAX, is_link_target
 from .config import fmt_elapsed
 from .icons import type_pixmap
 
 
 def _cmd_type(cmd):
-    """链接入口由命令体判定，即使保存后的 type 是 shell/open 也显示地球图标。"""
-    body = (cmd.get("body") or "").strip().lower()
-    if (body.startswith(("http://", "https://", "file://", "www."))
-            or (len(body) > 2 and body[1:3] == ":\\")
-            or body.startswith("\\\\")):
+    """链接入口由命令体判定，即使保存后的 type 是 shell/open 也显示地球图标。
+
+    判定统一走 common.is_link_target，与树筛选/执行分流共用同一谓词。
+    """
+    if is_link_target(cmd.get("body")):
         return "open"
     return (cmd.get("type") or "file").lower()
+
+
+def _type_label(cmd):
+    """卡片/列表统一的类型文案：链接入口由命令体判定，不能显示 shell/open。"""
+    typ = _cmd_type(cmd)
+    return "链接入口" if typ == "open" else typ
 
 
 def _desc_tooltip(cmd):
@@ -29,8 +39,7 @@ def _desc_tooltip(cmd):
     lines = [cmd.get("alias", "")]
     if cmd.get("note"):
         lines.append("描述：%s" % str(cmd["note"]).strip())
-    typ = _cmd_type(cmd)
-    lines.append("类型：%s" % ("链接入口" if typ == "open" else typ))
+    lines.append("类型：%s" % _type_label(cmd))
     return "\n".join(lines)
 
 
@@ -41,12 +50,6 @@ def _type_icon_label(typ, size=16):
     label.setFixedSize(size, size)
     label.setPixmap(type_pixmap(typ, size))
     return label
-def refresh_style(widget):
-    """动态属性变更后强制 QSS 重新计算（不调用 setStyleSheet）。"""
-    widget.style().unpolish(widget)
-    widget.style().polish(widget)
-
-
 def clear_layout(layout, reuse=False):
     """清空布局。必须先 hide 再摘除：可见控件被 setParent(None) 会短暂变成
     顶层窗口（标题默认为应用名 python），表现为点击运行时闪出两个 python 框。
@@ -54,15 +57,21 @@ def clear_layout(layout, reuse=False):
     """
     if layout is None:
         return
-    holder = layout.parent() if isinstance(layout.parent(), QWidget) else None
+    # 嵌套布局（QGridLayout/QHBoxLayout 挂进别的布局）的 parent() 是
+    # QLayout 而非 QWidget，旧代码据此得到 holder=None，再 setParent(None)
+    # 会把每个控件变成顶层原生窗口。反复点树节点会堆积大量隐藏窗口，
+    # Windows 句柄耗尽后卡死崩溃。parentWidget() 沿布局链向上找到真正的
+    # 宿主控件，嵌套布局同样适用。
+    holder = layout.parentWidget()
     while layout.count():
         item = layout.takeAt(0)
         widget = item.widget()
         if widget is not None:
             widget.hide()
-            # 不能摘成无父对象：可见控件会瞬间成为顶层窗口（标题 python），
-            # 停在布局所属控件上等待复用或销毁即可。
-            widget.setParent(holder)
+            # 有宿主就挂回去复用/等待销毁；无宿主时保持原父对象，绝不
+            # setParent(None)——那会让控件瞬间变成顶层窗口（标题 python）。
+            if holder is not None:
+                widget.setParent(holder)
             if not reuse:
                 widget.deleteLater()
 
@@ -131,7 +140,7 @@ class CommandCard(QFrame):
         head.addWidget(self.run_badge)
         head.addWidget(self.dot)
         head.addWidget(holder)
-        self.summary = QLabel(cmd["type"])
+        self.summary = QLabel(_type_label(cmd))
         self.summary.setObjectName("muted")
         self.summary.setWordWrap(True)
         self.setToolTip(_desc_tooltip(cmd))
@@ -161,7 +170,7 @@ class CommandCard(QFrame):
 
     def update_content(self, cmd, summary, running):
         self.alias_label.setText(cmd["alias"])
-        self.summary.setText("%s · %s" % (cmd["type"], summary))
+        self.summary.setText("%s · %s" % (_type_label(cmd), summary))
         self.setToolTip(_desc_tooltip(cmd))
         self.dot.setVisible(running)
 
@@ -186,18 +195,46 @@ class MidEntry(QFrame):
         name.setObjectName("alias")
         head.addWidget(icon)
         head.addWidget(name, 1)
+        self._hits = []
+        self._hits_box = QWidget()
+        self._hits_box.setObjectName("hitBox")
+        self._hits_layout = QHBoxLayout(self._hits_box)
+        self._hits_layout.setContentsMargins(0, 0, 0, 0)
+        self._hits_layout.setSpacing(4)
+        head.addWidget(self._hits_box)
         for hit in hits:
-            chip = QLabel(hit)
-            chip.setObjectName("hit")
-            chip.setToolTip("搜索命中字段：%s" % hit)
-            head.addWidget(chip)
+            self._add_hit(hit)
         root.addLayout(head)
         info_label = QLabel(info)
         info_label.setObjectName("muted")
         self.setToolTip(_desc_tooltip(cmd))
         root.addWidget(info_label)
+        self._icon = icon
         self.alias_label = name
         self.info_label = info_label
+
+    def _add_hit(self, hit):
+        chip = QLabel(hit)
+        chip.setObjectName("hit")
+        chip.setToolTip("搜索命中字段：%s" % hit)
+        self._hits_layout.addWidget(chip)
+        self._hits.append(hit)
+
+    def update_entry(self, cmd, info, hits=()):
+        """复用卡片时就地更新文本/图标/命中小签，避免销毁重建整棵控件树。"""
+        if self.cmd_id != cmd["id"]:
+            return False
+        self.alias_label.setText(cmd["alias"])
+        self.info_label.setText(info)
+        self.setToolTip(_desc_tooltip(cmd))
+        self._icon.setPixmap(type_pixmap(_cmd_type(cmd), 16))
+        hits = list(hits)
+        if hits != self._hits:
+            clear_layout(self._hits_layout)
+            self._hits = []
+            for hit in hits:
+                self._add_hit(hit)
+        return True
 
     def mousePressEvent(self, event):
         self.clicked.emit(self.cmd_id)
@@ -208,31 +245,10 @@ class MidEntry(QFrame):
         super().mouseDoubleClickEvent(event)
 
     def set_selected(self, selected):
-        self.setProperty("selected", "true" if selected else "false")
-        refresh_style(self)
-
-
-# ---- 左树图标：emoji 渲染成 16px 小 QIcon（对齐 filemap 原生树风格）----
-# 原生 QTreeWidget 用 setIcon 显示，不再自绘大 emoji / 虚线大括号 / 彩色分区框。
-_NAV_ICON_CACHE = {}
-
-
-class TagPill(QPushButton):
-    def __init__(self, text, count=None, running=False, active=False, parent=None):
-        super().__init__(parent)
-        self.setProperty("role", "pill")
-        self.setProperty("active", "true" if active else "false")
-        self.tag = text
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(9, 3, 9, 3)
-        layout.setSpacing(5)
-        label = QLabel("%s  %s" % (text, count) if count is not None else text)
-        label.setObjectName("pillText")
-        layout.addWidget(label)
-        if running:
-            dot = QLabel("●")
-            dot.setProperty("role", "rundot")
-            layout.addWidget(dot)
+        value = "true" if selected else "false"
+        if self.property("selected") == value:
+            return                       # 3000 条刷新时省掉大量无谓的 polish
+        self.setProperty("selected", value)
         refresh_style(self)
 
 
@@ -244,6 +260,9 @@ class RunRecord(QFrame):
     interrupt_clicked = Signal()
     open_log_clicked = Signal()
 
+    FLUSH_LINES = 50           # 攒够行数一次性布局，避免逐行 O(n²) 卡 UI
+    FLUSH_INTERVAL_MS = 200    # 低频输出最多等 200ms 也要落地
+
     def __init__(self, cmd_id, alias, seq, parent=None):
         super().__init__(parent)
         self.setObjectName("card")
@@ -254,6 +273,11 @@ class RunRecord(QFrame):
         self.status_key = "running"
         self.buffers = {False: "", True: ""}   # stdout / stderr 分别缓冲，颜色不串
         self.interrupt_cb = None
+        self._pending_lines = []              # (时间戳, 正文+换行, 颜色, 斜体)
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(self.FLUSH_INTERVAL_MS)
+        self._flush_timer.timeout.connect(self._flush_display)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -294,7 +318,7 @@ class RunRecord(QFrame):
         h.addWidget(self.again_btn)
         h.addWidget(self.log_btn)
         self.output = QTextEdit()
-        self.output.setObjectName("output")
+        self.output.setObjectName("codePreview")
         self.output.setReadOnly(True)
         self.output.setLineWrapMode(QTextEdit.WidgetWidth)
         root.addWidget(head)
@@ -338,11 +362,13 @@ class RunRecord(QFrame):
         self._append_line(text, None, "#fbbf24")
 
     def flush(self):
+        """收尾时把半行缓冲和攒批输出全部落地，保证日志/回执顺序一致。"""
         for is_error in (False, True):
             rest = self.buffers[is_error]
             if rest:
                 self._append_line(rest, is_error)
                 self.buffers[is_error] = ""
+        self._flush_display()
 
     # 输出内容级别关键词 → 颜色（按行检测，命中即整行着色；先后顺序即优先级）
     LEVEL_RULES = (
@@ -358,22 +384,48 @@ class RunRecord(QFrame):
     OUT_COLOR = "#c3c9d8"       # 普通 stdout
 
     def _append_line(self, line, is_error, color=None):
-        ts = datetime.now().strftime("%H:%M:%S")
+        # 先只排队：高频输出时每行做一次 cursor/scrollbar 会退化成 O(n²)。
+        self._pending_lines.append((
+            datetime.now().strftime("%H:%M:%S"),
+            "%s\n" % line,
+            self._line_color(line, is_error, color),
+            color is not None,
+        ))
+        if len(self._pending_lines) >= self.FLUSH_LINES:
+            self._flush_display()
+        elif not self._flush_timer.isActive():
+            self._flush_timer.start()
+
+    def _flush_display(self):
+        """攒批一次插入；只在用户没上翻时才跟随到底部。"""
+        pending, self._pending_lines = self._pending_lines, []
+        if not pending:
+            self._flush_timer.stop()
+            return
+        self._flush_timer.stop()
+        bar = self.output.verticalScrollBar()
+        old_value = bar.value()
+        follow = old_value >= bar.maximum() - 2
         cursor = self.output.textCursor()
+        cursor.beginEditBlock()
         cursor.movePosition(QTextCursor.End)
         # 时间戳：独立样式（暗色、缩小），与正文区分
         ts_fmt = QTextCharFormat()
         ts_fmt.setForeground(QColor(self.TS_COLOR))
         ts_fmt.setFontPointSize(max(8.0, self.output.fontPointSize() - 1.5))
-        cursor.insertText("[%s] " % ts, ts_fmt)
         # 正文：按来源/级别着色；系统提示行用斜体区分
-        fmt = QTextCharFormat()
-        fmt.setForeground(QColor(self._line_color(line, is_error, color)))
-        if color is not None:
-            fmt.setFontItalic(True)
-        cursor.insertText("%s\n" % line, fmt)
-        self.output.setTextCursor(cursor)
-        self.output.verticalScrollBar().setValue(self.output.verticalScrollBar().maximum())
+        body_fmt = QTextCharFormat()
+        for ts, text, color, italic in pending:
+            cursor.insertText("[%s] " % ts, ts_fmt)
+            body_fmt.setForeground(QColor(color))
+            body_fmt.setFontItalic(italic)
+            cursor.insertText(text, body_fmt)
+        cursor.endEditBlock()
+        if follow:
+            self.output.setTextCursor(cursor)
+            bar.setValue(bar.maximum())
+        else:
+            bar.setValue(old_value)     # 用户正在回看历史，不抢滚动位置
 
     def _line_color(self, line, is_error, color):
         """行级颜色：调用方指定 > stderr 红 > 级别关键词 > 普通 stdout。"""
@@ -390,26 +442,55 @@ class RunRecord(QFrame):
         """收尾回执行：✓/✗ + 结果 + 耗时，整行斜体着色，与脚本输出区分开。"""
         self.flush()
         self._append_line(text, None, color)
+        self._flush_display()
 
 
 class TimeoutSpinBox(QSpinBox):
-    """超时输入框：0 = 不限时（特殊值文本「不限时」），且允许直接清空输入（空 = 不限时）。
+    """超时输入框：0 = 不限时（特殊值文本「不限时」），允许清空输入表示不限时。
 
-    Qt 私有层把「空文本」硬编码为保留当前值（validate/valueFromText 拦不到），
-    这里用 textEdited 钩子兜底：用户把输入清空时立即落为 0，显示「不限时」。
+    Qt 私有层把「空文本」硬编码为保留当前值（validate/valueFromText 拦不到）。
+    清空若立刻置 0，用户全选重写时会闪一下「不限时」；这里只记下中间态，
+    等编辑结束（失焦/回车）或读取值时再统一提交为 0。
     """
+
+    clamped = Signal(int, int)               # (越界原值, 夹取后的值)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setRange(0, 86400)              # 0 = 不限时
+        self.setRange(0, TIMEOUT_MAX)        # 0 = 不限时
         self.setSuffix(" 秒")
         self.setSpecialValueText("不限时")
         self.setKeyboardTracking(False)      # 输完再提交，避免打字中途误写配置
+        self._empty_pending = False
+        self._typed = ""
         self.lineEdit().textEdited.connect(self._on_text_edited)
+        self.lineEdit().editingFinished.connect(self.commit)
 
     def _on_text_edited(self, text):
-        if text.strip() == "" and self.value() != 0:
+        self._empty_pending = not text.strip()
+        self._typed = text                   # Qt 会在 editingFinished 里改写文本，先留原文
+
+    def commit(self):
+        """把「清空」的中间态落为 0；越界输入提示并夹取，绝不静默截断。"""
+        raw = self._typed.strip()
+        match = re.match(r"^([+-]?\d+)", raw)
+        if match:
+            value = int(match.group(1))
+            if value > self.maximum() or value < self.minimum():
+                clamped = min(self.maximum(), max(self.minimum(), value))
+                QToolTip.showText(
+                    self.mapToGlobal(self.rect().topLeft()),
+                    "超时 %d 秒越界，已夹取到 %d 秒（0 = 不限时）" % (value, clamped))
+                self.clamped.emit(value, clamped)
+                self._typed = ""
+                self._empty_pending = False
+                self.setValue(clamped)
+                return clamped
+        if self._empty_pending or not self.lineEdit().text().strip():
             self.setValue(0)                 # 显示随之变为「不限时」
+        self._empty_pending = False
+        self._typed = ""
+        return self.value()
 
 
 # ---------------------------------------------------------------------------

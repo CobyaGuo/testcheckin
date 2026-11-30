@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
 """SSHMap：会话卡片、命令抽屉、主机卡片等可复用控件。"""
+try:
+    from ..common.qss import refresh_style
+except ImportError:
+    from common.qss import refresh_style
 from .common import *
 from .config import *
 from .icons import nav_icon
@@ -63,23 +67,19 @@ class SessionTab(QFrame):
 
     def set_active(self, active):
         self.setProperty("active", "true" if active else "false")
-        self.style().unpolish(self)
-        self.style().polish(self)
+        refresh_style(self)
 
     def set_state(self, state):
         self.dot.setProperty("state", state)
         self.dot.setToolTip({"connected": "已连接", "connecting": "连接中",
                              "idle": "空闲已断开 · 点击重连",
                              "disconnected": "已断开 · 点击重连"}.get(state, state))
-        self.dot.style().unpolish(self.dot)
-        self.dot.style().polish(self.dot)
+        refresh_style(self.dot)
         self.state_label.setText(self._STATE_TEXT.get(state, state))
         self.state_label.setProperty("state", state)
-        self.state_label.style().unpolish(self.state_label)
-        self.state_label.style().polish(self.state_label)
+        refresh_style(self.state_label)
         self.name.setProperty("dim", "true" if state in ("idle", "disconnected") else "false")
-        self.name.style().unpolish(self.name)
-        self.name.style().polish(self.name)
+        refresh_style(self.name)
 
     def set_elapsed(self, text):
         """连接时长后缀，由主窗口 _tick 每秒刷新。"""
@@ -122,9 +122,24 @@ class FlowLayout(QLayout):
         super().__init__(parent)
         self._items = []
         self._spacing = spacing
+        self._batch = False          # 批量重建期间跳过重排，避免 O(n²)
+
+    def setBatch(self, on):
+        """批量增删子项前后调用：on=True 暂停布局，False 恢复并做一次重排。
+
+        Qt 在每次 setParent/addWidget 时都会触发布局失效，FlowLayout 的
+        heightForWidth 随之遍历全部 item。命令多时逐个重建 pill 会引发
+        数百万次 itemAt 调用（实测单次点击卡死数秒）。批量模式把重排
+        压缩到结束时一次完成。
+        """
+        self._batch = bool(on)
+        if not self._batch:
+            self.invalidate()
 
     def addItem(self, item):
         self._items.append(item)
+        if not self._batch:
+            self.invalidate()
 
     def count(self):
         return len(self._items)
@@ -133,7 +148,10 @@ class FlowLayout(QLayout):
         return self._items[index] if 0 <= index < len(self._items) else None
 
     def takeAt(self, index):
-        return self._items.pop(index) if 0 <= index < len(self._items) else None
+        result = self._items.pop(index) if 0 <= index < len(self._items) else None
+        if not self._batch:
+            self.invalidate()
+        return result
 
     def expandingDirections(self):
         return Qt.Horizontal
@@ -155,6 +173,8 @@ class FlowLayout(QLayout):
         self._layout(rect, False)
 
     def _layout(self, rect, test_only):
+        if self._batch:
+            return 0                 # 批量增删中：跳过逐个 sizeHint，避免 O(n²)
         xpos, ypos, line_h = rect.x(), rect.y(), 0
         for item in self._items:
             hint = item.sizeHint()
@@ -327,12 +347,11 @@ class HostCard(QFrame):
 
     def set_state(self, state):
         self.dot.setProperty("state", state)
-        self.dot.setStyleSheet("")   # 强制 QSS 按新 property 重画
+        refresh_style(self.dot)      # 动态属性 + QSS 重算，不再强制清空样式表
 
     def select(self, on):
         self.setProperty("selected", bool(on))
-        self.style().unpolish(self)
-        self.style().polish(self)
+        refresh_style(self)
         self.update()
 
     def mousePressEvent(self, event):

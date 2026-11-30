@@ -1,8 +1,13 @@
 # -*- coding: utf-8 -*-
 """CommandMap 本地命令面板：图标工厂：类型图标 / emoji 树图标 / 窗口图标。"""
-from PySide6.QtCore import QRect, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap, QPen
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen
 from PySide6.QtWidgets import QApplication
+
+try:
+    from ..common.icons import glyph_pixmap as _glyph_pixmap, type_pixmap, type_icon
+except ImportError:
+    from common.icons import glyph_pixmap as _glyph_pixmap, type_pixmap, type_icon
 
 # ---- 左树图标：emoji 渲染成 16px 小 QIcon（对齐 filemap 原生树风格）----
 # 原生 QTreeWidget 用 setIcon 显示，不再自绘大 emoji / 虚线大括号 / 彩色分区框。
@@ -14,26 +19,112 @@ def nav_icon(glyph):
     glyph = glyph or ""
     if glyph in _NAV_ICON_CACHE:
         return _NAV_ICON_CACHE[glyph]
-    from PySide6.QtGui import QIcon, QPainter, QPixmap
     ic = QIcon()
     if glyph:
-        pm = QPixmap(16, 16)
-        pm.fill(Qt.transparent)
-        pa = QPainter(pm)
-        pa.setRenderHint(QPainter.TextAntialiasing, True)
-        font = QFont()
-        try:
-            font.setFamilies(["Segoe UI Emoji", "Apple Color Emoji",
-                              "Noto Color Emoji", "Segoe UI Symbol"])
-        except AttributeError:
-            font.setFamily("Segoe UI Emoji")
-        font.setPixelSize(13)
-        pa.setFont(font)
-        pa.drawText(QRect(0, 0, 16, 16), Qt.AlignCenter, glyph)
-        pa.end()
-        ic.addPixmap(pm)
+        # 16px QPixmap(16, 16) 由公共 glyph_pixmap 绘制并缓存，字号下限 13 与旧版一致。
+        ic.addPixmap(_glyph_pixmap(glyph, 16, min_pixel=13))
     _NAV_ICON_CACHE[glyph] = ic
     return ic
+
+
+# ---- 左树分区矢量图标：QPainter 纯路径，不再用 emoji（缺字体渲染成方框）----
+# 色值集中在深/浅两套调色板（与公共 type_pixmap 同一约定），不在绘制函数里内联。
+_SECTION_PALETTES = {
+    "dark": {"stroke": "#8b93a5", "accent": "#7cb0ff", "fill": "#1f3050"},
+    "light": {"stroke": "#596176", "accent": "#1d4ed8", "fill": "#e2e8f0"},
+}
+_SECTION_ICON_CACHE = {}
+
+
+def _section_theme():
+    try:
+        app = QApplication.instance()
+        if app is not None and app.property("theme") == "light":
+            return "light"
+    except Exception:
+        pass
+    return "dark"
+
+
+def clear_section_icon_cache(theme=None):
+    """主题切换时清缓存（与公共 clear_type_icon_cache 同款语义）。"""
+    if theme is None:
+        _SECTION_ICON_CACHE.clear()
+    else:
+        for key in [k for k in _SECTION_ICON_CACHE if k[2] == theme]:
+            _SECTION_ICON_CACHE.pop(key, None)
+
+
+def section_icon(kind, size=16):
+    """按分区/节点语义返回矢量 QIcon；纯 QPainter 路径，无 emoji、无内联色值。"""
+    kind = kind or ""
+    size = int(size)
+    theme = _section_theme()
+    key = (kind, size, theme)
+    icon = _SECTION_ICON_CACHE.get(key)
+    if icon is not None:
+        return icon
+    pal = _SECTION_PALETTES[theme]
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(pal["stroke"]), max(1.2, size / 12.0))
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    s = float(size)
+    if kind == "freq":                       # 上升柱：常用
+        p.setBrush(QColor(pal["accent"]))
+        p.setPen(Qt.NoPen)
+        for idx, height in enumerate((0.34, 0.6, 0.86)):
+            p.drawRoundedRect(QRectF(2 + idx * (s - 4) / 3, s - 2 - height * (s - 4),
+                                     (s - 7) / 3, height * (s - 4)), 1.2, 1.2)
+    elif kind == "recent":                   # 时钟：最近
+        p.drawEllipse(QRectF(2, 2, s - 4, s - 4))
+        p.drawLine(s / 2, s / 2, s / 2, 4)
+        p.drawLine(s / 2, s / 2, s - 5, s / 2)
+    elif kind in ("sets", "set", "folder"):  # 层叠文件夹：收藏集
+        p.drawRoundedRect(QRectF(3, 4, s - 8, s - 8), 1.6, 1.6)
+        p.drawLine(4, s - 3, s - 4, s - 3)
+        if kind == "sets":
+            p.drawRoundedRect(QRectF(2, 2, s - 7, s - 8), 1.6, 1.6)
+    elif kind in ("smart", "smarts"):        # 星形：智能视图/文件夹
+        import math
+        pts = []
+        for idx in range(10):
+            angle = math.pi / 2 + idx * math.pi / 5
+            radius = (s - 4) / 2 if idx % 2 == 0 else (s - 4) / 5
+            pts.append((s / 2 + radius * math.cos(angle),
+                        s / 2 - radius * math.sin(angle)))
+        for idx in range(10):
+            p.drawLine(pts[idx][0], pts[idx][1],
+                       pts[(idx + 1) % 10][0], pts[(idx + 1) % 10][1])
+    elif kind == "link":                     # 链环：链接入口
+        for cx, cy in (s * 0.38, s * 0.54), (s * 0.62, s * 0.46):
+            p.save()
+            p.translate(cx, cy)
+            p.rotate(-45)
+            p.drawEllipse(QRectF(-s * 0.22, -s * 0.13, s * 0.44, s * 0.26))
+            p.restore()
+    elif kind == "tag":                      # 标签牌：命令分类
+        path = QPainterPath()
+        path.moveTo(2, 4)
+        path.lineTo(s * 0.62, 4)
+        path.lineTo(s - 2, s / 2)
+        path.lineTo(s * 0.62, s - 3)
+        path.lineTo(2, s - 3)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawEllipse(QRectF(4.5, s / 2 - 1.5, 3, 3))
+    else:                                    # 兜底圆点
+        p.setBrush(QColor(pal["stroke"]))
+        p.drawEllipse(QRectF(4, 4, s - 8, s - 8))
+    p.end()
+    icon = QIcon(pm)
+    _SECTION_ICON_CACHE[key] = icon
+    return icon
 
 
 # ---- 命令类型图标：shell / cmd / python / open 各自一眼可辨，不再用 emoji ----
@@ -41,102 +132,7 @@ def nav_icon(glyph):
 _TYPE_PIXMAP_CACHE = {}
 
 
-def type_pixmap(typ, size=16):
-    r"""返回 size×size 的类型图标：终端(shell) / CMD(C:\>) / Python(Py) / 地球(open)。"""
-    typ = (typ or "").lower()
-    if typ not in ("shell", "cmd", "python", "open", "file"):
-        typ = "file"
-    key = (typ, int(size))
-    if key in _TYPE_PIXMAP_CACHE:
-        return _TYPE_PIXMAP_CACHE[key]
-
-    pm = QPixmap(int(size), int(size))
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setRenderHint(QPainter.TextAntialiasing, True)
-    s = float(size)
-    p.setPen(QPen(QColor("#3d4b63"), max(1.0, s / 16.0)))
-    p.setBrush(QBrush(QColor("#111a2c")))
-    p.drawRoundedRect(QRectF(0.6, 0.6, s - 1.2, s - 1.2), s * 0.18, s * 0.18)
-
-    if typ == "shell":
-        # 终端：绿色 >_ 提示符（一眼识别为 shell）
-        w = max(1.3, s / 11.0)
-        p.setPen(QPen(QColor("#4ade80"), w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawLine(QRectF(s * 0.25, s * 0.31, s * 0.18, s * 0.17).center(),
-                   QRectF(s * 0.47, s * 0.50, 0, 0).center())
-        p.drawLine(QRectF(s * 0.47, s * 0.50, 0, 0).center(),
-                   QRectF(s * 0.25, s * 0.69, s * 0.18, s * 0.17).center())
-        p.setPen(QPen(QColor("#93c5fd"), w, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(s * 0.58, s * 0.70, s * 0.80, s * 0.70)
-    elif typ == "cmd":
-        # Windows CMD：蓝底 + 手绘 C:\>（不用字体，避免缺字渲染成方框）
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#17408b"))
-        p.drawRoundedRect(QRectF(1.0, 1.0, s - 2.0, s - 2.0), s * 0.14, s * 0.14)
-        w = max(1.0, s / 13.0)
-        p.setPen(QPen(QColor("#ffffff"), w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawArc(QRectF(s * 0.12, s * 0.27, s * 0.32, s * 0.46), 45 * 16, 290 * 16)
-        for cy in (s * 0.43, s * 0.62):
-            p.drawEllipse(QRectF(s * 0.47, cy, w * 0.9, w * 0.9))
-        p.drawLine(s * 0.59, s * 0.34, s * 0.72, s * 0.70)
-        p.drawLine(s * 0.77, s * 0.39, s * 0.90, s * 0.52)
-        p.drawLine(s * 0.90, s * 0.52, s * 0.77, s * 0.65)
-    elif typ == "python":
-        # Python：官方蓝黄双蛇（纯路径，不依赖字体，小尺寸也一眼可认）
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#1b2434"))
-        p.drawRoundedRect(QRectF(1.0, 1.0, s - 2.0, s - 2.0), s * 0.14, s * 0.14)
-        upper = QPainterPath()
-        upper.moveTo(s * 0.22, s * 0.55)
-        upper.cubicTo(s * 0.22, s * 0.25, s * 0.52, s * 0.22, s * 0.62, s * 0.35)
-        upper.cubicTo(s * 0.70, s * 0.45, s * 0.74, s * 0.47, s * 0.78, s * 0.40)
-        p.setPen(QPen(QColor("#5aa9e6"), max(1.4, s * 0.17),
-                      Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPath(upper)
-        lower = QPainterPath()
-        lower.moveTo(s * 0.78, s * 0.45)
-        lower.cubicTo(s * 0.78, s * 0.75, s * 0.48, s * 0.78, s * 0.38, s * 0.65)
-        lower.cubicTo(s * 0.30, s * 0.55, s * 0.26, s * 0.53, s * 0.22, s * 0.60)
-        p.setPen(QPen(QColor("#ffd43b"), max(1.4, s * 0.17),
-                      Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPath(lower)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#ffffff"))
-        p.drawEllipse(QRectF(s * 0.70, s * 0.32, s * 0.12, s * 0.12))
-        p.drawEllipse(QRectF(s * 0.18, s * 0.56, s * 0.12, s * 0.12))
-    elif typ == "open":
-        # 链接入口：蓝色地球 + 白色经纬线，区别于命令类型
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#3b82f6"))
-        p.drawEllipse(QRectF(s * 0.15, s * 0.15, s * 0.70, s * 0.70))
-        p.setPen(QPen(QColor("#e8f0ff"), max(1.0, s / 18.0)))
-        p.drawEllipse(QRectF(s * 0.33, s * 0.15, s * 0.34, s * 0.70))
-        p.drawLine(s * 0.16, s * 0.50, s * 0.84, s * 0.50)
-    else:
-        # 未知/普通命令：纸页折角
-        p.setPen(QPen(QColor("#9fb3cc"), max(1.0, s / 16.0)))
-        p.setBrush(QColor("#243149"))
-        path = QPainterPath()
-        path.moveTo(s * 0.25, s * 0.12)
-        path.lineTo(s * 0.65, s * 0.12)
-        path.lineTo(s * 0.82, s * 0.30)
-        path.lineTo(s * 0.82, s * 0.88)
-        path.lineTo(s * 0.25, s * 0.88)
-        path.closeSubpath()
-        p.drawPath(path)
-        p.drawLine(s * 0.65, s * 0.12, s * 0.65, s * 0.31)
-        p.drawLine(s * 0.65, s * 0.31, s * 0.82, s * 0.31)
-    p.end()
-    _TYPE_PIXMAP_CACHE[key] = pm
-    return pm
-
-
-def type_icon(typ, size=16):
-    """类型图标的 QIcon 形式（树节点/工具栏用）。"""
-    return QIcon(type_pixmap(typ, size))
-
+# type_pixmap / type_icon 已迁至 lib.common.icons；保留符号供现有导入使用。
 
 def make_app_icon():
     """代码绘制窗口/任务栏图标（无外部资产文件）：终端卡片 + 红黄绿圆点 + 提示符与光标。"""

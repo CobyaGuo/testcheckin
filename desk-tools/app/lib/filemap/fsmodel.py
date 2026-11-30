@@ -170,6 +170,29 @@ class Entry:
             return ""
 
 
+_REPARSE_ATTR = 0x400           # FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def reparse_dirs(root, dirs):
+    """本层不应继续递归的目录名：符号链接与 Windows junction。
+
+    os.walk(followlinks=False) 只跳过符号链接，junction 在 Windows 上既不是
+    islink 也不会被跳过；用 junction 指向祖先目录即可构造无限递归。
+    """
+    skip = set()
+    for name in dirs:
+        path = os.path.join(root, name)
+        try:
+            if os.path.islink(path):
+                skip.add(name)
+            elif os.name == "nt" and (os.stat(path, follow_symlinks=False)
+                                      .st_file_attributes & _REPARSE_ATTR):
+                skip.add(name)
+        except (OSError, AttributeError):
+            continue
+    return skip
+
+
 class _ScanSignals(QObject):
     done = Signal(int, str, list)     # epoch, path, [Entry]
     failed = Signal(int, str, str)    # epoch, path, 错误
@@ -195,8 +218,12 @@ class ScanTask(QRunnable):
                         st = d.stat(follow_symlinks=False)
                         hidden = False
                         if os.name == "nt":
-                            attrs = getattr(d, "_attrib", st.st_file_attributes) \
-                                if hasattr(st, "st_file_attributes") else st.st_file_attributes
+                            # getattr 的默认值会被立即求值：旧写法在非 Windows
+                            # 的 stat 对象上直接摸 st_file_attributes 会抛异常。
+                            # _attrib 是 DirEntry 缓存的属性，缺失再回退 stat。
+                            attrs = getattr(d, "_attrib", None)
+                            if attrs is None:
+                                attrs = getattr(st, "st_file_attributes", 0)
                             hidden = bool(attrs & _HIDDEN_ATTR)
                         else:
                             hidden = d.name.startswith(".")
@@ -255,11 +282,61 @@ class FsModel(QAbstractTableModel):
         self._forget_task(epoch)
         if not self._is_current(epoch):
             return
+        # 同一目录刷新走增量 diff：保住选中项/滚动位置，也避免万级目录下
+        # beginResetModel 触发的整表重建。首次进入或切换目录仍整表替换。
+        same_dir = (bool(self.path) and self.entries
+                    and os.path.normcase(self.path) == os.path.normcase(path))
+        if same_dir and self._apply_incremental(path, entries):
+            self.loaded.emit(path)
+            return
         self.beginResetModel()
         self.path = path
         self.entries = entries
         self.endResetModel()
         self.loaded.emit(path)
+
+    def _apply_incremental(self, path, entries):
+        """同目录刷新：按路径 diff 发 remove/insert/dataChanged，返回是否处理成功。"""
+        new = {os.path.normcase(e.path): e for e in entries}
+        old = {os.path.normcase(e.path) for e in self.entries}
+        removed = [i for i, e in enumerate(self.entries)
+                   if os.path.normcase(e.path) not in new]
+        added = [e for e in entries if os.path.normcase(e.path) not in old]
+        if not removed and not added:
+            # 只有 size/mtime 等元数据变化时也要通知视图刷新显示
+            changed = []
+            for i, e in enumerate(self.entries):
+                n = new.get(os.path.normcase(e.path))
+                if n is not None and (n.size, n.mtime, n.is_dir, n.hidden) != \
+                        (e.size, e.mtime, e.is_dir, e.hidden):
+                    self.entries[i] = n
+                    changed.append(i)
+            for row in changed:
+                self.dataChanged.emit(self.index(row, 0), self.index(row, 3))
+            self.path = path
+            return True
+        for row in reversed(removed):
+            self.beginRemoveRows(QModelIndex(), row, row)
+            del self.entries[row]
+            self.endRemoveRows()
+        changed = []
+        for i, e in enumerate(self.entries):
+            n = new.get(os.path.normcase(e.path))
+            if n is None:
+                continue
+            if (n.size, n.mtime, n.is_dir, n.hidden) != \
+                    (e.size, e.mtime, e.is_dir, e.hidden):
+                self.entries[i] = n
+                changed.append(i)
+        if added:
+            first = len(self.entries)
+            self.beginInsertRows(QModelIndex(), first, first + len(added) - 1)
+            self.entries.extend(added)
+            self.endInsertRows()
+        for row in changed:
+            self.dataChanged.emit(self.index(row, 0), self.index(row, 3))
+        self.path = path
+        return True
 
     def _on_failed(self, epoch, path, err):
         self._forget_task(epoch)

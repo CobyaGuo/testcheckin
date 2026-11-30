@@ -8,18 +8,17 @@ import sys
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# Windows 无黑框代理：必须在导入 PySide6 之前处理。代理进程若先加载 Qt，
-# 启动/退出的延迟会表现为窗口一闪；这里只加载标准库，启动几乎瞬时。
+# Windows 无黑框代理：握手常量只在 commandmap.runner 定义，本入口导入复用，
+# 避免新增协议/参数变体时多处漂移。sys.path 必须先指向 app/lib 才能导入包。
 # ---------------------------------------------------------------------------
-_RUNNER_FLAG = "--cmdpanel-runner"   # 兼容既有代理参数，不写入配置
+sys.path.insert(0, str(Path(__file__).resolve().parent / "app" / "lib"))
+from commandmap.runner import RUNNER_FLAG
 
-if len(sys.argv) >= 3 and sys.argv[1] == _RUNNER_FLAG:
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "app" / "lib"))
+if len(sys.argv) >= 3 and sys.argv[1] == RUNNER_FLAG:
     from commandmap.runner import runner_main
     runner_main(sys.argv[2])
     sys.exit(0)
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "app" / "lib"))
 from commandmap.main import main
 
 if __name__ == "__main__":

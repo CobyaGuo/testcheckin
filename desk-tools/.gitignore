@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 app/logs/
+# 用户配置一律不入库；仅放行两个已跟踪的示例配置
+app/cfg/*
+!app/cfg/sshmap_commands.json
+!app/cfg/sshmap_hosts.json

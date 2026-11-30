@@ -3,20 +3,20 @@
   "hosts": [
     {
       "id": "h1",
-      "name": "in-test-01",
-      "user": "qa",
-      "host": "10.2.1.11",
+      "name": "example-test-host",
+      "user": "user",
+      "host": "test.example.invalid",
       "port": 22,
       "identityFile": "",
       "tags": ["测试"],
       "env": "测试",
-      "note": "印度测试机"
+      "note": ""
     },
     {
       "id": "h2",
-      "name": "us-jumpbox",
-      "user": "ops",
-      "host": "10.3.0.5",
+      "name": "example-jumpbox",
+      "user": "example",
+      "host": "jumpbox.example.invalid",
       "port": 22,
       "identityFile": "",
       "tags": ["跳板"],

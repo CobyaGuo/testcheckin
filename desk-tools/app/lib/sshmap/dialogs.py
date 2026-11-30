@@ -225,15 +225,25 @@ class SshCommandDialog(QDialog):
 class RiskDialog(QDialog):
     """高危命令二次确认：目标、完整命令、命中原因必须同时可见。"""
 
-    def __init__(self, parent, host, text, labels, source=""):
+    def __init__(self, parent, host, text, labels, source="", targets=None):
         super().__init__(parent)
         self.setModal(True)
         self.setWindowTitle("高危命令确认")
         self.resize(560, 330)
         self.choice = None
+        hosts = list(targets) if targets else [host]
+        # 批量路径只要有一台生产机就必须走生产确认：不能只看 targets[0]。
+        prod_count = sum(1 for h in hosts if h.get("env") == "生产")
         root = QVBoxLayout(self)
-        title = QLabel("即将发送到：%s  （%s@%s · %s）" % (
-            host["name"], host["user"], host["host"], host.get("env", "未标注")))
+        if targets:
+            names = "、".join("%s（%s）" % (h.get("name", "?"), h.get("env", "未标注"))
+                              for h in hosts[:6])
+            if len(hosts) > 6:
+                names += " 等 %d 台" % len(hosts)
+            title = QLabel("即将批量发送到 %d 台：%s" % (len(hosts), names))
+        else:
+            title = QLabel("即将发送到：%s  （%s@%s · %s）" % (
+                host["name"], host["user"], host["host"], host.get("env", "未标注")))
         title.setObjectName("cardName")
         root.addWidget(title)
         why = QLabel("命中风险：%s%s" % ("、".join(labels) or "生产环境高危操作",
@@ -241,13 +251,14 @@ class RiskDialog(QDialog):
         why.setObjectName("field")
         root.addWidget(why)
         preview = QPlainTextEdit(text)
-        preview.setObjectName("code")
+        preview.setObjectName("codePreview")
         preview.setReadOnly(True)
         preview.setMinimumHeight(120)
         root.addWidget(preview)
         self.confirm_cb = None
-        if host.get("env") == "生产":
-            self.confirm_cb = QCheckBox("我确认在【生产】环境执行以上命令")
+        if prod_count:
+            self.confirm_cb = QCheckBox(
+                "我确认在【生产】环境执行以上命令（目标含 %d 台生产机）" % prod_count)
             root.addWidget(self.confirm_cb)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
@@ -276,7 +287,10 @@ class RiskDialog(QDialog):
 
 
 class CommandPalette(QDialog):
-    """Ctrl+K 命令面板：搜别名/命令体/备注/标签，收藏置顶，最近使用优先。"""
+    """Ctrl+K 命令面板：搜别名/命令体/备注/标签，收藏置顶，最近使用优先。
+
+    输入走短防抖，结果最多渲染 MAX_COMMAND_RESULTS 条，避免大命令库逐字卡死。
+    """
 
     def __init__(self, parent, commands, env, recent_ids):
         super().__init__(parent)
@@ -286,9 +300,13 @@ class CommandPalette(QDialog):
         self.recent = {cid: -i for i, cid in enumerate(recent_ids)}
         self.result = None
         self.action = None
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self._refresh)
         root = QVBoxLayout(self)
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索别名 / 命令体 / 备注 / 标签…")
+        self.search.textChanged.connect(self._on_search_changed)
         root.addWidget(self.search)
         tag_row = QHBoxLayout()
         self.tag_checks = {}
@@ -302,6 +320,9 @@ class CommandPalette(QDialog):
         self.list = QListWidget()
         self.list.itemDoubleClicked.connect(lambda: self._choose("send"))
         root.addWidget(self.list, 1)
+        self.limit_label = QLabel("")
+        self.limit_label.setObjectName("muted")
+        root.addWidget(self.limit_label)
         buttons = QHBoxLayout()
         buttons.addWidget(QLabel("↑↓ 选择 · Enter 发送 · Shift+Enter 填入"))
         buttons.addStretch(1)
@@ -316,11 +337,18 @@ class CommandPalette(QDialog):
             btn.setCursor(Qt.PointingHandCursor)
             buttons.addWidget(btn)
         root.addLayout(buttons)
-        self.search.textChanged.connect(self._refresh)
         self._refresh()
         self.search.setFocus()
 
+    def _on_search_changed(self, _text=""):
+        """大命令库逐字输入走短防抖；小库即时筛选，保留原有手感。"""
+        if len(self.commands) > 1000:
+            self._refresh_timer.start(SEARCH_DEBOUNCE_MS)
+        else:
+            self._refresh()
+
     def _refresh(self):
+        self._refresh_timer.stop()
         term = self.search.text().strip().lower()
         active_tags = {tag for tag, cb in self.tag_checks.items() if cb.isChecked()}
         items = []
@@ -333,10 +361,14 @@ class CommandPalette(QDialog):
             if term and term not in haystack:
                 continue
             items.append(cmd)
-        items.sort(key=lambda c: (not c.get("starred"), self.recent.get(c["id"], -999), c["alias"]),
-                   reverse=False)
-        items.sort(key=lambda c: self.recent.get(c["id"], -999), reverse=True)
-        items.sort(key=lambda c: not c.get("starred"))
+        # 单次复合排序：收藏置顶 → 最近使用优先（recent 存的是 -序号，取负后升序）
+        # → 别名兜底。多次 sort 会让后一次打破前一次的分组，recent 顺序全丢。
+        total = len(items)
+        items.sort(key=lambda c: (not c.get("starred"),
+                                  -self.recent.get(c["id"], -999), c["alias"]))
+        items = items[:MAX_COMMAND_RESULTS]
+        self.limit_label.setText(
+            "共 %d 条，显示前 %d 条" % (total, len(items)) if total > len(items) else "共 %d 条" % total)
         self.list.clear()
         for cmd in items:
             mark = "★ " if cmd.get("starred") else "  "
@@ -370,7 +402,11 @@ class CommandPalette(QDialog):
 
 
 class BatchDialog(QDialog):
-    """批量扇出：默认只列只读命令，避免一次误操作打到多台机器。"""
+    """批量扇出：只列只读命令（含生产专用），但按目标会话环境逐台收敛。
+
+    只读性质由命令本身决定；env=["生产"] 的只读命令仍可选（生产确认闸门照常
+    生效），但不适用于目标环境的会话会被禁用勾选，杜绝跨环境误扇出。
+    """
 
     def __init__(self, parent, sessions, commands):
         super().__init__(parent)
@@ -378,6 +414,8 @@ class BatchDialog(QDialog):
         self.resize(480, 400)
         self.targets = []
         self.body = ""
+        self.selected_command = None
+        self.commands = list(commands or [])
         root = QVBoxLayout(self)
         root.addWidget(QLabel("勾选目标会话（仅已连接）"))
         self.checks = []
@@ -391,13 +429,18 @@ class BatchDialog(QDialog):
             cb.setProperty("session_id", id(session))
             self.checks.append((session, cb))
             root.addWidget(cb)
-        root.addWidget(QLabel("只读命令（可安全批量执行）"))
+        root.addWidget(QLabel("只读命令（含生产专用；仍受生产确认闸门约束）"))
         self.combo = QComboBox()
         self.combo.addItem("— 自定义命令 —", None)
         for cmd in commands:
-            if cmd.get("readonly") and command_allowed(cmd, ""):
-                self.combo.addItem("%s  ·  %s" % (cmd["alias"], cmd["body"][:40]), cmd)
+            if not cmd.get("readonly"):
+                continue
+            envs = "/".join(cmd.get("envs") or []) or "全环境"
+            self.combo.addItem("%s  ·  %s  ·  [%s]" % (
+                cmd["alias"], cmd["body"][:40], envs), cmd)
         root.addWidget(self.combo)
+        self.combo.currentIndexChanged.connect(self._sync_targets)
+        self._sync_targets()
         self.custom = QPlainTextEdit()
         self.custom.setPlaceholderText("自定义命令（会走高危确认）")
         self.custom.setFixedHeight(70)
@@ -414,9 +457,19 @@ class BatchDialog(QDialog):
             buttons.addWidget(btn)
         root.addLayout(buttons)
 
-    def _accept(self):
-        self.targets = [s for s, cb in self.checks if cb.isChecked()]
+    def _sync_targets(self):
+        """按所选命令的适用环境禁用不适用目标，并在 tooltip 里说明原因。"""
         cmd = self.combo.currentData()
+        for session, cb in self.checks:
+            env = session.host.get("env", "")
+            ok = command_allowed(cmd, env) if cmd else True
+            cb.setEnabled(bool(ok))
+            cb.setToolTip("" if ok else "该命令不适用于环境「%s」，已禁用" % (env or "未标注"))
+
+    def _accept(self):
+        self.targets = [s for s, cb in self.checks if cb.isChecked() and cb.isEnabled()]
+        cmd = self.combo.currentData()
+        self.selected_command = cmd
         self.body = cmd["body"] if cmd else self.custom.toPlainText().strip()
         if not self.targets or not self.body:
             QMessageBox.warning(self, "批量发送", "请至少选择一台会话并输入命令。")
@@ -473,6 +526,150 @@ class NameDescDialog(QDialog):
     @property
     def value(self):
         return self.name_edit.text().strip(), self.desc_edit.toPlainText().strip()
+
+
+class SmartDialog(QDialog):
+    """智能视图条件编辑器：多行「字段 = 值」，拼成 smart_match 可解析的 expr。
+
+    字段取自 config.smart_match 支持的键；布尔字段用 是/否 下拉，其余用文本框。
+    多条件按 AND（&）连接，保存后写回 smarts[].expr。
+    """
+
+    # (expr 键, 显示名, 控件类型, 提示)  —— 与 smart_match 的关键字保持一致
+    FIELDS = (
+        ("tag", "标签", "text", "标签前缀，如 运维 或 运维/日志"),
+        ("env", "环境", "text", "命令适用的环境，如 生产"),
+        ("text", "关键字", "text", "别名/命令体/备注/标签中包含的文字"),
+        ("alias", "别名", "text", "别名包含的文字"),
+        ("body", "命令体", "text", "命令体包含的文字"),
+        ("note", "备注", "text", "备注包含的文字"),
+        ("starred", "已收藏", "bool", "是否为收藏命令"),
+        ("readonly", "只读", "bool", "是否为只读命令"),
+        ("risk", "高危", "bool", "命令体是否命中高危词表"),
+    )
+
+    def __init__(self, parent, title="新建智能视图", name="", expr="", note=""):
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowTitle(title)
+        self.resize(520, 380)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(8)
+
+        form = QGridLayout()
+        self.name_edit = QLineEdit(name)
+        self.name_edit.setPlaceholderText("名称 *")
+        self.note_edit = QPlainTextEdit(note)
+        self.note_edit.setPlaceholderText("描述（tooltip 中展示，支持多行）")
+        self.note_edit.setMaximumHeight(64)
+        form.addWidget(QLabel("名称"), 0, 0)
+        form.addWidget(self.name_edit, 0, 1)
+        form.addWidget(QLabel("描述"), 1, 0)
+        form.addWidget(self.note_edit, 1, 1)
+        root.addLayout(form)
+
+        hint = QLabel("满足以下全部条件的命令会进入此智能视图（AND 关系）")
+        hint.setObjectName("muted")
+        root.addWidget(hint)
+
+        self.cond_layout = QVBoxLayout()
+        root.addLayout(self.cond_layout)
+        add_btn = QPushButton("＋ 添加条件")
+        add_btn.setProperty("role", "pill")
+        add_btn.setCursor(Qt.PointingHandCursor)
+        add_btn.clicked.connect(lambda: self._add_row())
+        root.addWidget(add_btn, 0, Qt.AlignLeft)
+
+        # 解析已有 expr（a=b&c=d，值里的 & 以 \& 转义）回填
+        rows = self._parse_expr(expr)
+        for key, value in (rows or [("tag", "")]):
+            self._add_row(key, value)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        ok = QPushButton("保存")
+        ok.setProperty("role", "primary")
+        ok.clicked.connect(self.accept)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        for btn in (ok, cancel):
+            btn.setCursor(Qt.PointingHandCursor)
+            buttons.addWidget(btn)
+        root.addLayout(buttons)
+
+    @classmethod
+    def _parse_expr(cls, expr):
+        rows = []
+        if not isinstance(expr, str) or not expr.strip():
+            return rows
+        valid = {key for key, _kind, _t, _tip in cls.FIELDS}
+        for clause in split_smart_clauses(expr):
+            pair = parse_smart_clause(clause)
+            if pair is None:
+                continue
+            key, value = pair
+            if key in valid or key in ("tags",):
+                rows.append(("tags" if key == "tags" else key, value))
+        return rows
+
+    def _add_row(self, key="tag", value=""):
+        row = QHBoxLayout()
+        combo = QComboBox()
+        for expr_key, label, _kind, _tip in self.FIELDS:
+            combo.addItem(label, expr_key)
+        idx = combo.findData(key)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+        value_edit = QLineEdit(value)
+        bool_combo = QComboBox()
+        bool_combo.addItems(["是", "否"])
+        bool_combo.setCurrentIndex(0 if str(value).lower() in ("yes", "true", "1") else 1)
+        remove = QPushButton("移除")
+        remove.setProperty("role", "link")
+        remove.setCursor(Qt.PointingHandCursor)
+        row.addWidget(combo, 1)
+        row.addWidget(value_edit, 2)
+        row.addWidget(bool_combo, 1)
+        row.addWidget(remove)
+        self.cond_layout.addLayout(row)
+
+        def sync():
+            kind = next((t for k, _l, t, _p in self.FIELDS if k == combo.currentData()), "text")
+            is_bool = kind == "bool"
+            value_edit.setVisible(not is_bool)
+            bool_combo.setVisible(is_bool)
+
+        combo.currentIndexChanged.connect(sync)
+        remove.clicked.connect(lambda: self._remove_row(row))
+        self._rows = getattr(self, "_rows", [])
+        self._rows.append((row, combo, value_edit, bool_combo))
+        sync()
+
+    def _remove_row(self, row):
+        for item in (self._rows or [])[:]:
+            if item[0] is row:
+                self._rows.remove(item)
+                break
+        while row.count():
+            it = row.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+
+    @property
+    def value(self):
+        """返回 (name, expr, note)。"""
+        name = self.name_edit.text().strip()
+        clauses = []
+        for row, combo, value_edit, bool_combo in (self._rows or []):
+            key = combo.currentData()
+            kind = next((t for k, _l, t, _p in self.FIELDS if k == key), "text")
+            value = ("yes" if bool_combo.currentIndex() == 0 else "no") if kind == "bool" else value_edit.text().strip()
+            if value:
+                clauses.append("%s=%s" % (key, encode_smart_value(value)))
+        return name, "&".join(clauses), self.note_edit.toPlainText().strip()
 
 
 class HostEditDialog(QDialog):

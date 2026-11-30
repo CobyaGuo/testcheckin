@@ -18,14 +18,17 @@ def _fmt_bytes(n):
 
 
 class ProgressDialog(QDialog):
+    THROTTLE_SECONDS = 0.05      # 每块都刷 UI 会让大文件复制掉帧；按时间节流
+
     def __init__(self, parent, task, title="文件操作"):
         super().__init__(parent)
         self.task = task
         self.total = 0
         self._t0 = time.time()
         self._done = 0
+        self._last_paint = 0.0
         self.setWindowTitle(title)
-        self.setModal(True)
+        self.setModal(False)   # 后台任务期间仍可操作面板；需要模态的调用方自行 setModal(True)
         self.setMinimumWidth(460)
 
         self.lb_title = QLabel(title + "…")
@@ -56,8 +59,18 @@ class ProgressDialog(QDialog):
         self.total = total
 
     def set_progress(self, done, total):
+        """每块字节都回调，这里节流刷 UI；内部计数始终更新，收尾强制补画。"""
         self._done = done
         self.total = total
+        final = bool(total) and done >= total
+        now = time.monotonic()
+        if not final and 0 < now - self._last_paint < self.THROTTLE_SECONDS:
+            return
+        self._last_paint = now
+        self._paint_progress()
+
+    def _paint_progress(self):
+        done, total = self._done, self.total
         pct = int(done * 100 / total) if total else 100
         self.bar.setValue(pct)
         elapsed = max(time.time() - self._t0, 0.001)
@@ -100,7 +113,17 @@ class ProgressDialog(QDialog):
         reply_cb(box.clickedButton() is retry)
 
     def on_finished(self, had_error):
+        self._paint_progress()      # 补画节流窗口内被跳过的最后一块
         self.accept()
+
+    def closeEvent(self, event):
+        """标题栏 X 与「取消」/Esc 等价：只发取消，不提前关闭对话框。
+
+        直接 accept() 会让进度框消失而后台任务继续跑；移动目录时用户会以为
+        已终止，实际复制成功后仍在删源。这里等任务自己走到 on_finished。
+        """
+        self._cancel()
+        event.ignore()
 
     def _cancel(self):
         self.task.cancelled.set()

@@ -1,5 +1,19 @@
 # -*- coding: utf-8 -*-
 """SSHMap：配置读写与标签/收藏集/智能视图数据层（逐字段容错 + 原子写）。"""
+import hashlib
+import json
+import re
+
+try:
+    from ..common.atomic import atomic_write_json
+    from ..common.fields import (
+        MISSING, as_bool, as_int, as_str, dedupe_id, read_json_file, str_list,
+    )
+except ImportError:
+    from common.atomic import atomic_write_json
+    from common.fields import (
+        MISSING, as_bool, as_int, as_str, dedupe_id, read_json_file, str_list,
+    )
 from .common import *
 
 # ---------------------------------------------------------------------------
@@ -7,9 +21,11 @@ from .common import *
 # ---------------------------------------------------------------------------
 def default_hosts():
     return [
-        {"id": "h1", "name": "in-test-01", "user": "qa", "host": "10.2.1.11", "port": 22,
-         "identityFile": "", "tags": ["测试"], "env": "测试", "note": "印度测试机"},
-        {"id": "h2", "name": "us-jumpbox", "user": "ops", "host": "10.3.0.5", "port": 22,
+        {"id": "h1", "name": "example-test-host", "user": "user",
+         "host": "test.example.invalid", "port": 22,
+         "identityFile": "", "tags": ["测试"], "env": "测试", "note": ""},
+        {"id": "h2", "name": "example-jumpbox", "user": "example",
+         "host": "jumpbox.example.invalid", "port": 22,
          "identityFile": "", "tags": ["跳板"], "env": "跳板", "note": ""},
     ]
 
@@ -26,25 +42,15 @@ def default_commands():
 
 
 def _text(value, default=""):
-    return value if isinstance(value, str) else default
+    return as_str(value, default)
 
 
 def _tags(value, where, warnings):
-    if not isinstance(value, list):
-        warnings.append("%s.tags 无效→[]" % where)
-        return []
-    good = [t.strip() for t in value if isinstance(t, str) and t.strip()]
-    if len(good) != len(value):
-        warnings.append("%s.tags 含无效项→已过滤" % where)
-    return list(dict.fromkeys(good))
+    return str_list(value, where, warnings)
 
 
 def _bool(value, default=False):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.strip().lower() in ("true", "1", "yes"):
-        return True
-    return default
+    return as_bool(value, default, allow_strings=True)
 
 
 def _env_of(item, tags, name, where, warnings):
@@ -85,17 +91,7 @@ def _ids(items, prefix, where, warnings):
         if not isinstance(item, dict):
             warnings.append("%s 不是对象→已忽略" % name)
             continue
-        cid = item.get("id")
-        if not isinstance(cid, str) or not cid.strip():
-            cid = "%s%02d" % (prefix, i + 1)
-            warnings.append("%s.id 缺失→%s" % (name, cid))
-        if cid in used:
-            n = 2
-            while "%s_%d" % (cid, n) in used:
-                n += 1
-            warnings.append("%s.id 重复→%s_%d" % (name, cid, n))
-            cid = "%s_%d" % (cid, n)
-        used.add(cid)
+        cid = dedupe_id(item.get("id"), used, prefix, i, name, warnings)
         result.append((cid, item, name))
     return result
 
@@ -103,12 +99,11 @@ def _ids(items, prefix, where, warnings):
 def _read_json(path, defaults, key):
     """返回 (条目列表, warnings)；文件不存在时由 ensure_configs 预置。"""
     warnings = []
-    if not path.exists():
+    raw, err = read_json_file(path)
+    if raw is MISSING:
         return [dict(x) for x in defaults], warnings
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return [dict(x) for x in defaults], ["%s 解析失败：%s（已回退预置）" % (path.name, exc)]
+    if err is not None:
+        return [dict(x) for x in defaults], ["%s 解析失败：%s（已回退预置）" % (path.name, err)]
     if not isinstance(raw, dict):
         return [dict(x) for x in defaults], ["%s 根节点不是对象（已回退预置）" % path.name]
     if not isinstance(raw.get("version", 1), int) or isinstance(raw.get("version"), bool):
@@ -129,14 +124,9 @@ def load_hosts():
             warnings.append("%s.name 无效→未命名主机" % where)
         user = _text(item.get("user")).strip() or "root"
         host = _text(item.get("host")).strip() or "127.0.0.1"
-        port = item.get("port", 22)
-        try:
-            if isinstance(port, bool):
-                raise ValueError
-            port = int(port)
-            if not 1 <= port <= 65535:
-                raise ValueError
-        except (TypeError, ValueError):
+        port_raw = item.get("port", 22)
+        port = as_int(port_raw, None, low=1, high=65535)
+        if port is None:
             warnings.append("%s.port 无效→22" % where)
             port = 22
         tags = _tags(item.get("tags"), where, warnings)
@@ -184,12 +174,11 @@ def load_settings():
     """逐字段容错；损坏文件不阻断启动，返回 (settings, warnings)。"""
     warnings = []
     out = default_settings()
-    if not SETTINGS_PATH.exists():
+    raw, err = read_json_file(SETTINGS_PATH)
+    if raw is MISSING:
         return out, warnings
-    try:
-        raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return out, ["%s 解析失败：%s（已回退空设置）" % (SETTINGS_PATH.name, exc)]
+    if err is not None:
+        return out, ["%s 解析失败：%s（已回退空设置）" % (SETTINGS_PATH.name, err)]
     if not isinstance(raw, dict):
         return out, ["%s 根节点不是对象（已回退空设置）" % SETTINGS_PATH.name]
     for key, typ in (("ui", dict), ("tag_defs", dict), ("usage", dict),
@@ -327,9 +316,49 @@ def set_member_ids(sets, sid, seen=None):
     return out
 
 
+def encode_smart_value(value):
+    """转义值里的 \\ 与 &，保证拼出的 `a=b&c=d` 不会被拆成额外条件。"""
+    return str(value).replace("\\", "\\\\").replace("&", "\\&")
+
+
+def decode_smart_value(value):
+    """与 encode_smart_value 配对的反转义；未知转义原样保留。"""
+    return re.sub(r"\\(.)", lambda m: m.group(1), str(value))
+
+
+def split_smart_clauses(expr):
+    """按「未被转义的 &」拆分表达式；偶数个反斜杠后的 & 才是分隔符。"""
+    if not isinstance(expr, str) or not expr.strip():
+        return []
+    clauses, buf, escaped = [], [], False
+    for ch in expr:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            buf.append(ch)
+            escaped = True
+        elif ch == "&":
+            clauses.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    clauses.append("".join(buf).strip())
+    return [c for c in clauses if c]
+
+
+def parse_smart_clause(clause):
+    """解析单条 `key=value`；返回值已经反转义，非法片段返回 None。"""
+    if "=" not in clause:
+        return None
+    key, value = clause.split("=", 1)
+    return key.strip(), decode_smart_value(value.strip())
+
+
 def smart_match(cmd, expr):
     """智能视图条件：极简声明式表达式，如 env=生产 / tag=日志 / risk=yes /
-    starred=yes / readonly=yes / text=关键字。多条件用 & 连接（AND）。"""
+    starred=yes / readonly=yes / text=关键字。多条件用 & 连接（AND），
+    值中的 & / \\ 由 encode_smart_value 转义后仍可精确匹配。"""
     if not isinstance(expr, str) or not expr.strip():
         return False
     body = cmd.get("body", "") or ""
@@ -337,12 +366,11 @@ def smart_match(cmd, expr):
     note = cmd.get("note", "") or ""
     envs = cmd.get("envs", []) or []
     tags = cmd.get("tags", []) or []
-    for clause in expr.split("&"):
-        clause = clause.strip()
-        if not clause or "=" not in clause:
+    for clause in split_smart_clauses(expr):
+        pair = parse_smart_clause(clause)
+        if pair is None:
             return False
-        key, value = (x.strip() for x in clause.split("=", 1))
-        value = value.strip()
+        key, value = pair
         if key in ("tag", "tags"):
             if not any(tag_prefix_match(t, value) for t in tags):
                 return False
@@ -366,12 +394,47 @@ def smart_match(cmd, expr):
     return True
 
 
+def content_digest(value):
+    """稳定内容摘要：同内容同摘要，原地改任一字段立即不同。
+
+    旧指纹只含 id / 长度，原地 update 后缓存仍命中，搜索与派生索引会陈旧。
+    这里按键排序后 JSON 序列化再哈希，嵌套 list/dict（tags/envs/sets 等）
+    同样可比，字段顺序变化不产生假失效。
+    """
+    try:
+        text = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        text = repr(value)
+    return hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=12).hexdigest()
+
+
+_COMMAND_FP_FIELDS = ("id", "alias", "body", "tags", "note", "starred", "readonly", "envs")
+_HOST_FP_FIELDS = ("id", "name", "tags", "env", "note")
+
+
 def command_fingerprint(commands, settings):
-    """命令/设置指纹：用于缓存派生索引与可见列表，避免逐字搜索时重复构建。"""
-    return (id(commands), len(commands),
-            tuple(c.get("id", "") for c in commands),
-            len(settings.get("usage", {})),
-            len(settings.get("recent_ids", [])))
+    """命令/设置内容指纹：影响展示与筛选的任一字段变化都会变（含原地编辑）。"""
+    rows = [{k: c.get(k) for k in _COMMAND_FP_FIELDS} if isinstance(c, dict) else c
+            for c in commands]
+    if not isinstance(settings, dict):
+        settings = {}
+    return (
+        content_digest(rows),
+        content_digest(settings.get("usage", {})),
+        content_digest(settings.get("recent_ids", [])),
+        content_digest(settings.get("sets", [])),
+        content_digest(settings.get("smarts", [])),
+    )
+
+
+def tag_stats_fingerprint(hosts, commands, settings):
+    """标签统计指纹：主机/命令的标签与标签描述原地变化也必须失效。"""
+    hrows = [{k: h.get(k) for k in _HOST_FP_FIELDS} if isinstance(h, dict) else h
+             for h in hosts]
+    crows = [{k: c.get(k) for k in ("id", "tags", "note")} if isinstance(c, dict) else c
+             for c in commands]
+    defs = settings.get("tag_defs", {}) if isinstance(settings, dict) else {}
+    return (content_digest(hrows), content_digest(crows), content_digest(defs))
 
 
 def unique_setting_id(items, prefix):
@@ -384,25 +447,7 @@ def unique_setting_id(items, prefix):
 
 def save_json(path, data):
     """原子写：同目录临时文件 → fsync → os.replace，返回 None 表示成功。"""
-    tmp = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        import tempfile
-        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-        return None
-    except Exception as exc:
-        if tmp:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        return str(exc)
+    return atomic_write_json(path, data)
 
 
 def ensure_configs():

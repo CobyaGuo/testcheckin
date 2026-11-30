@@ -6,33 +6,45 @@ import json
 import os
 import shutil
 import sys
-import tempfile
-import threading
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import (QByteArray, QEvent, QProcess, QProcessEnvironment, QRect,
-                            QRegularExpression, QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QKeySequence,
-                           QPainter, QPainterPath, QPen, QShortcut)
+from PySide6.QtCore import (QByteArray, QProcess, QProcessEnvironment,
+                            QSize, Qt, QTimer)
+from PySide6.QtGui import (QColor, QKeySequence, QShortcut)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFrame,
-    QGraphicsDropShadowEffect, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog,
-    QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter,
-    QStackedWidget, QStatusBar, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QGridLayout, QHBoxLayout, QInputDialog,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QPlainTextEdit, QPushButton, QScrollArea, QSplitter,
+    QStackedWidget, QStatusBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .common import *  # noqa: F403 - 常量/路径/日志集中管理
-from .config import (default_commands, load_config, save_config, migrate_config,
-                     unique_id, fmt_elapsed)
-from .runner import (python_exe, prepare_script, OutputDecoder)
-from .icons import nav_icon, make_app_icon, type_icon
-from .widgets import (CommandCard, MidEntry, TagPill, RunRecord, TimeoutSpinBox,
+try:
+    from ..common.atomic import atomic_write_json
+except ImportError:                       # 顶层 commandmap 导入路径
+    from common.atomic import atomic_write_json
+try:
+    from ..common.targets import open_target
+except ImportError:                       # 顶层 commandmap 导入路径
+    from common.targets import open_target
+from .config import (load_config, save_config, migrate_config,
+                     unique_id, fmt_elapsed, export_bundle, validate_import_bundle,
+                     merge_import_bundle, clean_smart_rule)
+from .runner import (python_exe, prepare_script, OutputDecoder, RUNNER_FLAG)
+from .icons import nav_icon, make_app_icon, type_icon, section_icon  # noqa: F401 - nav_icon 兼容旧测试符号
+from .widgets import (MidEntry, RunRecord,
                       CodeHighlighter, refresh_style, clear_layout, add_shadow,
-                      system_font, _fmt)
+                      system_font, _type_label)
 from .dialogs import TagStatsDialog, CommandDialog, NameDescDialog
-from .theme import QSS
+from .theme import QSS, LIGHT_QSS, apply_theme
+try:
+    from ..common.access import (BASE_SHORTCUTS, HelpDialog, clamp_font_scale,
+                                 install_base_shortcuts)
+except ImportError:                       # 顶层 commandmap 导入路径
+    from common.access import (BASE_SHORTCUTS, HelpDialog, clamp_font_scale,
+                               install_base_shortcuts)
 
 class RunState:
     def __init__(self, cmd, record, parent):
@@ -44,7 +56,15 @@ class RunState:
         self.stop_reason = None              # interrupted / timeout
         self.total_bytes = 0
         self.truncated = False
-        self.decoder = OutputDecoder()
+        # stdout/stderr 各持一个解码器：否则一条流的半截多字节会被另一条流的
+        # 字节拼成假字符（串台），错色且日志错标 [err]。_pending 仍逐流保留。
+        self.decoders = {False: OutputDecoder(), True: OutputDecoder()}
+        self.decoder = self.decoders[False]   # 旧入口的只读兼容别名
+        # UI 1MB 截断预览专用解码器（与日志解码器解耦）：逐块同步 pending，
+        # 截断时只消费前缀，跨块多字节的引导字节已在它自己的 pending 里，
+        # 不会因 room 切在字符中间而显示替换符。按流分开，避免 stdout/stderr 串台。
+        self.ui_decoders = {False: OutputDecoder(), True: OutputDecoder()}
+        self.ui_decoder = self.ui_decoders[False]   # 旧入口的只读兼容别名
         self.log_buffers = {False: "", True: ""}   # 日志也按行切分，收尾时补齐末行
         self.using_runner = False
         self.timeout_timer = None
@@ -53,13 +73,22 @@ class RunState:
 
 
 # ---------------------------------------------------------------------------
-def _unbuffered_env():
-    """QProcess 环境副本 + PYTHONUNBUFFERED=1：子进程 stdout 不做块缓冲，print 一行实时一行。"""
+def _unbuffered_env(overrides=None):
+    """QProcess 环境副本 + PYTHONUNBUFFERED=1，再叠加命令级 env 覆盖。
+
+    覆盖是「命令自带」的，显式值优先于默认 PYTHONUNBUFFERED=1；这样 PowerShell
+    之类的类型进来时也能按命令注入专用环境变量（如 PSModulePath、NO_COLOR）。
+    """
     env = QProcessEnvironment.systemEnvironment()
     env.insert("PYTHONUNBUFFERED", "1")
+    for key, value in (overrides or {}).items():
+        env.insert(key, value)
     return env
 
 class CommandPanel(QMainWindow):
+    # 帮助对话框展示的产品专属快捷键（与 _build_ui / _shortcuts 中实际注册项一致）
+    EXTRA_SHORTCUTS = (("Esc", "清空搜索"),)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("CommandMap — 命令地图")
@@ -74,6 +103,13 @@ class CommandPanel(QMainWindow):
         self.warn_btn.clicked.connect(self._show_config_warnings)
         self.warn_btn.hide()
         self.status_bar.addPermanentWidget(self.warn_btn)
+        # 互斥命令占用态常驻徽标：运行中右栏只留「■ 中断」一个动作按钮，
+        # 「已有实例」放状态栏，避免禁用「▶ 运行」并显造成语义歧义（C-08）。
+        self.running_badge = QLabel("")
+        self.running_badge.setProperty("role", "metaStatus")
+        self.running_badge.setToolTip("")
+        self.running_badge.setVisible(False)
+        self.status_bar.addPermanentWidget(self.running_badge)
 
         migration_note = migrate_config()
         self.commands, warnings, settings, self.usage = load_config(CONFIG_PATH)
@@ -85,6 +121,9 @@ class CommandPanel(QMainWindow):
         # 界面布局存档（几何/最大化/三栏尺寸）与标签描述；旧配置缺省即空，不污染用户数据
         saved_ui = settings.get("ui")
         self.ui_layout = dict(saved_ui) if isinstance(saved_ui, dict) else {}
+        self.ui_theme = self.ui_layout.get("theme", "dark") if (
+            self.ui_layout.get("theme") in ("dark", "light")) else "dark"
+        self.ui_font_scale = clamp_font_scale(self.ui_layout.get("fontScale", 0))
         saved_defs = settings.get("tag_defs")
         self.tag_defs = saved_defs if isinstance(saved_defs, dict) else {}
         saved_nav = settings.get("nav") if isinstance(settings.get("nav"), dict) else {}
@@ -93,18 +132,26 @@ class CommandPanel(QMainWindow):
         self.search_field = "all"
         self.local_search = False
         self.all_cards = []         # 当前列表里的全部卡片（含虚拟分组，可能重复引用同一命令）
+        self._card_pool = {}        # cmd_id -> MidEntry：刷新中栏时复用，避免逐键全量重建
+        self._lazy_rows = set()     # 惰性挂载的行：列表里先显示纯文本，点中后换真实卡片
+        self._lazy_cutoff = -1      # <0 表示全部真实挂载；否则超过该序号的行惰性挂载
         self.active_by_id = {}      # cmd_id -> set(RunState)，同一命令允许多实例（允许模式）
         self.records = []           # 最新在前
         self.record_seq = 0
         self.last_result = {}
         self.selected_id = None
         # 恢复上次导航状态：展开过的树节点、当前节点、当前显示的命令
-        had_saved_nav = isinstance(self.nav.get("filter"), dict)
         saved_filter = self.nav.get("filter")
-        if isinstance(saved_filter, dict) and saved_filter.get("kind") in NAV_KINDS:
+        had_saved_nav = self._nav_filter_valid(saved_filter)
+        if had_saved_nav:
             self.nav_filter = {"kind": saved_filter["kind"],
                                "key": saved_filter.get("key"),
                                "path": saved_filter.get("path", "")}
+            sid = saved_filter.get("sid")
+            if isinstance(sid, str) and sid:
+                self.nav_filter["sid"] = sid
+        elif "filter" in self.nav:
+            self.nav.pop("filter", None)   # 非法存档只在内存里丢弃，不写回用户文件
         # 旧配置把分区标题存成 kind=all/key=None；按 path 补回分区 id，
         # 否则重启后中栏又会退回全库（与左侧显示的分区计数不符）。
         if (self.nav_filter.get("kind") in (None, "all")
@@ -117,11 +164,22 @@ class CommandPanel(QMainWindow):
             self.selected_id = saved_selected
         self.active_tag = None
         self.search_text = ""
-        self.item_ids = {}
         self.tag_expanded = False   # 标签区展开/收起（仅影响显示高度，不改变筛选）
         self._tag_entries = []      # 标签 pill 的纯数据，供宽度变化时重排
+        self._scope_chips = []      # 范围 chip 对象池：键入/缩放只更新状态与网格，不销毁重建
+        self._scope_chip_keys = ()  # 当前 chip 对应的字段序列，字段集合变化时才重建
+        self._scope_chip_cols = None
+        # 导航/选中态防抖落盘：大配置点一次树原本要全量序列化 + fsync 约 0.68s。
+        self._nav_save_timer = QTimer(self)
+        self._nav_save_timer.setSingleShot(True)
+        self._nav_save_timer.setInterval(1000)
+        self._nav_save_timer.timeout.connect(self._persist)
 
         self._build_ui()
+        self._build_access_menu()
+        self._install_base_shortcuts()
+        # 主题 QSS 只在 main() 启动路径应用一次：测试/嵌入方直接构造窗口时
+        # 不额外挂全局样式（保持原有构造开销与 QSS 唯一设置点约定）。
         self._restore_window_layout()
         self._refresh_all()
         # 首次启动（无导航存档）自动展示第一条命令，右栏始终是一份完整视图；
@@ -151,6 +209,77 @@ class CommandPanel(QMainWindow):
 
     def _status(self, text, ms=4000):
         self.status_bar.showMessage(text, ms)
+
+    # ---------------- 产品内帮助 / 可访问性 ----------------
+    def _build_access_menu(self):
+        """三产品一致的「视图（字体/主题）」与「帮助 / 关于」入口。"""
+        mb = self.menuBar()
+        view = mb.addMenu("视图")
+        font_menu = view.addMenu("字体缩放")
+        font_menu.addAction("放大\tCtrl+=", self.zoom_in)
+        font_menu.addAction("缩小\tCtrl+-", self.zoom_out)
+        font_menu.addAction("恢复默认\tCtrl+0", self.reset_zoom)
+        theme_menu = view.addMenu("主题")
+        theme_menu.addAction("深色", lambda: self.set_theme("dark"))
+        theme_menu.addAction("浅色（米灰）", lambda: self.set_theme("light"))
+        help_menu = mb.addMenu("帮助")
+        help_menu.addAction("帮助 / 关于（F1）", self.show_help)
+        help_menu.addAction("快速上手（三个技巧）", self.show_onboarding)
+        help_menu.addAction("关于 CommandMap", self.show_about)
+
+    def _install_base_shortcuts(self):
+        install_base_shortcuts(self, {
+            "F1": self.show_help,
+            "Ctrl+F": self._focus_search,
+            "Ctrl+=": self.zoom_in,
+            "Ctrl+-": self.zoom_out,
+            "Ctrl+0": self.reset_zoom,
+        })
+
+    def show_help(self):
+        dialog = HelpDialog(self, "CommandMap", self.EXTRA_SHORTCUTS)
+        dialog.exec()
+
+    def show_onboarding(self):
+        """随时可重看的三技巧提示（与 FileMap 帮助菜单结构对齐）。"""
+        QMessageBox.information(
+            self, "CommandMap — 快速上手",
+            "① 建命令：左侧「新建命令 / 新建链接」，中栏双击执行命令；"
+            "右侧看完整命令体、标签与运行记录。\n\n"
+            "② 搜索：Ctrl+F 聚焦过滤框，左侧 chip 限定搜索字段；"
+            "勾选「仅在当前集合内搜索」可叠加左树范围。\n\n"
+            "③ 智能文件夹：按字段 / 操作符 / 值保存条件，自动收拢命中命令；"
+            "字段切换时操作符会按 SMART_FIELDS 自动收窄。")
+
+    def show_about(self):
+        self.show_help()
+
+    def set_theme(self, name):
+        if name not in ("dark", "light"):
+            return
+        self.ui_theme = name
+        self._persist_access_state()
+        apply_theme(QApplication.instance(), name, self.ui_font_scale)
+
+    def zoom_in(self):
+        self._set_font_scale(self.ui_font_scale + 1)
+
+    def zoom_out(self):
+        self._set_font_scale(self.ui_font_scale - 1)
+
+    def reset_zoom(self):
+        self._set_font_scale(0)
+
+    def _set_font_scale(self, value):
+        self.ui_font_scale = clamp_font_scale(value)
+        self._persist_access_state()
+        apply_theme(QApplication.instance(), self.ui_theme, self.ui_font_scale)
+        self._status("界面字体档位：%+d" % self.ui_font_scale)
+
+    def _persist_access_state(self):
+        self.ui_layout["theme"] = self.ui_theme
+        self.ui_layout["fontScale"] = self.ui_font_scale
+        self._persist()
 
     # ---------------- 执行日志 ----------------
     @staticmethod
@@ -209,6 +338,19 @@ class CommandPanel(QMainWindow):
 
     # ---------------- 界面布局持久化：窗口几何 / 最大化 / 三栏尺寸 ----------------
     @staticmethod
+    def _nav_filter_valid(value):
+        """导航 filter 的二次防线：配置层漏过的非法 key/path 也绝不解包。"""
+        if not isinstance(value, dict) or value.get("kind") not in NAV_KINDS:
+            return False
+        key = value.get("key")
+        if key is not None and not isinstance(key, str):
+            return False
+        path = value.get("path", "")
+        if path is not None and not isinstance(path, str):
+            return False
+        return True
+
+    @staticmethod
     def _decode_qba(text):
         """配置里存 base64 文本 → QByteArray；空串/损坏按空处理，绝不影响启动。"""
         try:
@@ -238,12 +380,6 @@ class CommandPanel(QMainWindow):
         # 最小化状态不主动恢复（否则启动后窗口不可见），仅按正常几何显示。
         if self.ui_layout.get("maximized") is True:
             self.showMaximized()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        # showNormal/showMaximized 之后 splitter 才有真实可用宽度；此时按存档
-        # 比例重建三栏，避免隐藏窗口期的错误分配被固定下来。
-        self._apply_pending_ratio()
 
     def _pending_ratio_valid(self):
         r = getattr(self, "_pending_ratio", None)
@@ -275,7 +411,30 @@ class CommandPanel(QMainWindow):
         self.settings["ui"] = self.ui_layout
 
     def closeEvent(self, event):
-        """正常退出时保存布局，避免只改窗口/拖拽分隔条造成的状态丢失。"""
+        """退出前先回收运行中的子进程，再保存布局，避免留下孤儿进程。"""
+        # _stop → finished 信号会在 waitForFinished 的嵌套事件循环里把 state
+        # 从 active_by_id 移除，所以先取快照，不能边遍历边改。
+        states = [state for group in list(self.active_by_id.values())
+                  for state in list(group)]
+        for state in states:
+            self._stop(state, "interrupted")
+        for state in states:
+            proc = getattr(state, "proc", None)
+            if state.done or proc is None:
+                continue
+            try:
+                if proc.state() != QProcess.NotRunning:
+                    if not proc.waitForFinished(2000):
+                        proc.kill()
+                        proc.waitForFinished(1000)
+            except RuntimeError:
+                pass
+            if not state.done:
+                # 极端情况下 finished 信号没送达到：仍要清计时器/卡片/日志收尾。
+                self._finish(state, "warn", "已中断", fmt_elapsed(state.record.elapsed()))
+        timer = getattr(self, "_nav_save_timer", None)
+        if timer is not None:
+            timer.stop()               # 退出时统一落盘，不重复触发防抖写
         self._store_layout()
         self._persist()
         super().closeEvent(event)
@@ -316,8 +475,7 @@ class CommandPanel(QMainWindow):
         self._search_timer.setInterval(60)     # 数万条时避免每次键入都全量刷新
         self._search_timer.timeout.connect(self._on_search)
         self.search.textChanged.connect(self._on_search_changed)
-        self.find_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
-        self.find_shortcut.activated.connect(self._focus_search)
+        # Ctrl+F 与 F1/Ctrl+=/-/0 由 _install_base_shortcuts 统一注册
         self.clear_shortcut = QShortcut(QKeySequence("Esc"), self)
         self.clear_shortcut.activated.connect(self._clear_search)
         side_layout.addWidget(self.search)
@@ -380,7 +538,7 @@ class CommandPanel(QMainWindow):
         # 因此与「新建命令」并列放在左栏底部，避免误读为当前命令的统计。
         side_actions = QVBoxLayout()
         side_actions.setSpacing(6)
-        self.stats_btn = QPushButton("📊 总览统计")
+        self.stats_btn = QPushButton("总览统计")
         self.stats_btn.setProperty("role", "ghost")
         self.stats_btn.setCursor(Qt.PointingHandCursor)
         self.stats_btn.setToolTip(
@@ -393,6 +551,23 @@ class CommandPanel(QMainWindow):
         new_btn.setCursor(Qt.PointingHandCursor)
         new_btn.clicked.connect(lambda: self.open_edit_dialog(None))
         side_actions.addWidget(new_btn, 1)
+        # 配置快照导入/导出：必须上下排列；并排两个按钮会撑宽侧栏最小宽度，
+        # 导致 splitter 按比例恢复失效（与"总览统计/新建命令"同一约束）。
+        io_row = QVBoxLayout()
+        io_row.setSpacing(6)
+        export_btn = QPushButton("导出配置")
+        export_btn.setProperty("role", "ghost")
+        export_btn.setCursor(Qt.PointingHandCursor)
+        export_btn.setToolTip("把命令 / 收藏集 / 智能条件 / 标签描述导出为 JSON 快照")
+        export_btn.clicked.connect(self._export_config)
+        import_btn = QPushButton("导入配置")
+        import_btn.setProperty("role", "ghost")
+        import_btn.setCursor(Qt.PointingHandCursor)
+        import_btn.setToolTip("从 JSON 快照导入，可选合并(merge)或替换(replace)")
+        import_btn.clicked.connect(self._import_config)
+        io_row.addWidget(export_btn)
+        io_row.addWidget(import_btn)
+        side_actions.addLayout(io_row)
         side_layout.addLayout(side_actions)
         splitter.addWidget(sidebar)
 
@@ -407,7 +582,7 @@ class CommandPanel(QMainWindow):
         mh = QVBoxLayout(mid_head)
         mh.setContentsMargins(12, 10, 12, 9)
         mh.setSpacing(3)
-        self.mid_title = QLabel("📋 全部命令")
+        self.mid_title = QLabel("全部命令")
         self.mid_title.setObjectName("midTitle")
         self.mid_count = QLabel("—")
         self.mid_count.setProperty("role", "tag")
@@ -425,6 +600,7 @@ class CommandPanel(QMainWindow):
         self.cmd_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.cmd_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.cmd_list.itemPressed.connect(self._on_item_pressed)
+        self.cmd_list.itemDoubleClicked.connect(self._on_item_double_clicked)
         mid_layout.addWidget(self.cmd_list, 1)
         splitter.addWidget(midcol)
 
@@ -529,7 +705,7 @@ class CommandPanel(QMainWindow):
         self.note_label.setVisible(False)
         dc.addWidget(self.note_label)
         self.code_view = QPlainTextEdit()
-        self.code_view.setObjectName("code")
+        self.code_view.setObjectName("codePreview")
         self.code_view.setReadOnly(True)
         self.code_view.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self._code_hl = CodeHighlighter("shell", self.code_view.document())
@@ -588,6 +764,21 @@ class CommandPanel(QMainWindow):
         parts = [p.strip() for p in str(name or "").split("/") if p.strip()]
         return ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
 
+    @staticmethod
+    def _tag_is_or_child(tag, name):
+        """标签自身或其任意层级子标签（运维/日志 命中 运维/日志/系统）。"""
+        return tag == name or (isinstance(tag, str)
+                               and tag.startswith("%s/" % name))
+
+    @classmethod
+    def _retag_name(cls, tag, old, new):
+        """层级标签改名：精确命中改本名，子标签换前缀，无关标签原样返回。"""
+        if tag == old:
+            return new
+        if isinstance(tag, str) and tag.startswith("%s/" % old):
+            return new + tag[len(old):]
+        return tag
+
     def _all_tags(self):
         """标签名字池 = 已定义（含未使用）+ 命令实际用到 + 已用标签的父层级。"""
         tags = set()
@@ -598,13 +789,28 @@ class CommandPanel(QMainWindow):
                 tags.update(self._tag_chain(tag))
         return {tag for tag in tags if tag}
 
+    def _tag_counts(self):
+        """标签 → 命令数，单遍聚合且按层级前缀展开（运维/日志 同时计入 运维）。
+
+        旧树构建对每个标签都全表扫描命令，O(命令数×标签数) 且与层级深度相乘；
+        这里和统计弹层共用一次遍历，命令数线性增长。
+        """
+        counts = {}
+        for cmd in self.commands:
+            # 同一命令挂了父子两个标签时，父标签只能计一次（与旧树里
+            # any(_tag_is_or_child(...)) 的口径一致，不能重复累加）。
+            names = set()
+            for tag in cmd.get("tags", ()) or ():
+                names.update(name for name in self._tag_chain(tag) if name)
+            for name in names:
+                counts[name] = counts.get(name, 0) + 1
+        return counts
+
     def _tag_stats(self):
         """标签 → 命令数，按数量降序（同数按名称），供编辑弹层纯展示。"""
-        counts = {tag: 0 for tag in self._all_tags()}
-        for cmd in self.commands:
-            for tag in cmd.get("tags", ()):
-                for name in self._tag_chain(tag):
-                    counts[name] = counts.get(name, 0) + 1
+        counts = self._tag_counts()
+        for tag in self._all_tags():
+            counts.setdefault(tag, 0)
         return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
 
     def _show_tag_stats(self):
@@ -689,6 +895,12 @@ class CommandPanel(QMainWindow):
         rules = [s for s in self.smarts if isinstance(s, dict) and s.get("name")]
         return rules or self._default_smarts()
 
+    def _smart_is_builtin(self, name):
+        """配置未定义有效智能文件夹时，派生出的三个条件只读，不能改也不能删。"""
+        configured = [s for s in self.smarts if isinstance(s, dict) and s.get("name")]
+        return (not configured and isinstance(name, str)
+                and name in {r.get("name") for r in self._default_smarts()})
+
     def _smart_match(self, cmd, rule):
         field, op, want = rule.get("field"), rule.get("op"), rule.get("value")
         if field == "count":
@@ -709,6 +921,12 @@ class CommandPanel(QMainWindow):
             except (TypeError, ValueError):
                 return False
         return False
+
+    @staticmethod
+    def _smart_clean(rule, where="智能文件夹"):
+        """保存/加载智能条件时统一校验字段与操作符，返回 (规则, 告警列表)。"""
+        warnings = []
+        return clean_smart_rule(rule, where, warnings), warnings
 
     def _smart_by_name(self, name):
         for rule in self._all_smarts():
@@ -743,38 +961,33 @@ class CommandPanel(QMainWindow):
         self._derived_sets_cache = (fp, derived)
         return derived
 
-    def _set_member_ids(self, name, seen=None):
-        """收藏集成员 = 显式 ids + 所有子集合成员（递归，带环保护）。
+    def _set_member_ids(self, node, seen=None):
+        """收藏集成员 = 显式 ids + 所有子集合成员（递归，按节点身份带环保护）。
 
-        子集合只在父节点的 children 里，_all_sets() 仅返回顶层，必须走
-        _nav_member_node 的递归查找，否则点父集合时子集合成员会被漏掉。
+        优先直接传配置节点对象：同名集合不会串到第一个同名节点。字符串入参
+        仅供旧调用兼容，走 _nav_member_node 的名字查找。
         """
+        if isinstance(node, str):
+            node = self._nav_member_node(node)
         seen = seen if seen is not None else set()
-        if name in seen:
+        if node is None or id(node) in seen:
             return []
-        seen.add(name)
-        node = self._nav_member_node(name)
-        if node is None:
-            return []
+        seen.add(id(node))
         ids = []
         for cid in (node.get("ids") or []):
             if cid not in ids:
                 ids.append(cid)
         for child in (node.get("children") or []):
             if isinstance(child, dict) and child.get("name"):
-                for cid in self._set_member_ids(child["name"], seen):
+                for cid in self._set_member_ids(child, seen):
                     if cid not in ids:
                         ids.append(cid)
         return ids
 
     @staticmethod
     def _is_link_command(cmd):
-        """链接入口：命令体是 URL / 本地路径的命令，不新增执行类型。"""
-        body = cmd.get("body", "").strip().lower()
-        return (body.startswith("http://") or body.startswith("https://")
-                or body.startswith("file://") or body.startswith("www.")
-                or (len(body) > 2 and body[1:3] == ":\\")
-                or body.startswith("\\\\"))
+        """兼容旧调用名；判定统一由 common.is_link_target 承担。"""
+        return is_link_target(cmd.get("body"))
 
     def _group_map(self):
         """命令 id → 所属收藏集名集合；一次建索引，搜索时按 id O(1) 查。
@@ -790,16 +1003,16 @@ class CommandPanel(QMainWindow):
 
         def walk(nodes, seen):
             for node in nodes:
-                if not isinstance(node, dict):
+                if not isinstance(node, dict) or not node.get("name"):
                     continue
-                name = node.get("name")
-                if not name or name in seen:
+                if id(node) in seen:
                     continue
-                for cid in self._set_member_ids(name):
-                    result.setdefault(cid, set()).add(name)
+                seen.add(id(node))
+                for cid in self._set_member_ids(node):
+                    result.setdefault(cid, set()).add(node["name"])
                 children = node.get("children")
                 if isinstance(children, list) and children:
-                    walk(children, seen | {name})
+                    walk(children, seen)
 
         walk(self._all_sets(), set())
         self._group_map_cache = (fp, result)
@@ -808,9 +1021,37 @@ class CommandPanel(QMainWindow):
     def _groups_of(self, cid):
         return sorted(self._group_map().get(cid, ()))
 
+    def _smart_hits(self):
+        """规则名 → 命中命令 id、命令 id → 命中规则名；按数据指纹失效缓存。
+
+        树构建 / 范围筛选 / 详情徽标原先各自做 N 条命令 × S 条规则的全表匹配，
+        标签或命令切细后每次编辑都要重排。这里一次遍历建双向索引，指纹覆盖
+        命令、规则与 usage（count 条件依赖运行次数）；_persist / _refresh_all
+        显式失效，外部原地改数据则由指纹自动失效。
+        """
+        rules = self._all_smarts()
+        fp = (
+            self._sets_fingerprint(),
+            tuple((r.get("name"), r.get("field"), r.get("op"), str(r.get("value")))
+                  for r in rules if isinstance(r, dict)),
+            tuple(sorted((cid, entry.get("count", 0)) for cid, entry in self.usage.items()
+                         if isinstance(entry, dict))),
+        )
+        cached = getattr(self, "_smart_hits_cache", None)
+        if cached is not None and cached[0] == fp:
+            return cached[1], cached[2]
+        by_rule, by_cmd = {}, {}
+        for rule in rules:
+            ids = [c["id"] for c in self.commands if self._smart_match(c, rule)]
+            by_rule[rule["name"]] = ids
+            for cid in ids:
+                by_cmd.setdefault(cid, []).append(rule["name"])
+        self._smart_hits_cache = (fp, by_rule, by_cmd)
+        return by_rule, by_cmd
+
     def _smarts_of(self, cmd):
-        return [r["name"] for r in self._all_smarts()
-                if isinstance(r, dict) and self._smart_match(cmd, r)]
+        _, by_cmd = self._smart_hits()
+        return by_cmd.get(cmd.get("id"), [])
 
     def _nav_scope_ids(self):
         """当前树范围允许的命令 id 集合；None 表示不限制（全部）。
@@ -820,17 +1061,22 @@ class CommandPanel(QMainWindow):
         供中栏和计数共用；空集合自然得到空集合，而不是回退到全库。
         """
         kind, key = self.nav_filter.get("kind"), self.nav_filter.get("key")
-        if kind == "cmd":
+        # 链接入口子节点与命令子节点同口径：point 到具体命令 id 时只放行该命令。
+        if kind in ("cmd", "link"):
             return {key} if key else set()
         if kind == "tag":
-            return {c["id"] for c in self.commands if key in c.get("tags", ())}
+            # 父标签必须命中所有子孙标签的命令，与 _tag_stats/_build_tree 同口径。
+            return {c["id"] for c in self.commands
+                    if isinstance(key, str) and any(
+                        self._tag_is_or_child(tag, key) for tag in c.get("tags", ()))}
         if kind == "set":
-            return set(self._set_member_ids(key)) if key else set()
+            node = self._nav_set_node_by_token(self.nav_filter.get("sid"))
+            if node is None and isinstance(key, str):
+                node = self._nav_member_node(key)
+            return set(self._set_member_ids(node)) if node is not None else set()
         if kind == "smart":
-            rule = self._smart_by_name(key)
-            if rule is None:
-                return set()
-            return {c["id"] for c in self.commands if self._smart_match(c, rule)}
+            by_rule, _ = self._smart_hits()
+            return set(by_rule.get(key, ()))
         if kind not in (None, "stats", "all"):
             return None
         if not key:
@@ -842,13 +1088,12 @@ class CommandPanel(QMainWindow):
         if key == "sets":
             return {cid for node in self._all_sets()
                     if isinstance(node, dict)
-                    for cid in self._set_member_ids(node.get("name", ""))}
+                    for cid in self._set_member_ids(node)}
         if key == "smart":
-            rules = self._all_smarts()
-            return {c["id"] for c in self.commands
-                    if any(self._smart_match(c, rule) for rule in rules)}
+            by_rule, _ = self._smart_hits()
+            return {cid for ids in by_rule.values() for cid in ids}
         if key == "link":
-            return {c["id"] for c in self.commands if self._is_link_command(c)}
+            return {c["id"] for c in self.commands if is_link_target(c.get("body"))}
         if key == "tags":
             return {c["id"] for c in self.commands if c.get("tags")}
         return None
@@ -887,10 +1132,39 @@ class CommandPanel(QMainWindow):
         self._refresh_left(words)
         self._refresh_detail()   # 同步右栏"搜索命中字段"提示
 
+    def _materialize_row(self, item):
+        """惰性行被点中时才挂真实卡片；其余大结果集行保持纯文本，省下 3000 次控件构建。"""
+        if item is None:
+            return
+        cid = item.data(Qt.UserRole)
+        if cid not in self._lazy_rows:
+            return
+        card = self._card_pool.pop(cid, None)
+        if card is None:
+            cmd = self._find_command(cid)
+            if cmd is None:
+                return
+            info = self._entry_info(cmd)
+            card = MidEntry(cmd, info)
+            card.clicked.connect(self.select_command)
+            card.double_clicked.connect(self._on_mid_double_clicked)
+            card.update_entry(cmd, info)
+        self.cmd_list.setItemWidget(item, card)
+        self._lazy_rows.discard(cid)
+
     def _on_item_pressed(self, item):
-        cid = self.item_ids.get(id(item))
+        # 不能用 id(item)：PySide6 每次 item(i)/itemWidget 返回的都是新包装
+        # 对象，Python id 与写入时不同，单击卡片会选不中命令。
+        self._materialize_row(item)
+        cid = item.data(Qt.UserRole) if item is not None else None
         if cid:
             self.select_command(cid)
+
+    def _on_item_double_clicked(self, item):
+        # 真实卡片的 double_clicked 信号已处理执行；这里只兜底惰性行。
+        if item is not None and item.data(Qt.UserRole) in self._lazy_rows:
+            self._materialize_row(item)
+            self.run_command(item.data(Qt.UserRole))
 
     def _on_mid_double_clicked(self, cid):
         """中栏双击才执行，避免误触运行破坏性命令。"""
@@ -904,6 +1178,7 @@ class CommandPanel(QMainWindow):
     def _refresh_all(self):
         self._derived_sets_cache = None
         self._group_map_cache = None
+        self._smart_hits_cache = None
         words = self._search_words()
         self._refresh_tag_pills(words)
         self._build_tree()
@@ -922,24 +1197,45 @@ class CommandPanel(QMainWindow):
         if not self._tag_entries:
             return
         avail = max(self.tag_scroll.viewport().width(), 200)
-        clear_layout(self.tag_layout)
-        chips = []
-        for key, name in self._tag_entries:
-            chip = QPushButton(name)
-            chip.setObjectName("scopeChip")
-            chip.setCursor(Qt.PointingHandCursor)
-            chip.setCheckable(True)
-            chip.setChecked(self.search_field == key)
-            chip.setProperty("active", "true" if self.search_field == key else "false")
-            chip.setToolTip("限定搜索字段：%s" % name)
-            chip.clicked.connect(lambda checked=False, k=key: self._on_scope_clicked(k))
-            chips.append(chip)
         gap_x = self.tag_layout.horizontalSpacing()
         gap_y = self.tag_layout.verticalSpacing()
+        keys = tuple(key for key, _name in self._tag_entries)
+        # 字段集合不变就复用对象：逐字搜索/缩放只更新选中态与列数，绝不
+        # 每次 clear+new 7 个 QPushButton（旧实现每键入一个字销毁重建 7 个）。
+        need_build = keys != self._scope_chip_keys
+        if need_build:
+            clear_layout(self.tag_layout)
+            chips = []
+            for key, name in self._tag_entries:
+                chip = QPushButton(name)
+                chip.setObjectName("scopeChip")
+                chip.setCursor(Qt.PointingHandCursor)
+                chip.setCheckable(True)
+                chip.setToolTip("限定搜索字段：%s" % name)
+                chip.clicked.connect(lambda checked=False, k=key: self._on_scope_clicked(k))
+                chips.append(chip)
+            self._scope_chips = chips
+            self._scope_chip_keys = keys
+            self._scope_chip_cols = None
+        chips = self._scope_chips
+        for (key, _name), chip in zip(self._tag_entries, chips):
+            active = self.search_field == key
+            if chip.isChecked() != active:
+                chip.blockSignals(True)
+                chip.setChecked(active)
+                chip.blockSignals(False)
+            prop = "true" if active else "false"
+            if chip.property("active") != prop:
+                chip.setProperty("active", prop)
+                refresh_style(chip)
         chip_w = max(c.sizeHint().width() for c in chips)
         cols = max(1, min(len(chips), (avail + gap_x) // (chip_w + gap_x)))
-        for idx, chip in enumerate(chips):
-            self.tag_layout.addWidget(chip, idx // cols, idx % cols)
+        if cols != self._scope_chip_cols:
+            clear_layout(self.tag_layout, reuse=True)
+            for idx, chip in enumerate(chips):
+                self.tag_layout.addWidget(chip, idx // cols, idx % cols)
+                chip.show()   # clear_layout(reuse) 先 hide 过，重挂后必须显式恢复
+            self._scope_chip_cols = cols
         rows = (len(chips) + cols - 1) // cols
         chip_h = max(c.sizeHint().height() for c in chips)
         h = rows * chip_h + (rows - 1) * gap_y + 2
@@ -963,6 +1259,9 @@ class CommandPanel(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        # 唯一 showEvent：先按最终几何恢复三栏比例（旧实现被本方法重复定义
+        # 覆盖，导致 splitterRatio 永远不生效），再排布标签 chips。
+        self._apply_pending_ratio()
         if getattr(self, "tag_layout", None) is not None and self._tag_entries:
             self._layout_tag_pills()
 
@@ -1035,7 +1334,7 @@ class CommandPanel(QMainWindow):
             text += "  %s%s" % (count, suffix)
         item = QTreeWidgetItem([text])
         item.setData(0, Qt.UserRole, self._nav_key(kind, key, path))
-        item.setIcon(0, icon if icon is not None else nav_icon(emoji))
+        item.setIcon(0, icon if icon is not None else section_icon(emoji))
         if color:
             item.setForeground(0, QColor(color))
         item.setToolTip(0, tip or self._desc_tip(label))
@@ -1064,9 +1363,18 @@ class CommandPanel(QMainWindow):
     def _build_tree(self):
         if not hasattr(self, "nav_tree"):
             return
+        self._ensure_set_sids()
         state = self.nav.get("expanded")
         expanded_state = state if isinstance(state, dict) else {}
         selected_path = self.nav_filter.get("path", "")
+        sid = self.nav_filter.get("sid")
+        if isinstance(sid, str) and sid:
+            # 旧存档里的兄弟序号 token 迁移到稳定 sid，避免删除后选中态串台。
+            node = self._nav_set_node_by_token(sid)
+            token = self._nav_set_token(node) if node is not None else sid
+            selected_path = "set#" + token
+            if token != sid:
+                self.nav_filter["sid"] = token
         items = {}
         self.nav_tree.blockSignals(True)
         self.nav_tree.clear()
@@ -1075,7 +1383,7 @@ class CommandPanel(QMainWindow):
             top = QTreeWidgetItem(["%s  (%s)" % (label, count)])
             # key 必须是分区 id：中栏按分区成员过滤，空集合才不会回退到全库。
             top.setData(0, Qt.UserRole, self._nav_key("all", section_id, section_id))
-            top.setIcon(0, nav_icon(emoji))
+            top.setIcon(0, section_icon(emoji))
             top.setToolTip(0, "%s · 单击筛选；右键新建/管理" % label)
             for child in children:
                 top.addChild(child)
@@ -1085,26 +1393,31 @@ class CommandPanel(QMainWindow):
             return top
 
         freq = self._frequent_commands()
-        section("freq", "⚡", "常用", "#fbbf24", [
+        section("freq", "freq", "常用", "#fbbf24", [
             self._cmd_node(c, "cmd", "freq." + c["id"], derived=True) for c in freq], len(freq))
 
         recent = self._recent_commands()
-        section("recent", "🕒", "最近", "#a78bfa", [
+        section("recent", "recent", "最近", "#a78bfa", [
             self._cmd_node(c, "cmd", "recent." + c["id"], derived=True)
             for c in recent], len(recent), default_open=False)
 
-        def set_node(node, parent_path, depth=1):
+        def set_node(node, parent_path, depth=1, token=""):
             name = node.get("name", "")
             path = parent_path + "." + name
             own = node.get("ids") or []
             item = self._make_nav_item(
-                name, "set", name, path, "📂", self._set_member_ids(name), depth=depth,
+                name, "set", name, path, "folder", self._set_member_ids(node), depth=depth,
                 tip=self._desc_tip(name, node.get("note", ""),
                                    "单击筛选；右键可编辑描述"))
-            for child in (node.get("children") or []):
-                if isinstance(child, dict) and child.get("name"):
-                    item.addChild(set_node(child, path, depth + 1))
-                    items[path + "." + child["name"]] = item.child(item.childCount() - 1)
+            item.setData(0, Qt.UserRole + 2, token)
+            children = [c for c in (node.get("children") or [])
+                        if isinstance(c, dict) and c.get("name")]
+            for idx, child in enumerate(children):
+                child_token = self._nav_set_token(child) or (
+                    ("%s.%d" % (token, idx)) if token else str(idx))
+                item.addChild(set_node(child, path, depth + 1, child_token))
+                items[path + "." + child["name"]] = item.child(item.childCount() - 1)
+                items["set#" + child_token] = item.child(item.childCount() - 1)
             for cid in own:
                 cmd = self._find_command(cid)
                 if cmd:
@@ -1112,48 +1425,53 @@ class CommandPanel(QMainWindow):
             return item
 
         set_nodes = []
-        for node in self._all_sets():
+        for idx, node in enumerate(self._all_sets()):
             if not isinstance(node, dict) or not node.get("name"):
                 continue
-            child = set_node(node, "sets")
+            token = self._nav_set_token(node) or str(idx)
+            child = set_node(node, "sets", 1, token)
             set_nodes.append(child)
             items["sets." + node["name"]] = child
+            items["set#" + token] = child
         set_ids = {cid for n in self._all_sets() if isinstance(n, dict)
-                   for cid in self._set_member_ids(n.get("name", ""))}
-        section("sets", "📁", "收藏集 · 工作区", "#3b82f6", set_nodes, len(set_ids))
+                   for cid in self._set_member_ids(n)}
+        section("sets", "sets", "收藏集 · 工作区", "#3b82f6", set_nodes, len(set_ids))
 
         smart_nodes = []
         smart_ids = set()
+        by_rule, _ = self._smart_hits()
         for rule in self._all_smarts():
             name = rule.get("name", "")
-            hits = [c["id"] for c in self.commands if self._smart_match(c, rule)]
+            hits = by_rule.get(name, ())
             smart_ids.update(hits)
             smart_nodes.append(self._make_nav_item(
-                name, "smart", name, "smart." + name, "🔍", len(hits),
+                name, "smart", name, "smart." + name, "smart", len(hits),
                 tip=self._desc_tip(name, rule.get("note", ""),
                                    "单击筛选；右键可编辑描述")))
-        section("smart", "🧠", "智能文件夹", "#34d399", smart_nodes, len(smart_ids))
+        section("smart", "smarts", "智能文件夹", "#34d399", smart_nodes, len(smart_ids))
 
-        link_cmds = [c for c in self.commands if self._is_link_command(c)]
+        link_cmds = [c for c in self.commands if is_link_target(c.get("body"))]
         link_nodes = [self._cmd_node(c, "link", "link." + c["id"]) for c in link_cmds]
         if not link_nodes:
             hint = QTreeWidgetItem(["（命令体填 URL 或路径后自动出现）"])
             hint.setIcon(0, type_icon("open", 16))
             hint.setFlags(hint.flags() & ~Qt.ItemIsEnabled)
             link_nodes.append(hint)
-        section("link", "🔗", "链接入口", "#f472b6", link_nodes, len(link_cmds),
+        section("link", "link", "链接入口", "#f472b6", link_nodes, len(link_cmds),
                 default_open=True)   # filemap 的「链接」分区默认展开
 
         tags = sorted(self._all_tags())
+        tag_counts = self._tag_counts()   # 单遍聚合，父标签已按前缀展开计入
         tag_nodes = []
         for tag in tags:
-            count = sum(1 for c in self.commands if tag in c.get("tags", ()))
+            # 与 _nav_scope_ids 共用层级谓词：父节点计数包含子标签命令。
+            count = tag_counts.get(tag, 0)
             tag_nodes.append(self._make_nav_item(
-                tag, "tag", tag, "tags." + tag, "🏷️", count,
+                tag, "tag", tag, "tags." + tag, "tag", count,
                 tip=self._desc_tip(tag, self._tag_note(tag),
                                    "单击筛选；右键可编辑描述", prefix="标签")))
         tagged = sum(1 for c in self.commands if c.get("tags"))
-        section("tags", "🏷️", "标签 · 命令分类", "#60a5fa", tag_nodes, tagged,
+        section("tags", "tag", "标签 · 命令分类", "#60a5fa", tag_nodes, tagged,
                 default_open=bool(tags))   # 同 filemap：有标签时分区展开，无标签时收起
 
         # 所有节点都按 path 注册（此前只注册分区与顶层集合，导致命令/标签/
@@ -1168,8 +1486,11 @@ class CommandPanel(QMainWindow):
         for i in range(self.nav_tree.topLevelItemCount()):
             register(self.nav_tree.topLevelItem(i))
 
-        # 恢复展开状态：有存档按存档，没有则按分区默认
+        # 恢复展开状态：有存档按存档，没有则按分区默认。
+        # set#token 只是同名集合的选中索引，不能当作展开态键再覆盖一次。
         for path, item in items.items():
+            if path.startswith("set#"):
+                continue
             default = item.data(0, Qt.UserRole + 1)
             item.setExpanded(bool(expanded_state.get(
                 path, default if default is not None else False)))
@@ -1182,6 +1503,10 @@ class CommandPanel(QMainWindow):
             return
         kind, key, path = self._nav_data(current)
         self.nav_filter = {"kind": kind, "key": key, "path": path}
+        if kind == "set":
+            token = current.data(0, Qt.UserRole + 2)
+            if isinstance(token, str) and token:
+                self.nav_filter["sid"] = token
         if kind in ("cmd", "link") and key:
             self.selected_id = key
         else:
@@ -1210,13 +1535,29 @@ class CommandPanel(QMainWindow):
     def _on_nav_collapsed(self, item):
         self._set_nav_expanded(item, False)
 
-    def _save_nav(self):
+    def _sync_nav_settings(self):
+        """导航/选中态先只同步到内存 settings，不触发磁盘 I/O。"""
         self.nav["filter"] = self.nav_filter
         self.nav["selected_id"] = self.selected_id
         self.settings["nav"] = self.nav
         self.settings["sets"] = self.sets
         self.settings["smarts"] = self.smarts
-        return self._persist()
+
+    def _save_nav(self):
+        """大配置 1 秒防抖落盘，退出时 closeEvent 再统一写一次。
+
+        小配置（<=1000 条）沿用即时写：既有导航存档语义不变，序列化成本可忽略；
+        问题场景的 3000 条则完全避开「每点一次全量 fsync」。
+        """
+        self._sync_nav_settings()
+        timer = getattr(self, "_nav_save_timer", None)
+        if len(self.commands) > 1000 and timer is not None:
+            timer.start()               # 连续点击只保留最后一次的 1 秒窗口
+        else:
+            if timer is not None:
+                timer.stop()
+            self._persist()
+        return True
 
     # ---------------- 左树右键操作（与 FileMap 收藏树同款：build/handle + objectName） ----------------
     def _on_nav_menu(self, pos):
@@ -1250,18 +1591,18 @@ class CommandPanel(QMainWindow):
                 self._nav_act(menu, acts, "newtag", "＋ 新建标签…")
             return menu, acts
         if kind in ("cmd", "link"):
-            self._nav_act(menu, acts, "edit", "✏️ 编辑此命令…")
-            self._nav_act(menu, acts, "editdesc", "📝 编辑描述…")
+            self._nav_act(menu, acts, "edit", "编辑此命令…")
+            self._nav_act(menu, acts, "editdesc", "编辑描述…")
             self._nav_act(menu, acts, "run", "▶ 运行此命令")
-            m_set = menu.addMenu("📂 加入收藏集")
-            for node in self._all_sets():
-                if isinstance(node, dict) and node.get("name"):
-                    a = m_set.addAction(node["name"])
-                    a.setObjectName("navact:set:" + node["name"])
-                    acts["set:" + node["name"]] = a
-            if not acts:
+            m_set = menu.addMenu("加入收藏集")
+            for node, token in self._walk_set_nodes():
+                target = "#" + token       # token 精确定位，名字相同的集合互不串台
+                a = m_set.addAction(node["name"])
+                a.setObjectName("navact:set:" + target)
+                acts["set:" + target] = a
+            if not any(k.startswith("set:") for k in acts):
                 m_set.setEnabled(False)
-            m_tag = menu.addMenu("🏷️ 打标签")
+            m_tag = menu.addMenu("打标签")
             for tag in sorted(self._all_tags()):
                 a = m_tag.addAction(("✓ " if tag in (self._find_command(key) or {}).get("tags", ())
                                      else "") + tag)
@@ -1271,14 +1612,14 @@ class CommandPanel(QMainWindow):
                 m_tag.setEnabled(False)
             menu.addSeparator()
             self._nav_act(menu, acts, "newtag", "＋ 新建标签并打上…")
-            self._nav_act(menu, acts, "delcmd", "🗑 删除此命令…")
+            self._nav_act(menu, acts, "delcmd", "删除此命令…")
             return menu, acts
         if kind == "set":
             # 旧版「把当前选中命令加入此收藏集」依赖 selected_id，而右键收藏集时
             # 焦点本就在这个集合上、selected_id 往往为空或无关命令，选项实际无效。
             # 改为列出全部命令的可勾选子菜单：已在本集合的打勾，点一下即加入/移除。
-            node = self._nav_member_node(key)
-            own_ids = (node.get("ids") or []) if node else []
+            node = self._nav_set_node(item)
+            own_ids = set(self._set_member_ids(node)) if node is not None else set()
             m_add = menu.addMenu("＋ 加入命令")
             for cmd in self.commands:
                 a = m_add.addAction(cmd["alias"])
@@ -1289,20 +1630,24 @@ class CommandPanel(QMainWindow):
             if not self.commands:
                 m_add.setEnabled(False)
             self._nav_act(menu, acts, "newsub", "＋ 新建子收藏集…")
-            self._nav_act(menu, acts, "rename", "✏️ 编辑名称与描述…")
-            self._nav_act(menu, acts, "editdesc", "📝 仅编辑描述…")
-            self._nav_act(menu, acts, "delset", "🗑 删除此收藏集…")
+            self._nav_act(menu, acts, "rename", "编辑名称与描述…")
+            self._nav_act(menu, acts, "editdesc", "仅编辑描述…")
+            self._nav_act(menu, acts, "delset", "删除此收藏集…")
             return menu, acts
         if kind == "smart":
             self._nav_act(menu, acts, "newsmart", "＋ 新建智能文件夹…")
-            self._nav_act(menu, acts, "editsmart", "✏️ 编辑此智能文件夹…")
-            self._nav_act(menu, acts, "editdesc", "📝 仅编辑描述…")
-            self._nav_act(menu, acts, "delsmart", "🗑 删除此智能文件夹…")
+            if not self._smart_is_builtin(key):
+                self._nav_act(menu, acts, "editsmart", "编辑此智能文件夹…")
+                self._nav_act(menu, acts, "editdesc", "仅编辑描述…")
+                self._nav_act(menu, acts, "delsmart", "删除此智能文件夹…")
+            else:
+                hint = menu.addAction("内置条件（只读，不可编辑/删除）")
+                hint.setEnabled(False)
             return menu, acts
         if kind == "tag":
-            self._nav_act(menu, acts, "renametag", "✏️ 编辑名称与描述（同步所有命令）…")
-            self._nav_act(menu, acts, "editdesc", "📝 仅编辑描述…")
-            self._nav_act(menu, acts, "deltag", "🗑 删除此标签（只摘标签，不删命令）…")
+            self._nav_act(menu, acts, "renametag", "编辑名称与描述（同步所有命令）…")
+            self._nav_act(menu, acts, "editdesc", "仅编辑描述…")
+            self._nav_act(menu, acts, "deltag", "删除此标签（只摘标签，不删命令）…")
             return menu, acts
         return menu, acts
 
@@ -1315,10 +1660,15 @@ class CommandPanel(QMainWindow):
         kind, key, path = self._nav_data(item) if item is not None else ("all", None, "")
         if ":" in name and name.split(":", 1)[0] in ("set", "tag"):
             domain, value = name.split(":", 1)
+            if domain == "set" and value.startswith("#"):
+                node = self._nav_set_node_by_token(value[1:])
+                if node is not None:
+                    return self._nav_toggle_member(node, "set", key)
             return self._nav_toggle_member(value, domain, key)
         if name.startswith("addcmd:"):
-            # 从收藏集右键发起：key 是集合名，name 里带的是命令 id
-            return self._nav_toggle_member(key, "set", name.split(":", 1)[1])
+            # 从收藏集右键发起：按树项 token 精确取节点，key 仅是展示用名字
+            node = self._nav_set_node(item) or self._nav_member_node(key)
+            return self._nav_toggle_member(node, "set", name.split(":", 1)[1])
         if name == "newcmd":
             return self.open_edit_dialog(None)
         if name == "newlink":
@@ -1341,14 +1691,18 @@ class CommandPanel(QMainWindow):
             self._nav_commit("已删除命令：%s" % cmd["alias"])
         if name == "newset":
             return self._nav_new_set()
+        set_node = self._nav_set_node(item) if kind == "set" else None
         if name == "newsub":
-            return self._nav_new_set(parent=key)
+            return self._nav_new_set(parent=set_node or key)
         if name == "rename":
-            return self._nav_rename_set(key)
+            return self._nav_rename_set(set_node or key)
         if name == "delset":
-            return self._nav_delete_set(key)
+            return self._nav_delete_set(key, path, set_node)
         if name == "newsmart":
             return self._nav_edit_smart(None)
+        if name in ("editsmart", "delsmart") and self._smart_is_builtin(key):
+            self._status("内置条件不可删除" if name == "delsmart" else "内置条件不可编辑")
+            return
         if name == "editsmart":
             return self._nav_edit_smart(key)
         if name == "delsmart":
@@ -1357,7 +1711,7 @@ class CommandPanel(QMainWindow):
             if kind in ("cmd", "link"):
                 return self._nav_edit_command_desc(key)
             if kind == "set":
-                return self._nav_edit_set_desc(key, desc_only=True)
+                return self._nav_edit_set_desc(set_node or key, desc_only=True)
             if kind == "tag":
                 return self._nav_edit_tag_desc(key)
             if kind == "smart":
@@ -1371,8 +1725,9 @@ class CommandPanel(QMainWindow):
             return self._nav_delete_tag(key)
 
     def _nav_commit(self, note):
-        """树数据变更后统一落盘 + 重建树 + 中右栏同步。"""
-        if not self._save_nav():
+        """树数据变更后立即落盘 + 重建树 + 中右栏同步（数据变更不走防抖）。"""
+        self._sync_nav_settings()
+        if not self._persist():
             return
         self._build_tree()
         self._refresh_left()
@@ -1402,6 +1757,128 @@ class CommandPanel(QMainWindow):
                     return child
         return None
 
+    def _nav_set_node_by_item(self, item):
+        """用树节点的兄弟序号定位配置节点：同名集合也能精确命中右键项。"""
+        if item is None:
+            return None
+        indexes = []
+        cur = item
+        found = False
+        while cur.parent() is not None:
+            parent = cur.parent()
+            kind, key, _ = self._nav_data(parent)
+            if kind == "all" and key == "sets":
+                found = True
+                break
+            indexes.append(parent.indexOfChild(cur))
+            cur = parent
+        if not found:
+            return None
+        indexes.reverse()
+        nodes = self.sets
+        node = None
+        for idx in indexes:
+            if not isinstance(nodes, list) or idx < 0 or idx >= len(nodes):
+                return None
+            node = nodes[idx]
+            nodes = (node.get("children") or []) if isinstance(node, dict) else []
+        return node if isinstance(node, dict) else None
+
+    def _nav_set_node_by_path(self, path, name=None):
+        """按树路径定位收藏集节点：同名集合只命中该路径上的一个。"""
+        if isinstance(path, str) and path.startswith("sets."):
+            nodes = self.sets
+            node = None
+            for part in path.split(".")[1:]:
+                node = next((n for n in nodes if isinstance(n, dict)
+                             and n.get("name") == part), None)
+                if node is None:
+                    break
+                nodes = node.get("children") or []
+            if node is not None:
+                return node
+        return self._nav_member_node(name) if name else None
+
+    def _ensure_set_sids(self):
+        """给配置内收藏集分配稳定 sid，并随配置持久化。
+
+        旧实现用兄弟序号当 token：删除排序在前的集合后，幸存集合的 sid 会变，
+        nav_filter 里的旧 sid 随即命中另一个集合（筛选/改名/移成员/删除全串台）。
+        这里给每个配置节点分配一次唯一 sid，删除后保持不变；派生集合不在配置
+        内、也不会被删除，继续用兄弟序号即可。
+        """
+        used, missing = set(), []
+
+        def walk(nodes):
+            for node in nodes:
+                if not isinstance(node, dict) or not node.get("name"):
+                    continue
+                sid = node.get("sid")
+                if isinstance(sid, str) and sid and sid not in used:
+                    used.add(sid)
+                else:
+                    missing.append(node)
+                walk(node.get("children") or [])
+
+        walk(self.sets)
+        next_id = 1
+        for node in missing:
+            while ("s%d" % next_id) in used:
+                next_id += 1
+            node["sid"] = "s%d" % next_id
+            used.add(node["sid"])
+            next_id += 1
+        return bool(missing)
+
+    def _walk_set_nodes(self, nodes=None, prefix=""):
+        """遍历全部收藏集节点并给出兄弟序号 token（同名也能稳定区分）。"""
+        source = self._all_sets() if nodes is None else nodes
+        for idx, node in enumerate(source):
+            if not isinstance(node, dict) or not node.get("name"):
+                continue
+            token = ("%s.%d" % (prefix, idx)) if prefix else str(idx)
+            yield node, token
+            yield from self._walk_set_nodes(node.get("children") or [], token)
+
+    def _nav_set_token(self, node):
+        # 配置内集合优先用稳定 sid；派生集合没有配置节点，沿用兄弟序号。
+        if isinstance(node, dict):
+            sid = node.get("sid")
+            if isinstance(sid, str) and sid:
+                return sid
+        for candidate, token in self._walk_set_nodes():
+            if candidate is node:
+                return token
+        return None
+
+    def _nav_set_node_by_token(self, token):
+        if not isinstance(token, str) or not token:
+            return None
+        self._ensure_set_sids()
+        # 稳定 sid 优先：全树按 sid 精确命中（同名集合也不串台）。
+        for node, _ in self._walk_set_nodes():
+            if node.get("sid") == token:
+                return node
+        # 兼容旧存档的兄弟序号 token 与派生集合的数字 token。
+        nodes = self._all_sets()
+        node = None
+        for part in token.split("."):
+            try:
+                idx = int(part)
+            except ValueError:
+                return None
+            if not isinstance(nodes, list) or idx < 0 or idx >= len(nodes):
+                return None
+            node = nodes[idx]
+            nodes = node.get("children") if isinstance(node, dict) else None
+        return node if isinstance(node, dict) else None
+
+    def _nav_set_node(self, item):
+        """树项 → 配置节点：token 精确命中，退路才是兄弟序号路径。"""
+        token = item.data(0, Qt.UserRole + 2) if item is not None else None
+        node = self._nav_set_node_by_token(token)
+        return node if node is not None else self._nav_set_node_by_item(item)
+
     def _nav_new_set(self, parent=None):
         dlg = NameDescDialog(
             self, title="新建收藏集", name_label="收藏集名称：",
@@ -1417,7 +1894,7 @@ class CommandPanel(QMainWindow):
             return
         node = {"name": name, "ids": [], "children": [], "note": note}
         if parent:
-            p = self._nav_member_node(parent)
+            p = parent if isinstance(parent, dict) else self._nav_member_node(parent)
             if p is None:
                 return
             p.setdefault("children", []).append(node)
@@ -1426,11 +1903,12 @@ class CommandPanel(QMainWindow):
         self._nav_commit("已新建收藏集：%s" % name)
 
     def _nav_rename_set(self, old):
-        node = self._nav_member_node(old)
+        node = old if isinstance(old, dict) else self._nav_member_node(old)
         if node is None:
             return
+        label = node.get("name", "")
         dlg = NameDescDialog(
-            self, title="编辑收藏集 — %s" % old, name=old,
+            self, title="编辑收藏集 — %s" % label, name=label,
             name_label="收藏集名称：", note=node.get("note", ""),
             note_placeholder="说明这个收藏集的用途，例如：每周巡检用的一组命令")
         if dlg.exec() != QDialog.Accepted:
@@ -1438,37 +1916,74 @@ class CommandPanel(QMainWindow):
         name, note = dlg.values()
         if not name:
             return
-        if name != old and self._nav_member_node(name):
+        existing = self._nav_member_node(name) if name != label else None
+        if existing is not None and existing is not node:
             self._status("收藏集「%s」已存在" % name)
             return
         node["name"] = name
         node["note"] = note
-        if self.nav_filter.get("key") == old and self.nav_filter.get("kind") == "set":
+        token = self._nav_set_token(node)
+        if (self.nav_filter.get("kind") == "set"
+                and (self.nav_filter.get("key") == label
+                     or self._nav_set_node_by_token(self.nav_filter.get("sid")) is node)):
             self.nav_filter = {"kind": "set", "key": name, "path": "sets." + name}
+            if token:
+                self.nav_filter["sid"] = token
         self._nav_commit("已保存收藏集：%s" % name)
 
     def _nav_edit_set_desc(self, name, desc_only=True):
-        node = self._nav_member_node(name)
+        node = name if isinstance(name, dict) else self._nav_member_node(name)
         if node is None:
             return
-        dlg = NameDescDialog(self, title="编辑描述 — %s" % name, name=name,
+        label = node.get("name", "")
+        dlg = NameDescDialog(self, title="编辑描述 — %s" % label, name=label,
                              note=node.get("note", ""), read_only=True,
                              note_placeholder="说明这个收藏集的用途，例如：每周巡检用的一组命令")
         if dlg.exec() != QDialog.Accepted:
             return
         node["note"] = dlg.values()[1]
-        self._nav_commit("已更新收藏集描述：%s" % name)
+        self._nav_commit("已更新收藏集描述：%s" % label)
 
-    def _nav_delete_set(self, name):
-        if QMessageBox.question(self, "删除收藏集",
-                                "删除收藏集「%s」？（不会删除其中的命令本体）" % name) != QMessageBox.Yes:
+    def _nav_delete_set(self, name, path=None, node=None):
+        if not isinstance(node, dict):
+            node = self._nav_set_node_by_path(path, name)
+        if node is None:
             return
+        label = node.get("name", name)
+        if QMessageBox.question(self, "删除收藏集",
+                                "删除收藏集「%s」？（不会删除其中的命令本体）" % label) != QMessageBox.Yes:
+            return
+        # 按节点对象身份删除：同名集合（含同名子集合）只删右键选中的这一个。
+        target = id(node)
+        token = self._nav_set_token(node)
+        removed_names, removed_tokens = set(), set()
+
+        def collect(n):
+            if not isinstance(n, dict):
+                return
+            removed_names.add(n.get("name"))
+            removed_tokens.add(self._nav_set_token(n))
+            for child in (n.get("children") or []):
+                collect(child)
+
+        collect(node)
+
         def drop(nodes):
-            nodes[:] = [n for n in nodes if n.get("name") != name]
-            for n in nodes:
-                if n.get("children"):
-                    drop(n["children"])
+            for idx, n in enumerate(list(nodes)):
+                if id(n) == target:
+                    nodes.pop(idx)
+                    return True
+                children = n.get("children") if isinstance(n, dict) else None
+                if isinstance(children, list) and drop(children):
+                    return True
+            return False
+
         drop(self.sets)
+        # 当前正筛选被删集合时清理导航，否则中栏停留在已不存在的范围。
+        if (self.nav_filter.get("kind") == "set"
+                and (self.nav_filter.get("key") in removed_names
+                     or (token and self.nav_filter.get("sid") in removed_tokens))):
+            self.nav_filter = {"kind": "all", "key": None, "path": "freq"}
         self._nav_commit("已删除收藏集：%s" % name)
 
     def _nav_toggle_member(self, value, domain, cid):
@@ -1477,16 +1992,17 @@ class CommandPanel(QMainWindow):
         if cmd is None:
             return
         if domain == "set":
-            node = self._nav_member_node(value)
+            node = value if isinstance(value, dict) else self._nav_member_node(value)
             if node is None:
                 return
+            label = node.get("name", value)
             ids = node.setdefault("ids", [])
             if cid in ids:
                 ids.remove(cid)
-                note = "已从收藏集移除：%s" % value
+                note = "已从收藏集移除：%s" % label
             else:
                 ids.append(cid)
-                note = "已加入收藏集：%s" % value
+                note = "已加入收藏集：%s" % label
         else:
             tags = cmd.setdefault("tags", [])
             if value in tags:
@@ -1506,6 +2022,14 @@ class CommandPanel(QMainWindow):
         name, note = dlg.values()
         if not name:
             return
+        if name in self._all_tags():
+            if cid:
+                self._status("标签「%s」已存在，已直接打标签（未覆盖原描述）" % name)
+                return self._nav_toggle_member(name, "tag", cid)
+            QMessageBox.warning(self, "新建标签",
+                                "标签「%s」已存在；请用右键编辑描述，原描述未被覆盖。" % name)
+            self._status("标签「%s」已存在，未新建" % name)
+            return
         self._set_tag_note(name, note)
         self._reveal_nav_tag(name)
         if cid:
@@ -1523,13 +2047,34 @@ class CommandPanel(QMainWindow):
         if not new:
             return
         if new != old:
-            self.tag_defs.pop(old, None)
+            # 重名检查：迁移后任何两个标签都不能落到同一名字（含层级子标签）。
+            existing = self._all_tags()
+            if len({self._retag_name(tag, old, new) for tag in existing}) < len(existing):
+                QMessageBox.warning(self, "标签重名",
+                                    "改名后的标签与其他标签重名，未修改。请换一个名字。")
+                self._status("标签「%s」改名失败：与其他标签重名" % old)
+                return
+            # 标签描述与命令标签都要按前缀迁移：运维/日志 → 运维/日志2 时，
+            # 已挂的 运维/日志/系统 必须变成 运维/日志2/系统，不能留旧前缀。
+            defs = {}
+            for key, info in self.tag_defs.items():
+                defs[self._retag_name(key, old, new)] = info
+            self.tag_defs.clear()
+            self.tag_defs.update(defs)
             for cmd in self.commands:
                 tags = cmd.get("tags", [])
-                if old in tags:
-                    tags[tags.index(old)] = new
-            if self.nav_filter.get("kind") == "tag" and self.nav_filter.get("key") == old:
-                self.nav_filter = {"kind": "tag", "key": new, "path": "tags." + new}
+                if isinstance(tags, list):
+                    cmd["tags"] = [self._retag_name(tag, old, new) for tag in tags]
+            # 智能文件夹中以该标签为值的条件同步迁移，避免改名后筛选悬空。
+            for rule in self.smarts:
+                if isinstance(rule, dict) and rule.get("field") == "tag":
+                    rule["value"] = self._retag_name(rule.get("value"), old, new)
+            key = self.nav_filter.get("key")
+            if (self.nav_filter.get("kind") == "tag"
+                    and self._tag_is_or_child(key, old)):
+                new_key = self._retag_name(key, old, new)
+                self.nav_filter = {"kind": "tag", "key": new_key,
+                                   "path": "tags." + new_key}
         self._set_tag_note(new, note)
         self._reveal_nav_tag(new)
         self._nav_commit("已保存标签：%s" % new)
@@ -1548,14 +2093,149 @@ class CommandPanel(QMainWindow):
                                 "删除标签「%s」？只摘除标签，不会删除命令。" % name) != QMessageBox.Yes:
             return
         for cmd in self.commands:
-            if name in cmd.get("tags", ()):
-                cmd["tags"].remove(name)
-        self.tag_defs.pop(name, None)
-        if self.nav_filter.get("kind") == "tag" and self.nav_filter.get("key") == name:
+            tags = cmd.get("tags", ())
+            if isinstance(tags, list):
+                cmd["tags"] = [tag for tag in tags
+                               if not self._tag_is_or_child(tag, name)]
+        for key in [key for key in self.tag_defs
+                    if self._tag_is_or_child(key, name)]:
+            self.tag_defs.pop(key, None)
+        # 与改名对称：智能条件里指向被删标签（含其子标签）的项一并清理，
+        # 否则保存的 field=tag 条件会在配置里留成永远命不中的幽灵条件。
+        def hits_deleted(rule):
+            return (isinstance(rule, dict) and rule.get("field") == "tag"
+                    and self._tag_is_or_child(rule.get("value"), name))
+
+        removed_smarts = {r.get("name") for r in self.smarts
+                          if isinstance(r, dict) and hits_deleted(r)}
+        self.smarts = [r for r in self.smarts
+                       if not isinstance(r, dict) or not hits_deleted(r)]
+        key = self.nav_filter.get("key")
+        if (self.nav_filter.get("kind") == "tag"
+                and self._tag_is_or_child(key, name)):
             self.nav_filter = {"kind": "all", "key": None, "path": "freq"}
-        self._nav_commit("已删除标签：%s" % name)
+        elif (self.nav_filter.get("kind") == "smart"
+              and key in removed_smarts):
+            self.nav_filter = {"kind": "all", "key": None, "path": "freq"}
+        note = "已删除标签：%s" % name
+        if removed_smarts:
+            note += "（已清理 %d 条智能条件）" % len(removed_smarts)
+        self._nav_commit(note)
+
+    @staticmethod
+    def _smart_field_label(field):
+        return {"parallel": "并行策略", "type": "命令类型",
+                "tag": "标签", "count": "运行次数"}.get(field, field)
+
+    @staticmethod
+    def _smart_pair_warning(field, op):
+        """字段/操作符组合的即时校验文案，合法返回空串。"""
+        allowed = SMART_FIELDS.get(field)
+        if not allowed:
+            return "字段「%s」不支持条件筛选" % field
+        if op not in allowed:
+            return "「%s」仅支持 %s；当前 %s 无效，保存将被拒绝" % (
+                CommandPanel._smart_field_label(field), " / ".join(allowed), op)
+        return ""
+
+    @staticmethod
+    def _sync_smart_dialog_ops(field_combo, op_combo, warn_lbl, old_op=None):
+        """字段变更时从 SMART_FIELDS 刷新操作符；旧配置里的非法 op 保留以便改正。
+
+        返回当前字段允许的操作符元组；警告标签即时更新，不等到保存。
+        """
+        field = field_combo.currentData()
+        allowed = tuple(SMART_FIELDS.get(field, ()))
+        prev = op_combo.currentData() or op_combo.currentText()
+        op_combo.blockSignals(True)
+        try:
+            op_combo.clear()
+            for op in allowed:
+                op_combo.addItem(op, op)
+            if old_op and old_op not in allowed:
+                op_combo.addItem("%s（无效）" % old_op, old_op)
+            target = prev if prev in allowed else (old_op if old_op else None)
+            if target is not None:
+                idx = op_combo.findData(target)
+                if idx < 0:
+                    idx = op_combo.findText(target)
+                if idx >= 0:
+                    op_combo.setCurrentIndex(idx)
+        finally:
+            op_combo.blockSignals(False)
+        op = op_combo.currentData() or op_combo.currentText()
+        if warn_lbl is not None:
+            warning = CommandPanel._smart_pair_warning(field, op)
+            warn_lbl.setText(warning)
+            warn_lbl.setVisible(bool(warning))
+        return allowed
+
+    def _build_smart_dialog(self, old=None, name=None):
+        """构造智能条件对话框（不 exec），返回 (dialog, parts) 供测试直接检查。"""
+        fields = [(key, self._smart_field_label(key)) for key in SMART_FIELDS]
+        dialog = QDialog(self)
+        dialog.setWindowTitle("编辑智能文件夹" if old else "新建智能文件夹")
+        dialog.setModal(True)
+        form = QGridLayout(dialog)
+        name_edit = QLineEdit(old.get("name", "") if old else "")
+        field_combo = QComboBox()
+        for value, label in fields:
+            field_combo.addItem(label, value)
+        op_combo = QComboBox()
+        val_edit = QLineEdit(str(old.get("value", "")) if old else "")
+        note_edit = QPlainTextEdit(old.get("note", "") if old else "")
+        note_edit.setMaximumHeight(80)
+        note_edit.setPlaceholderText("说明这个智能文件夹的用途（tooltip 中展示）")
+        warn_lbl = QLabel("")
+        warn_lbl.setObjectName("smartOpWarn")
+        warn_lbl.setWordWrap(True)
+        if old:
+            idx = field_combo.findData(old.get("field"))
+            if idx >= 0:
+                field_combo.setCurrentIndex(idx)
+        elif name:
+            name_edit.setText("")
+
+        def sync_ops():
+            # 仅在仍编辑原字段时保留旧 op：主动换字段后旧组合不再算数。
+            stale = (old.get("op") if old and field_combo.currentData() == old.get("field")
+                     else None)
+            return self._sync_smart_dialog_ops(field_combo, op_combo, warn_lbl, stale)
+
+        sync_ops()
+        field_combo.currentIndexChanged.connect(lambda _idx: sync_ops())
+        def refresh_warn():
+            warning = self._smart_pair_warning(
+                field_combo.currentData(),
+                op_combo.currentData() or op_combo.currentText())
+            warn_lbl.setText(warning)
+            warn_lbl.setVisible(bool(warning))
+
+        op_combo.currentIndexChanged.connect(lambda _idx: refresh_warn())
+        for row, (label, widget) in enumerate([
+                ("名称", name_edit), ("字段", field_combo),
+                ("条件", op_combo), ("值", val_edit), ("描述", note_edit)]):
+            form.addWidget(QLabel(label), row, 0)
+            form.addWidget(widget, row, 1)
+        form.addWidget(warn_lbl, len(fields) + 1, 0, 1, 2)
+        buttons = QHBoxLayout()
+        ok_btn = QPushButton("保存")
+        ok_btn.clicked.connect(dialog.accept)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.clicked.connect(dialog.reject)
+        buttons.addStretch(1)
+        buttons.addWidget(ok_btn)
+        buttons.addWidget(cancel_btn)
+        form.addLayout(buttons, len(fields) + 2, 0, 1, 2)
+        parts = {"name": name_edit, "field": field_combo, "op": op_combo,
+                 "value": val_edit, "note": note_edit, "warn": warn_lbl,
+                 "ok": ok_btn}
+        return dialog, parts
 
     def _nav_edit_smart(self, name, desc_only=False):
+        if name and self._smart_is_builtin(name):
+            self._status("内置条件不可编辑")
+            return
         old = next((r for r in self.smarts if r.get("name") == name), None) if name else None
         if desc_only:
             if old is None:
@@ -1567,56 +2247,35 @@ class CommandPanel(QMainWindow):
             old["note"] = dlg.values()[1]
             self._nav_commit("已更新智能文件夹描述：%s" % name)
             return
-        fields = [("parallel", "并行策略"), ("type", "命令类型"),
-                  ("tag", "标签"), ("count", "运行次数")]
-        dialog = QDialog(self)
-        dialog.setWindowTitle("编辑智能文件夹" if old else "新建智能文件夹")
-        dialog.setModal(True)
-        form = QGridLayout(dialog)
-        name_edit = QLineEdit(old.get("name", "") if old else "")
-        field_combo = QComboBox()
-        for value, label in fields:
-            field_combo.addItem(label, value)
-        op_combo = QComboBox()
-        op_combo.addItems(["eq", "gte", "has"])
-        val_edit = QLineEdit(str(old.get("value", "")) if old else "")
-        note_edit = QPlainTextEdit(old.get("note", "") if old else "")
-        note_edit.setMaximumHeight(80)
-        note_edit.setPlaceholderText("说明这个智能文件夹的用途（tooltip 中展示）")
-        if old:
-            idx = field_combo.findData(old.get("field"))
-            if idx >= 0:
-                field_combo.setCurrentIndex(idx)
-            op_combo.setCurrentText(old.get("op", "eq"))
-        elif name:
-            name_edit.setText("")
-        for row, (label, widget) in enumerate([
-                ("名称", name_edit), ("字段", field_combo),
-                ("条件", op_combo), ("值", val_edit), ("描述", note_edit)]):
-            form.addWidget(QLabel(label), row, 0)
-            form.addWidget(widget, row, 1)
-        buttons = QHBoxLayout()
-        ok_btn = QPushButton("保存")
-        ok_btn.clicked.connect(dialog.accept)
-        cancel_btn = QPushButton("取消")
-        cancel_btn.clicked.connect(dialog.reject)
-        buttons.addStretch(1)
-        buttons.addWidget(ok_btn)
-        buttons.addWidget(cancel_btn)
-        form.addLayout(buttons, len(fields) + 1, 0, 1, 2)
-        if dialog.exec() != QDialog.Accepted or not name_edit.text().strip():
+        dialog, parts = self._build_smart_dialog(old, name)
+        if dialog.exec() != QDialog.Accepted or not parts["name"].text().strip():
             return
-        item = {"name": name_edit.text().strip(), "field": field_combo.currentData(),
-                "op": op_combo.currentText(), "value": val_edit.text().strip(),
-                "note": note_edit.toPlainText().strip()}
+        candidate = {"name": parts["name"].text().strip(), "field": parts["field"].currentData(),
+                     "op": parts["op"].currentData() or parts["op"].currentText(),
+                     "value": parts["value"].text().strip(),
+                     "note": parts["note"].toPlainText().strip()}
+        item, warnings = self._smart_clean(candidate)
+        if item is None:
+            QMessageBox.warning(self, "条件无效",
+                                "；".join(warnings) or "字段/操作符/值不合法，未保存。")
+            return
+        if any(r is not old and r.get("name") == item["name"] for r in self.smarts):
+            QMessageBox.warning(self, "名称重复", "智能文件夹「%s」已存在，未保存。" % item["name"])
+            return
         if old:
             self.smarts[self.smarts.index(old)] = item
+            if (item["name"] != name and self.nav_filter.get("kind") == "smart"
+                    and self.nav_filter.get("key") == name):
+                self.nav_filter = {"kind": "smart", "key": item["name"],
+                                   "path": "smart." + item["name"]}
         else:
             self.smarts.append(item)
-            item = None
-        self._nav_commit("已保存智能文件夹：%s" % name_edit.text().strip())
+        self._nav_commit("已保存智能文件夹：%s" % item["name"])
 
     def _nav_delete_smart(self, name):
+        if self._smart_is_builtin(name):
+            self._status("内置条件不可删除")   # 内置项只读：绝不弹确认后假装删除成功
+            return
         if QMessageBox.question(self, "删除智能文件夹",
                                 "删除智能文件夹「%s」？（不会删除命令）" % name) != QMessageBox.Yes:
             return
@@ -1694,18 +2353,9 @@ class CommandPanel(QMainWindow):
         return (moment.strftime("%H:%M") if moment.date() == datetime.now().date()
                 else moment.strftime("%m-%d %H:%M"))
 
-    def _append_hint(self, text):
-        item = QListWidgetItem()
-        item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
-        item.setSizeHint(QSize(10, 20))
-        label = QLabel(text)
-        label.setObjectName("muted")
-        self.cmd_list.addItem(item)
-        self.cmd_list.setItemWidget(item, label)
-
-    def _append_card(self, cmd, badge_text=""):
-        """中栏条目：名字 + 关键信息 + 搜索命中小签；完整命令体只在右栏。"""
-        pieces = [cmd["type"], "/".join(cmd.get("tags", ())) or "—"]
+    def _entry_info(self, cmd, badge_text=""):
+        """中栏卡片摘要：类型 / 标签 / 运行次数与运行状态。"""
+        pieces = [_type_label(cmd), "/".join(cmd.get("tags", ())) or "—"]
         usage = self.usage.get(cmd["id"]) or {}
         if badge_text:
             pieces.append(badge_text)
@@ -1717,58 +2367,188 @@ class CommandPanel(QMainWindow):
             pieces.append("互斥")
         if self.is_running(cmd["id"]):
             pieces.append("运行中")
-        card = MidEntry(cmd, " · ".join(pieces), self._hit_fields(cmd))
+        return " · ".join(pieces)
+
+    def _append_hint(self, text):
+        item = QListWidgetItem()
+        item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
+        item.setSizeHint(QSize(10, 20))
+        label = QLabel(text)
+        label.setObjectName("muted")
+        self.cmd_list.addItem(item)
+        self.cmd_list.setItemWidget(item, label)
+
+    def _clear_all_filters(self):
+        """空态入口：一次性清掉搜索词 / 字段 / 树范围 / 本地开关，回到全部命令。"""
+        self.search_field = "all"
+        self.local_search = False
+        self.nav_filter = {"kind": "all", "key": None, "path": "freq"}
+        blocked = self.search.blockSignals(True)
+        try:
+            self.search.clear()
+        finally:
+            self.search.blockSignals(blocked)
+        blocked = self.local_cb.blockSignals(True)
+        try:
+            self.local_cb.setChecked(False)
+        finally:
+            self.local_cb.blockSignals(blocked)
+        self.search_text = ""
+        self._refresh_all()
+        self._status("已清除全部筛选")
+
+    def _append_empty_state(self, filtered):
+        """0 条结果的不可选中提示行：区分「筛过头」与「无数据」，前者给清除入口。
+
+        整行只占一条 QListWidgetItem，package 在一个 QWidget 里；按钮保持可点
+        （行本身不可选），点「清除筛选」走 _clear_all_filters 回到全库。
+        """
+        host = QWidget()
+        host.setObjectName("emptyState")
+        row = QVBoxLayout(host)
+        row.setContentsMargins(12, 10, 12, 10)
+        row.setSpacing(4)
+        if filtered:
+            title = QLabel("没有匹配的命令 · 筛过头了")
+            tip = QLabel("换个关键词，或清除当前筛选条件")
+            clear = QPushButton("清除筛选")
+            clear.setObjectName("clearFilters")
+            clear.setCursor(Qt.PointingHandCursor)
+            clear.clicked.connect(self._clear_all_filters)
+        else:
+            title = QLabel("还没有命令 · 暂无数据")
+            tip = QLabel("在左侧「新建命令」添加第一条命令")
+        title.setObjectName("emptyTitle")
+        tip.setObjectName("muted")
+        row.addWidget(title)
+        row.addWidget(tip)
+        if filtered:
+            row.addWidget(clear)
+        row.addStretch(1)
+        host.setLayout(row)
+        item = QListWidgetItem()
+        item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
+        item.setSizeHint(host.sizeHint())
+        self.cmd_list.addItem(item)
+        self.cmd_list.setItemWidget(item, host)
+
+    def _append_card(self, cmd, badge_text=""):
+        """中栏条目：名字 + 关键信息 + 搜索命中小签；完整命令体只在右栏。
+
+        大结果集惰性挂载：卡片对象照常建好并计入 all_cards，但列表里先放
+        纯文本行，点中时再 setItemWidget（3000 条点击 <800ms）。阈值由
+        _refresh_left 写入 _lazy_cutoff，保持本方法签名不变（兼容既有 spy）。
+        """
+        attach = self._lazy_cutoff < 0 or len(self.all_cards) < self._lazy_cutoff
+        info = self._entry_info(cmd, badge_text)
+        hits = self._hit_fields(cmd)
+        card = (self._card_pool.get(cmd["id"]) if not attach
+                else self._card_pool.pop(cmd["id"], None))
+        if card is not None and not card.update_entry(cmd, info, hits):
+            self._card_pool.pop(cmd["id"], None)
+            card.deleteLater()
+            card = None
+        if card is None:
+            card = MidEntry(cmd, info, hits)
+            card.clicked.connect(self.select_command)
+            card.double_clicked.connect(self._on_mid_double_clicked)
+            if not attach:
+                self._card_pool[cmd["id"]] = card
         card.set_selected(cmd["id"] == self.selected_id)
-        card.clicked.connect(self.select_command)
-        card.double_clicked.connect(self._on_mid_double_clicked)
         item = QListWidgetItem()
         item.setSizeHint(QSize(10, 54))
+        item.setData(Qt.UserRole, cmd["id"])
         self.cmd_list.addItem(item)
-        self.cmd_list.setItemWidget(item, card)
+        if attach:
+            self.cmd_list.setItemWidget(item, card)
+            # setItemWidget 会给挂上的控件自动 show()；不要再逐个 show()，
+            # 3000 条时那是一次 O(n) 的布局/样式重排，实测省下约 0.6s。
+        else:
+            item.setText(cmd["alias"])
+            item.setToolTip("%s\n%s" % (cmd["alias"], info))
+            self._lazy_rows.add(cmd["id"])
         self.all_cards.append(card)
-        self.item_ids[id(item)] = cmd["id"]
-        if cmd["id"] == self.selected_id:
+        if cmd["id"] == self.selected_id and attach:
             self.cmd_list.setCurrentItem(item)
 
     def _refresh_left(self, words=None):
-        """刷新中栏：当前节点/搜索命中的全部条目，只显示名字与关键信息。"""
+        """刷新中栏：当前节点/搜索命中的全部条目，只显示名字与关键信息。
+
+        可见 QListWidget 每 addItem/setItemWidget 一个都会触发全表布局重排，
+        万级命令时单次点击左树会卡死（实测 3000 条约 9 秒）。填充期间临时
+        隐藏列表，让 Qt 走无布局的批量路径，结束再恢复（实测降到约 0.2 秒）。
+        """
         if words is None:
             words = self._search_words()
         pos = self.cmd_list.verticalScrollBar().value()
-        for i in range(self.cmd_list.count()):
-            widget = self.cmd_list.itemWidget(self.cmd_list.item(i))
-            if widget is not None:
+        was_visible = not self.cmd_list.isHidden()
+        if was_visible:
+            self.cmd_list.hide()
+        try:
+            rows = list(self._filtered_commands(words))
+            kept = {cmd["id"] for cmd in rows}
+            for i in range(self.cmd_list.count()):
+                item = self.cmd_list.item(i)
+                widget = self.cmd_list.itemWidget(item)
+                if widget is None:
+                    continue
                 # 可见卡片直接 setParent(None) 会瞬间变成顶层窗口（标题 python），
-                # 点击运行时会闪框；必须先隐藏再摘除。
+                # 点击运行时会闪框；必须先隐藏、解绑，再摘到 viewport 复用。
                 widget.hide()
+                self.cmd_list.setItemWidget(item, None)
                 widget.setParent(self.cmd_list.viewport())
-                widget.deleteLater()
-        self.cmd_list.clear()
-        self.item_ids.clear()
-        self.all_cards = []
-        rows = list(self._filtered_commands(words))
-        kind = self.nav_filter.get("kind")
-        key = self.nav_filter.get("key")
-        if words:
-            field = next((name for code, name in SEARCH_FIELDS if code == self.search_field), "全部")
-            self.mid_title.setText("🔍 搜索结果")
-            self.mid_sub.setText("关键词「%s」· %s · %s" % (
-                self.search_text.strip(), field,
-                "当前集合内" if self.local_search else "全局"))
-        else:
-            label = {"stats": "📊 总览", "all": "📋 全部命令", "cmd": "🧾 单条命令",
-                     "tag": "🏷️ 标签", "set": "📂 收藏集", "smart": "🔍 智能文件夹",
-                     "link": "🌐 链接入口"}.get(kind, "📋 全部命令")
-            self.mid_title.setText("%s · %s" % (label, key) if key else label)
-            subs = {"tag": "命令分类标签下的全部条目",
-                    "set": "收藏集及其子集合的全部条目",
-                    "smart": "满足保存条件的命令", "link": "命令体为 URL / 路径",
-                    "cmd": "单条命令", "all": "所有命令", "stats": "所有命令（右栏显示统计）"}
-            self.mid_sub.setText(subs.get(kind, "选中集合下的条目"))
-        self.mid_count.setText("%d 条" % len(rows))
-        for cmd in rows:
-            self._append_card(cmd)
-        self.cmd_list.verticalScrollBar().setValue(pos)
+                cid = item.data(Qt.UserRole)
+                if cid is not None:
+                    previous = self._card_pool.get(cid)
+                    if previous is not None and previous is not widget:
+                        previous.deleteLater()
+                    self._card_pool[cid] = widget
+                else:
+                    widget.deleteLater()
+            # 不能用 QListWidget.clear()：PySide6/Windows 下，item 的
+            # itemWidget 已解绑并 deleteLater 后，clear() 的批量销毁路径会
+            # 访问悬空的索引控件指针，实测点第二个节点就 access violation
+            # 崩溃（offscreen 平台不触发）。逐个 takeItem 走单条移除路径，
+            # 不碰那条批量逻辑，实测连续点击稳定。
+            while self.cmd_list.count():
+                self.cmd_list.takeItem(0)
+            self.all_cards = []
+            # 已从结果集消失的命令不留卡片；否则万级命令逐键搜索会堆出成千控件。
+            for cid, widget in list(self._card_pool.items()):
+                if cid not in kept:
+                    widget.deleteLater()
+                    self._card_pool.pop(cid, None)
+            kind = self.nav_filter.get("kind")
+            key = self.nav_filter.get("key")
+            if words:
+                field = next((name for code, name in SEARCH_FIELDS if code == self.search_field), "全部")
+                self.mid_title.setText("搜索结果")
+                self.mid_sub.setText("关键词「%s」· %s · %s" % (
+                    self.search_text.strip(), field,
+                    "当前集合内" if self.local_search else "全局"))
+            else:
+                label = {"stats": "总览", "all": "全部命令", "cmd": "单条命令",
+                         "tag": "标签", "set": "收藏集", "smart": "智能文件夹",
+                         "link": "链接入口"}.get(kind, "全部命令")
+                self.mid_title.setText("%s · %s" % (label, key) if key else label)
+                subs = {"tag": "命令分类标签下的全部条目",
+                        "set": "收藏集及其子集合的全部条目",
+                        "smart": "满足保存条件的命令", "link": "命令体为 URL / 路径",
+                        "cmd": "单条命令", "all": "所有命令", "stats": "所有命令（右栏显示统计）"}
+                self.mid_sub.setText(subs.get(kind, "选中集合下的条目"))
+            self.mid_count.setText("%d 条" % len(rows))
+            lazy = len(rows) > CARD_LAZY_LIMIT
+            self._lazy_cutoff = CARD_LAZY_LIMIT if lazy else -1
+            self._lazy_rows.clear()
+            for cmd in rows:
+                self._append_card(cmd)
+            if not rows:
+                # 0 条时给不可选中的引导行，区分「筛过头」与「无数据」。
+                self._append_empty_state(bool(self.commands))
+        finally:
+            if was_visible:
+                self.cmd_list.show()
+            self.cmd_list.verticalScrollBar().setValue(pos)
 
     def select_command(self, cid):
         if self.selected_id == cid:
@@ -1789,11 +2569,11 @@ class CommandPanel(QMainWindow):
         self.stack.setCurrentWidget(self.detail_scroll)
         self.detail_alias.setText(cmd["alias"])
         clear_layout(self.detail_badges)
-        type_badge = QLabel(cmd["type"])
+        type_badge = QLabel(_type_label(cmd))   # 链接入口统一显示「链接入口」，不显示 shell/open
         type_badge.setProperty("role", "metaType")
         self.detail_badges.addWidget(type_badge)
         for tag in cmd["tags"]:
-            badge = QLabel("🏷️ " + tag)
+            badge = QLabel(tag)
             badge.setProperty("role", "metaTag")
             self.detail_badges.addWidget(badge)
         count = self._run_count(cmd["id"])
@@ -1813,8 +2593,10 @@ class CommandPanel(QMainWindow):
             timeout_text = "%ss（全局已跳过）" % cmd["timeoutSec"]
         else:
             timeout_text = "%ss" % cmd["timeoutSec"]
+        parallel_text = ("互斥（拒绝重复启动）" if cmd.get("parallel") == "互斥"
+                         else "允许（可多实例并行）")
         self.detail_meta.setText("工作目录：%s    ·    超时：%s    ·    并行：%s" %
-                                 (cwd, timeout_text, cmd["parallel"]))
+                                 (cwd, timeout_text, parallel_text))
         self._fill_meta_table(cmd, count)
         hits = self._hit_fields(cmd)
         self.hit_label.setVisible(bool(hits))
@@ -1849,17 +2631,17 @@ class CommandPanel(QMainWindow):
             for text in chips or ["—"]:
                 chip = QLabel(icon + text)
                 chip.setProperty("role", role)
-                # emoji 与中文行高不同，固定高度 + 居中才不会出现 pill 高低不齐
+                # 固定高度 + 居中，避免长标签与短标签的 pill 高低不齐
                 chip.setFixedHeight(22)
                 chip.setAlignment(Qt.AlignCenter)
                 flow.addWidget(chip)
             flow.addStretch(1)
             self.meta_grid.addWidget(host, row, 1, Qt.AlignTop)
 
-        add_chips(0, "类型", [cmd["type"]], role="metaType")
-        add_chips(1, "标签", cmd["tags"], "🏷️ ", "metaTag")
-        add_chips(2, "所属集合", self._groups_of(cmd["id"]), "📂 ", "metaSet")
-        add_chips(3, "智能文件夹", self._smarts_of(cmd), "🔍 ", "metaSmart")
+        add_chips(0, "类型", [_type_label(cmd)], role="metaType")
+        add_chips(1, "标签", cmd["tags"], role="metaTag")
+        add_chips(2, "所属集合", self._groups_of(cmd["id"]), role="metaSet")
+        add_chips(3, "智能文件夹", self._smarts_of(cmd), role="metaSmart")
         last_ts = (self.usage.get(cmd["id"]) or {}).get("last_ts", 0)
         recent = ("第 %d 次 · %s" % (count, self._time_badge(last_ts))) if count else "未运行"
         for row, key, value in ((4, "运行次数", "%d 次" % count),
@@ -1874,13 +2656,23 @@ class CommandPanel(QMainWindow):
     def _refresh_detail_buttons(self):
         cmd = self._find_command(self.selected_id)
         if cmd is None:
+            self.blocked_btn.setVisible(False)
+            self.running_badge.setVisible(False)
             return
         running = self.is_running(cmd["id"])
         self.run_btn.setText("■ 中断" if running else "▶ 运行")
         self.run_btn.setProperty("role", "danger" if running else "primary")
         refresh_style(self.run_btn)
         self.run_btn.setEnabled(True)
-        self.blocked_btn.setVisible(running and cmd["parallel"] == "互斥")
+        # 运行中只有一个动作按钮：互斥占用不再显示禁用的「▶ 运行」。
+        self.blocked_btn.setVisible(False)
+        badge = self.running_badge
+        mutual_running = bool(running and cmd.get("parallel") == "互斥")
+        badge.setVisible(mutual_running)
+        if mutual_running:
+            badge.setText("已有实例 · 互斥中")
+            badge.setToolTip("「%s」已有实例正在运行；点「■ 中断」结束当前实例后再运行"
+                             % cmd["alias"])
 
     def _refresh_stats(self):
         self.stat_labels["count"].setText(str(len(self.commands)))
@@ -1929,6 +2721,7 @@ class CommandPanel(QMainWindow):
     def _persist(self):
         self._derived_sets_cache = None   # 命令/标签可能已变，派生集合缓存失效
         self._group_map_cache = None
+        self._smart_hits_cache = None
         self.settings["skipTimeout"] = self.skip_timeout
         self.settings["ui"] = self.ui_layout
         self.settings["tag_defs"] = self.tag_defs
@@ -1937,6 +2730,125 @@ class CommandPanel(QMainWindow):
             self._status("写回 commands.json 失败：%s" % error, 8000)
             return False
         return True
+
+    # ---------------- 配置快照导入 / 导出 ----------------
+    def _current_bundle(self):
+        """当前内存配置的普通 dict 快照（深拷贝由 export_bundle 负责）。"""
+        # tag_defs 单一真源是 self.tag_defs：导出/合并前先同步回 settings，
+        # 否则导入替换 settings 后旧描述会被 _persist 写回磁盘覆盖。
+        self.settings["tag_defs"] = self.tag_defs
+        return export_bundle(self.commands, self.settings, self.usage)
+
+    def _export_config(self, path=None):
+        """导出 JSON 快照；path 为空时弹保存对话框。返回是否为成功导出。"""
+        if not path:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "导出命令配置", "commandmap_config.json", "JSON 文件 (*.json)")
+        if not path:
+            return False
+        try:
+            bundle = self._current_bundle()
+            # 复用公共原子写：临时文件 + fsync + os.replace，失败时原快照不受损。
+            error = atomic_write_json(path, bundle)
+            if error:
+                raise OSError(error)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return False
+        self._status("已导出 %d 条命令到：%s" % (len(bundle["commands"]), path))
+        return True
+
+    def _do_import(self, path, mode="merge"):
+        """可测试的导入内核：先严格校验，成功后整体替换内存状态并原子落盘。
+
+        任何校验/读文件/合并/落盘失败都保留原有 commands / settings / usage /
+        tag_defs 不变（内存与磁盘哈希均不变），并把失败原因返回给用户。
+        返回 (成功?, 提示文本)。
+        """
+        try:
+            with open(path, "r", encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            return False, "读取导入文件失败：%s" % exc
+        try:
+            error, incoming = validate_import_bundle(data)
+        except (ValueError, KeyError, TypeError) as exc:
+            return False, "导入校验失败：%s（原配置未改动）" % exc
+        if error:
+            return False, "导入校验失败：%s（原配置未改动）" % error
+        # 替换前保存全部会被改到的内存状态；失败时整组回滚，不留半份导入。
+        old = {
+            "commands": self.commands, "settings": self.settings, "usage": self.usage,
+            "skip_timeout": self.skip_timeout, "sets": self.sets, "smarts": self.smarts,
+            "ui_layout": self.ui_layout, "tag_defs": self.tag_defs,
+            "selected_id": self.selected_id, "nav_filter": self.nav_filter,
+        }
+        disk_written = False
+        try:
+            commands, settings, usage = merge_import_bundle(
+                self._current_bundle(), incoming, mode)
+            self.commands = commands
+            self.settings = settings
+            self.usage = usage
+            self.skip_timeout = bool(settings.get("skipTimeout"))
+            self.sets = settings.get("sets", [])
+            self.smarts = settings.get("smarts", [])
+            imported_defs = settings.get("tag_defs", {})
+            self.tag_defs = imported_defs if isinstance(imported_defs, dict) else {}
+            self.ui_layout = dict(old["ui_layout"]) if isinstance(
+                old["ui_layout"], dict) else {}
+            if not self._persist():
+                raise RuntimeError("写回配置失败")
+            disk_written = True
+            if self.selected_id not in {c["id"] for c in self.commands}:
+                self.selected_id = None
+            self.nav_filter = {"kind": "all", "key": None, "path": "freq"}
+            self._refresh_all()
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+            self.commands = old["commands"]
+            self.settings = old["settings"]
+            self.usage = old["usage"]
+            self.skip_timeout = old["skip_timeout"]
+            self.sets = old["sets"]
+            self.smarts = old["smarts"]
+            self.ui_layout = old["ui_layout"]
+            self.tag_defs = old["tag_defs"]
+            self.selected_id = old["selected_id"]
+            self.nav_filter = old["nav_filter"]
+            if disk_written:
+                # 已落盘但后续步骤失败：用旧状态原子写回，磁盘哈希也回到原值。
+                save_config(CONFIG_PATH, old["commands"], old["settings"], old["usage"])
+            return False, "导入失败：%s（已回滚，原配置未改动）" % exc
+        return True, "导入成功（%s）：%d 条命令" % (
+            "替换" if mode == "replace" else "合并", len(self.commands))
+
+    def _import_config(self, path=None, mode=None):
+        """产品内入口：选文件 → 选模式 → 调 _do_import；结果写状态栏。"""
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "导入命令配置", "", "JSON 文件 (*.json)")
+        if not path:
+            return False
+        if mode is None:
+            box = QMessageBox(self)
+            box.setWindowTitle("导入模式")
+            box.setText("合并(merge)：保留本地并追加新项；替换(replace)：整包覆盖本地配置。")
+            merge_btn = box.addButton("合并 (merge)", QMessageBox.AcceptRole)
+            replace_btn = box.addButton("替换 (replace)", QMessageBox.DestructiveRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is merge_btn:
+                mode = "merge"
+            elif clicked is replace_btn:
+                mode = "replace"
+            else:
+                return False
+        ok, message = self._do_import(path, mode)
+        self._status(message, 8000)
+        if not ok:
+            QMessageBox.warning(self, "导入失败", message)
+        return ok
 
     def _on_skip_timeout(self, checked):
         """全局超时开关：即时持久化，并对运行中的实例立即生效（停掉超时定时器）。"""
@@ -1956,7 +2868,7 @@ class CommandPanel(QMainWindow):
         is_new = cid is None
         if is_new:
             command = {"id": unique_id(self.commands), "alias": "", "type": "shell", "body": "",
-                       "tags": [preset_tag] if preset_tag else [], "note": "", "cwd": "",
+                       "tags": [preset_tag] if preset_tag else [], "note": "", "cwd": "", "env": {},
                        "timeoutSec": 30, "parallel": "允许"}
         else:
             command = self._find_command(cid)
@@ -1999,12 +2911,28 @@ class CommandPanel(QMainWindow):
         if cmd is None:
             self._status("命令不存在：%s" % cid)
             return
-        if self.is_running(cid):
-            self._status("「%s」已有运行中的实例（%s），不能重复启动" %
-                         (cmd["alias"], cmd["parallel"]))
+        running = list(self.active_by_id.get(cid, ()))
+        if running and cmd.get("parallel") == "互斥":
+            # 互斥：拒绝并发，按钮置灰 + 状态提示（唯一 observable 的拒绝行为）。
+            self._status("「%s」互斥：已有运行中的实例，不能重复启动" % cmd["alias"])
             return
+        if running:
+            # 允许：同一命令可并行多个实例（active_by_id 本就是实例集合）。
+            self._status("「%s」已并行启动第 %d 个实例" %
+                         (cmd["alias"], len(running) + 1))
         if not cmd["body"].strip():
             self._status("命令体为空：%s" % cmd["alias"])
+            return
+        # 链接入口不是可执行脚本：交给系统默认程序打开，不能起 QProcess。
+        # 按 body 判定优先，覆盖「type=open 被编辑框降成 shell」的旧配置。
+        if is_link_target(cmd.get("body")) or cmd.get("type") == "open":
+            target = cmd["body"].strip()
+            err = open_target(target)
+            if err:
+                self._status("打开失败：%s（%s）" % (target, err), 8000)
+                QMessageBox.warning(self, "打开失败", "%s\n%s" % (target, err))
+            else:
+                self._status("已打开：%s" % target)
             return
 
         self.record_seq += 1
@@ -2048,9 +2976,13 @@ class CommandPanel(QMainWindow):
         self._refresh_detail_buttons()
         self._refresh_stats()
         self._refresh_records_view()
-        self._status("运行中：%s（PID %s）" % (cmd["alias"], state.proc.processId() or "启动中"))
+        instance_note = (" · 第 %d 个实例" % len(running)
+                         if running and cmd.get("parallel") != "互斥" else "")
+        self._status("运行中：%s（PID %s）%s" %
+                     (cmd["alias"], state.proc.processId() or "启动中", instance_note))
         if cmd["parallel"] == "互斥":
-            self._status("「%s」互斥运行中：重复运行按钮已置灰" % cmd["alias"], 6000)
+            self._status("「%s」互斥运行中：状态栏显示「已有实例」徽标，点「■ 中断」可结束"
+                         % cmd["alias"], 6000)
 
     def _start_line(self, state):
         """一次性整段启动：三种类型都在真实解释器里跑完整脚本，行间状态保留。"""
@@ -2071,7 +3003,8 @@ class CommandPanel(QMainWindow):
         # 临时脚本再交给真实解释器。cd / 变量 / 缩进块因此与终端粘贴执行一致。
         # PYTHONUNBUFFERED=1：子进程 stdout 不做块缓冲，print 一行就实时转发一行；
         # python 再叠加 -u 双保险；shell/cmd 脚本里内嵌的 python 也因此实时输出。
-        proc.setProcessEnvironment(_unbuffered_env())
+        cmd_env = state.cmd.get("env") or {}
+        proc.setProcessEnvironment(_unbuffered_env(cmd_env))
         if typ != "shell":
             try:
                 state.script_path = prepare_script(state.cmd)
@@ -2084,7 +3017,11 @@ class CommandPanel(QMainWindow):
         body = state.cmd["body"]
         script = state.script_path
         if os.name == "nt":
-            spec = {"cwd": effective_cwd, "env": {"PYTHONUNBUFFERED": "1"}}
+            # runner 在隐藏窗口里用 subprocess 启动真实子进程，环境不继承 QProcess
+            # 的设置，必须把同一份覆盖序列化进 payload。
+            spec_env = {"PYTHONUNBUFFERED": "1"}
+            spec_env.update(cmd_env)
+            spec = {"cwd": effective_cwd, "env": spec_env}
             if typ == "cmd":
                 spec["cmdline"] = 'cmd.exe /c "%s"' % script   # 路径加引号，兼容空格
             elif typ == "shell":
@@ -2131,23 +3068,45 @@ class CommandPanel(QMainWindow):
     def _feed(self, state, data, is_error):
         if state.done or not data:
             return
+        decoders = getattr(state, "decoders", None)
+        decoder = (decoders[is_error] if decoders is not None
+                   else getattr(state, "decoder", None))
+        if decoder is None:
+            return
+        if decoders is None:
+            state.last_decoder_is_error = is_error   # 旧单流状态的收尾归因
         # 日志是完整事实：先按原始字节全量解码落盘，UI 1MB 截断只作用于展示层。
-        text = state.decoder.decode(data)
+        text = decoder.decode(data)
         if text:
             self._log_output(state, text, is_error)
         if state.truncated:
             return
+        # 取 UI 专用解码器（兼容尚未带 ui_decoders 的旧 RunState/桩）。
+        ui_decoders = getattr(state, "ui_decoders", None)
+        ui_dec = (ui_decoders[is_error] if ui_decoders is not None
+                  else getattr(state, "ui_decoder", None))
+        if ui_dec is None:
+            ui_dec = OutputDecoder()
+            if ui_decoders is not None:
+                ui_decoders[is_error] = ui_dec
+            else:
+                state.ui_decoder = ui_dec
         size = len(data)
         if state.total_bytes + size > OUTPUT_LIMIT:
             room = max(0, OUTPUT_LIMIT - state.total_bytes)
-            # 独立解码器只消费 UI 前缀，避免污染日志解码器的跨段字节缓冲。
-            ui_text = OutputDecoder().decode(data[:room]) if room else ""
+            # 复用独立解码器只消费 UI 前缀：它逐块同步过 pending（含跨块多字节
+            # 的引导字节），room 切在字符中间时只留尾部 pending、立即返回已
+            # 解码前缀，不会出现替换符，也不污染日志解码器的字节缓冲。
+            ui_text = ui_dec.decode(data[:room]) if room else ""
             if ui_text:
                 state.record.append(ui_text, is_error)
             state.total_bytes = OUTPUT_LIMIT
             state.truncated = True
             state.record.append_system("⚠ 单次运行输出超过 1MB，后续内容已截断（日志仍完整）")
         else:
+            # 非截断块：让 UI 解码器同步同一字节流（只维护 pending/编码，
+            # 输出不重复落 UI——正式展示仍走上面日志解码器的 text）。
+            ui_dec.decode(data)
             state.total_bytes += size
             if text:
                 state.record.append(text, is_error)
@@ -2155,13 +3114,15 @@ class CommandPanel(QMainWindow):
     def _on_finished(self, state, code):
         if state.done:
             return
-        # 快速退出的进程可能在事件循环处理 readyRead 前结束：收尾时再抽干管道
-        # 窗口关闭/解释器退出时 C++ 对象可能已析构，这里静默跳过收尾读取
+        # 快速退出的进程可能在事件循环处理 readyRead 前结束：收尾时再抽干管道。
+        # 窗口关闭/解释器退出时 C++ 对象可能已析构，那只放弃「补读」，绝不能
+        # 提前 return：否则状态停在「运行中」、计时器不清理，留下幽灵卡。
+        stdout_data = stderr_data = b""
         try:
             stdout_data = state.proc.readAllStandardOutput().data()
             stderr_data = state.proc.readAllStandardError().data()
         except RuntimeError:
-            return
+            pass
         self._feed(state, stdout_data, False)
         self._feed(state, stderr_data, True)
         state.record.flush()
@@ -2224,12 +3185,35 @@ class CommandPanel(QMainWindow):
             self._log_note(state, "脚本已保留：%s" % path)
 
     def _finish(self, state, key, text, detail=""):
+        # 最后一块若正好停在 UTF-8/GBK 多字节中间，解码器会把它暂存到下一块；
+        # 进程已退出不会再有下一块，收尾时必须按替换符落地，不能静默吞字。
+        decoders = getattr(state, "decoders", None)
+        if decoders is None:
+            legacy = getattr(state, "decoder", None)
+            decoders = ({getattr(state, "last_decoder_is_error", False): legacy}
+                        if legacy is not None else {})
+        for is_error, decoder in decoders.items():
+            if decoder is None:
+                continue
+            tail = decoder.flush()
+            if tail:
+                self._log_output(state, tail, is_error)
+                if not getattr(state, "truncated", False):
+                    state.record.append(tail, is_error)
         self._flush_log_lines(state)     # 先补齐末行，再写脚本路径与收尾行
         self._settle_script(state, key == "success")
         state.done = True
         for timer in (state.timeout_timer, state.kill_timer, state.elapsed_timer):
             if timer is not None:
                 timer.stop()
+        # QProcess 显式排队回收：即使 _on_finished 的补读路径遇到 C++ 对象已
+        # 析构，也不会把 proc 挂在主窗口上一直留到程序退出。
+        proc = getattr(state, "proc", None)
+        if proc is not None and hasattr(proc, "deleteLater"):
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass
         record = state.record
         record.set_status(key, text, detail)
         record.set_pid(0)
@@ -2260,9 +3244,12 @@ class CommandPanel(QMainWindow):
     def _trim_records(self):
         while len(self.records) > HISTORY_LIMIT:
             rec = self.records.pop()
-            layout = rec.parent().layout() if rec.parent() else None
-            if layout is not None:
-                layout.removeWidget(rec)
+            # 记录卡跨详情/统计页复用：可能挂在任一布局，也可能已被摘下只留在
+            # 宿主控件（clear_layout(reuse=True)）；按布局内容查找，找不到就直接销毁。
+            for layout in (self.detail_records_layout, self.global_records_layout):
+                if layout.indexOf(rec) >= 0:
+                    layout.removeWidget(rec)
+                    break
             rec.hide()
             rec.setParent(self)
             rec.deleteLater()
@@ -2304,5 +3291,6 @@ def main():
     app.setWindowIcon(make_app_icon())
     app.setStyleSheet(QSS)          # 唯一一次全局样式设置
     window = CommandPanel()
+    apply_theme(app, window.ui_theme, window.ui_font_scale)
     window.show()
     sys.exit(app.exec())

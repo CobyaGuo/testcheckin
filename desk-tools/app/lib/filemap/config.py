@@ -10,6 +10,13 @@ import json
 import os
 from pathlib import Path
 
+try:
+    from ..common.atomic import atomic_write_json
+    from ..common.fields import MISSING, as_dict, as_list, as_str, read_json_file
+except ImportError:                       # 顶层 filemap 包（app/lib 直接入 sys.path）
+    from common.atomic import atomic_write_json
+    from common.fields import MISSING, as_dict, as_list, as_str, read_json_file
+
 _TOOLS_DIR = Path(__file__).resolve().parents[2]   # desk-tools/
 CFG_DIR = _TOOLS_DIR / "cfg"
 CONFIG_PATH = CFG_DIR / "filemap.json"
@@ -37,6 +44,8 @@ DEFAULTS = {
     # 首次启动引导：三句话讲清标签/搜索/链接这三个核心价值点
     "onboarding_seen": False,
     "fav_tree": True,          # 标签分区是核心价值，侧栏默认展开而非藏起来
+    # 左侧树状态：收藏树按稳定 key 记录选中/展开，目录树按绝对路径记录选中
+    "ui": {"navSelected": "", "navExpanded": {}, "fsSelected": ""},
 }
 
 
@@ -63,7 +72,10 @@ def _valid_favorite(fav):
             and isinstance(fav.get("path"), str) and fav["path"].strip())
 
 
-def load():
+def load(defaults=None):
+    """加载配置。defaults=None 哨兵：在调用时读取当前 DEFAULTS，
+    避免把可变字典写进默认参数而在模块导入时就被求值/共享。"""
+    defaults = DEFAULTS if defaults is None else defaults
     cfg = {}
     # 品牌改名前的用户配置：新文件不存在而旧文件在时自动接管，标签/收藏/链接资产不丢
     try:
@@ -77,16 +89,18 @@ def load():
     except Exception as e:
         _warn("旧配置接管失败：%s" % e)
         cfg = {}
-    try:
-        cfg = json.loads(Path(CONFIG_PATH).read_text(encoding="utf-8"))
-        if not isinstance(cfg, dict):
-            raise ValueError("根节点不是对象")
-    except FileNotFoundError:
+    raw, err = read_json_file(CONFIG_PATH)
+    if raw is MISSING:
         pass                      # 首次运行，无配置属正常
-    except Exception as e:
-        _warn("配置读取失败，已按默认设置启动：%s" % e)
+    elif err is not None:
+        _warn("配置读取失败，已按默认设置启动：%s" % err)
         cfg = {}
-    merged = json.loads(json.dumps(DEFAULTS, ensure_ascii=False))
+    elif not isinstance(raw, dict):
+        _warn("配置读取失败，已按默认设置启动：根节点不是对象")
+        cfg = {}
+    else:
+        cfg = raw
+    merged = json.loads(json.dumps(defaults, ensure_ascii=False))
     for k, v in cfg.items():
         merged[k] = v             # 保留 theme/split_sizes/file_tags 等扩展字段
 
@@ -103,7 +117,8 @@ def load():
             merged["favorites"] = good
     elif favs is not None:
         _warn("收藏配置格式错误，已按默认常用目录启动")
-        merged["favorites"] = json.loads(json.dumps(DEFAULTS["favorites"]))
+        merged["favorites"] = json.loads(json.dumps(
+            defaults.get("favorites") or DEFAULTS.get("favorites", [])))
 
     # 收藏集格式损坏会让切换下拉/右键菜单构建时崩溃，逐项容错
     sets = merged.get("fav_sets")
@@ -111,7 +126,7 @@ def load():
         _warn("收藏集配置格式错误，已忽略")
         merged["fav_sets"] = {}
     elif isinstance(sets, dict):
-        merged["fav_sets"] = {k: v for k, v in sets.items() if isinstance(v, list)}
+        merged["fav_sets"] = {k: v for k, v in as_dict(sets).items() if isinstance(v, list)}
 
     # 链接描述表损坏时忽略，避免 tooltip 组装抛异常
     notes = merged.get("link_notes")
@@ -119,7 +134,7 @@ def load():
         _warn("链接描述配置格式错误，已忽略")
         merged["link_notes"] = {}
     elif isinstance(notes, dict):
-        merged["link_notes"] = {k: v for k, v in notes.items()
+        merged["link_notes"] = {k: v for k, v in as_dict(notes).items()
                                 if isinstance(k, str) and isinstance(v, str)}
     # 虚拟链接表：只接受字段完整的条目，损坏时忽略，避免 UI 组装抛异常
     links = merged.get("links")
@@ -127,11 +142,11 @@ def load():
         _warn("虚拟链接配置格式错误，已忽略")
         merged["links"] = []
     elif isinstance(links, list):
-        merged["links"] = [x for x in links
+        merged["links"] = [x for x in as_list(links)
                            if isinstance(x, dict) and x.get("path") and x.get("url")]
-    if not isinstance(merged.get("links_dir"), str):
+    if as_str(merged.get("links_dir"), None) is None:
         # DEFAULTS 可能被测试/嵌入方替换成最小字典，不能假设键一定存在
-        merged["links_dir"] = DEFAULTS.get("links_dir") or os.path.join(
+        merged["links_dir"] = defaults.get("links_dir") or os.path.join(
             os.path.expanduser("~"), "Links")
 
     # panes 结构损坏同样会导致主窗口构建失败
@@ -140,7 +155,19 @@ def load():
             or any(not isinstance(p, dict) or not isinstance(p.get("tabs"), list)
                    for p in panes)):
         _warn("面板配置格式错误，已按默认布局启动")
-        merged["panes"] = json.loads(json.dumps(DEFAULTS["panes"]))
+        merged["panes"] = json.loads(json.dumps(
+            defaults.get("panes") or DEFAULTS.get("panes", [])))
+
+    # active_pane 越界会让 MainWindow.active_pane() 直接 IndexError 启动失败。
+    # 统一在 load 阶段归一到 [0, 1]（双栏布局），main 侧再做一次防御。
+    active = merged.get("active_pane", 0)
+    try:
+        idx = int(active)
+    except (TypeError, ValueError):
+        idx = 0
+    if idx != active or idx not in (0, 1):
+        _warn("活动面板配置无效（%r），已归一到 %d" % (active, max(0, min(1, idx))))
+    merged["active_pane"] = max(0, min(1, idx))
 
     # 旧颜色标签 → 命名层级标签：启动时一次性迁移并落盘
     from . import tags
@@ -150,14 +177,13 @@ def load():
 
 
 def save(cfg):
-    """原子写入；失败时记录告警并返回 False（不再静默丢弃用户改动）。"""
-    try:
-        path = Path(CONFIG_PATH)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
-        return True
-    except Exception as e:
-        _warn("配置保存失败，本次改动未落盘：%s" % e)
-        return False
+    """原子写入：同目录临时文件 → flush → fsync → os.replace。
+
+    filemap.json 存的是标签/链接/面板等用户资产，掉电时不能以「已替换但内容
+    未落盘」的状态损坏；与 commandmap / sshmap 的原子写保持同一强度。
+    失败时记录告警并返回 False（不再静默丢弃用户改动）。
+    """
+    err = atomic_write_json(
+        Path(CONFIG_PATH), cfg,
+        on_error=lambda text: _warn("配置保存失败，本次改动未落盘：%s" % text))
+    return err is None

@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """CommandMap 本地命令面板：对话框：命令编辑、标签统计。"""
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFrame,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLayout,
                                QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-                               QScrollArea, QSpinBox, QRadioButton, QVBoxLayout, QWidget)
+                               QScrollArea, QRadioButton, QVBoxLayout, QWidget)
 
 from .common import *  # noqa: F403
-from .widgets import UI_FONT, refresh_style, CodeHighlighter, TimeoutSpinBox
+from .config import format_env_text, parse_env_text
+from .widgets import CodeHighlighter, TimeoutSpinBox
 
 class NameDescDialog(QDialog):
     """通用「名称 + 描述」编辑：收藏集 / 标签 / 链接入口共用。
@@ -155,6 +155,16 @@ class CommandDialog(QDialog):
         self.cwd_edit.setPlaceholderText("留空则使用启动目录")
         root.addLayout(self._row("工作目录", self.cwd_edit))
 
+        # 命令级环境变量：每行 KEY=VALUE，显式值覆盖默认 PYTHONUNBUFFERED=1；
+        # 留空则完全继承系统环境。PowerShell 类型接入时用它注入 PSModulePath 等。
+        self.env_edit = QPlainTextEdit(format_env_text(command.get("env")))
+        self.env_edit.setMinimumHeight(56)
+        self.env_edit.setPlaceholderText("环境变量覆盖（可选），每行 KEY=VALUE\n例如：NO_COLOR=1")
+        self.env_edit.setToolTip(
+            "每行一个 KEY=VALUE；# 开头为注释。\n"
+            "这里的值会覆盖系统同名环境变量（含默认 PYTHONUNBUFFERED=1）。")
+        root.addLayout(self._row("环境变量", self.env_edit))
+
         self.timeout_spin = TimeoutSpinBox()
         self.timeout_spin.setValue(command["timeoutSec"])
         self.timeout_spin.setToolTip(
@@ -282,7 +292,8 @@ class CommandDialog(QDialog):
             "tags": [t for t, cb in self.tag_checkboxes.items() if cb.isChecked()],
             "note": self.note_edit.toPlainText(),
             "cwd": self.cwd_edit.text().strip(),
-            "timeoutSec": self.timeout_spin.value(),
+            "env": parse_env_text(self.env_edit.toPlainText()),
+            "timeoutSec": self.timeout_spin.commit(),
             "parallel": parallel,
         }
 

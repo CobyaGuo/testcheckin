@@ -41,10 +41,12 @@ def scan_invalid(cfg, exists=os.path.exists):
     cache = {}
 
     def alive(path):
+        # 与 show_tag / aggregate 同口径：虚拟链接虽不在磁盘上，仍是有效标签记录。
+        # 裸 exists() 会把它们误报成失效项，体检框「全选清理」将抹掉其标签关联。
         key = str(path or "")
         if key not in cache:
             try:
-                cache[key] = bool(exists(key))
+                cache[key] = bool(tags.alive(cfg, key, exists))
             except Exception:
                 cache[key] = False
         return cache[key]
@@ -133,6 +135,8 @@ def clean_selected(cfg, rows):
         _url, embedded = tags.read_link_file(path)
         if embedded:
             tags.set_link_note(cfg, path, embedded)
+            # 仅在确有回写时加键：老调用方拿到精确 {"tag","fav"} 的断言不受影响
+            removed["link"] = removed.get("link", 0) + 1
     tag_paths = [r["path"] for r in rows if r.get("kind") == "tag"]
     ftags = cfg.get("file_tags")
     if isinstance(ftags, dict) and tag_paths:
@@ -168,6 +172,14 @@ def _md_escape(text):
     return str(text or "").replace("[", "\\[").replace("]", "\\]").replace("\n", " ")
 
 
+def _md_dest(path):
+    """Markdown 链接目标：含空格/括号时用尖括号包裹，避免路径被截断。"""
+    p = str(path or "")
+    if any(ch in p for ch in " ()<>"):
+        return "<%s>" % p.replace("<", "%3C").replace(">", "%3E")
+    return p
+
+
 def _fmt_at(ts):
     return tags._fmt_time(ts) or "-"
 
@@ -190,13 +202,13 @@ def export_markdown(cfg, exists=os.path.exists, when=None):
              "> 标签 %d 个 · 收藏 %d 条 · 失效标签记录 %d 条 · 失效收藏 %d 条"
              % (s["tags"], s["favorites"], s["ghost_tags"], s["ghost_favs"]), ""]
 
-    # 路径 → 是否已失效（一次 exists，全篇复用）
+    # 路径 → 是否已失效（与 scan_invalid / 聚合视图同口径，虚拟链接不算失效）
     alive_cache = {}
     def ghost(path):
         key = str(path or "")
         if key not in alive_cache:
             try:
-                alive_cache[key] = not bool(exists(key))
+                alive_cache[key] = not bool(tags.alive(cfg, key, exists))
             except Exception:
                 alive_cache[key] = True
         return alive_cache[key]
@@ -231,7 +243,7 @@ def export_markdown(cfg, exists=os.path.exists, when=None):
             tail = " — %s" % link if link else ""
             mark = (" " + GHOST_TEXT) if ghost(path) else ""
             lines.append("- [%s](%s) — %s%s%s"
-                         % (_md_escape(os.path.basename(str(path))), path,
+                         % (_md_escape(os.path.basename(str(path))), _md_dest(path),
                             _fmt_at(rec.get("at")), tail, mark))
         lines.append("")
 
@@ -248,7 +260,8 @@ def export_markdown(cfg, exists=os.path.exists, when=None):
         for f in valid:
             path = str(f.get("path") or "")
             mark = (" " + GHOST_TEXT) if ghost(path) else ""
-            lines.append("- [%s](%s)%s" % (_md_escape(f.get("name") or path), path, mark))
+            lines.append("- [%s](%s)%s" % (_md_escape(f.get("name") or path),
+                                            _md_dest(path), mark))
         lines.append("")
     if not any_fav:
         lines.append("（暂无收藏）")
@@ -257,11 +270,33 @@ def export_markdown(cfg, exists=os.path.exists, when=None):
 
 
 IMPORT_KEYS = ("tag_defs", "file_tags", "favorites", "fav_sets",
-               "link_notes", "links_dir", "smart_folders", "onboarding_seen")
+               "link_notes", "links", "links_dir", "smart_folders",
+               "onboarding_seen")
+
+
+def validate_snapshot(data):
+    """导入前完整校验：返回错误文本，None 表示可安全导入。
+
+    数据层 import_snapshot 会忽略畸形字段，但 UI 整表替换时必须先校验，
+    避免「替换了合法表、畸形表被跳过」造成半套配置。
+    """
+    if not isinstance(data, dict) or data.get("app") not in (None, "filemap", "commander"):
+        return "文件不是 filemap 备份快照"
+    for key in IMPORT_KEYS:
+        if key not in data:
+            continue
+        value = data[key]
+        if key in ("tag_defs", "file_tags", "fav_sets", "link_notes") \
+                and not isinstance(value, dict):
+            return "备份字段 %s 格式错误（应为对象）" % key
+        if key in ("favorites", "links", "smart_folders") \
+                and not isinstance(value, list):
+            return "备份字段 %s 格式错误（应为数组）" % key
+    return None
 
 
 def import_snapshot(cfg, data, mode="merge"):
-    """从 JSON 快照恢复标签/收藏/链接描述；返回实际导入的键名列表。
+    """从 JSON 快照恢复标签/收藏/虚拟链接/智能文件夹；返回实际导入的键名列表。
 
     merge：同名以快照为准，其余本地数据保留；replace：整表替换。
     只认 IMPORT_KEYS，避免快照里的 summary/invalid 等元数据污染配置。
@@ -285,7 +320,7 @@ def import_snapshot(cfg, data, mode="merge"):
                 if not isinstance(dest, dict):
                     dest = cfg[key] = {}
                 dest.update(value)
-        elif key in ("favorites", "smart_folders"):
+        elif key in ("favorites", "links", "smart_folders"):
             if not isinstance(value, list):
                 continue
             if mode == "replace":
@@ -304,7 +339,7 @@ def import_snapshot(cfg, data, mode="merge"):
 
 
 def export_json(cfg, exists=os.path.exists, when=None):
-    """全量快照：tag_defs/file_tags/fav_sets/favorites/link_notes + 时间戳 + 失效清单。"""
+    """全量快照：标签/收藏/虚拟链接/智能文件夹/引导状态 + 时间戳 + 失效清单。"""
     cfg = cfg if isinstance(cfg, dict) else {}
     rows = scan_invalid(cfg, exists)
     snapshot = {
@@ -315,7 +350,10 @@ def export_json(cfg, exists=os.path.exists, when=None):
         "favorites": cfg.get("favorites") or [],
         "fav_sets": cfg.get("fav_sets") or {},
         "link_notes": cfg.get(tags.LINK_NOTES) or {},
+        "links": cfg.get("links") or [],
         "links_dir": cfg.get("links_dir") or "",
+        "smart_folders": cfg.get("smart_folders") or [],
+        "onboarding_seen": cfg.get("onboarding_seen", False),
         "summary": summary(cfg, invalid=rows),
         "invalid": rows,
     }

@@ -6,7 +6,7 @@
 - FavoritesTree：左侧收藏树面板，含收藏集（第一层目录、可嵌套子集，浏览器
   书签式）、智能文件夹、标签三个分区；支持名称含"/"的分组，右键管理，单击跳转。
 """
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QMenu, QProgressBar,
                                QPushButton, QTreeWidget, QTreeWidgetItem,
@@ -38,22 +38,46 @@ class QueueDialog(QDialog):
         h.addWidget(btn)
         v.addLayout(h)
         queue.changed.connect(self.refresh)
+        self._rows = {}          # id(queue item) -> QTreeWidgetItem，增量复用
         self.refresh()
 
+    @staticmethod
+    def _row_values(it):
+        return [it["desc"], it["cur"], it["status"], "%d%%" % it["percent"]]
+
     def refresh(self):
-        self.tree.clear()
+        """每个进度块都发 changed；只在新增/字段变化时改行，不再全量 clear。"""
+        alive = set()
         for it in self.queue.items:
-            QTreeWidgetItem(self.tree, [it["desc"], it["cur"],
-                                        it["status"], "%d%%" % it["percent"]])
+            key = id(it)
+            alive.add(key)
+            values = self._row_values(it)
+            row = self._rows.get(key)
+            if row is None:
+                self._rows[key] = QTreeWidgetItem(self.tree, values)
+                continue
+            for col, value in enumerate(values):
+                if row.text(col) != value:
+                    row.setText(col, value)
+        for key in [k for k in self._rows if k not in alive]:
+            row = self._rows.pop(key)
+            idx = self.tree.indexOfTopLevelItem(row)
+            if idx >= 0:
+                self.tree.takeTopLevelItem(idx)
 
 
 class QueueBar(QWidget):
-    """底部常驻操作队列栏。"""
+    """底部操作队列栏：有任务才显示，任务结束后自动隐藏。"""
+
+    HIDE_DELAY_MS = 3000
 
     def __init__(self, queue, parent=None):
         super().__init__(parent)
         self.queue = queue
         self.setObjectName("queueBar")
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
 
         self.btn_open = QPushButton("队列")
         self.btn_open.setFlat(True)
@@ -82,13 +106,17 @@ class QueueBar(QWidget):
                 self.lb_info.setText("最近操作已完成：%s" % self.queue.items[-1]["desc"])
                 self.bar.setValue(100)
                 self.show()
+                self._hide_timer.start(self.HIDE_DELAY_MS)   # 无任务时自动收起
             else:
+                self._hide_timer.stop()
                 self.hide()
             return
+        self._hide_timer.stop()
         it = active[-1]
         self.show()
         self.lb_info.setText("操作 %d 项    运行中 %d    当前：%s"
-                             % (len(active), len(active), it["cur"] or it["desc"]))
+                             % (len(self.queue.items), len(active),
+                                it["cur"] or it["desc"]))
         self.bar.setValue(it["percent"])
 
     def _open_dialog(self):
@@ -121,12 +149,16 @@ class FavoritesTree(QWidget):
         self._cur_set = ""   # 最近操作集合（""=常用目录），仅内部状态，无下拉 UI
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
-        # 展开状态跨 reload 保持：重建期间用 _restoring 屏蔽信号
-        self._expanded_keys = set()
-        self._seen_keys = set()
+        # 展开/选中状态跨 reload 与重启保持：重建期间用 _restoring 屏蔽信号
+        ui = self._ui()
+        saved = ui.get("navExpanded")
+        self._expanded_state = dict(saved) if isinstance(saved, dict) else {}
+        self._expanded_keys = {k for k, on in self._expanded_state.items() if on}
+        self._seen_keys = set(self._expanded_state)
         self._restoring = False
         self.tree.itemExpanded.connect(self._on_item_expanded)
         self.tree.itemCollapsed.connect(self._on_item_collapsed)
+        self.tree.currentItemChanged.connect(self._on_current_changed)
         # 单击即打开（收藏目录/收藏文件/智能文件夹）。原来只接双击，单击无响应；
         # 改单击后不再接双击，避免收藏文件被系统程序打开两次。QTreeWidget 对有
         # 子项的分组节点单击会展开，_open 对无 data 的分组节点直接忽略。
@@ -150,7 +182,14 @@ class FavoritesTree(QWidget):
         else:
             self.cfg["favorites"] = items
 
-    # ---- 展开状态（跨 reload 保持）---------------------------------------
+    # ---- 展开/选中状态（跨 reload 与重启保持）----------------------------
+    def _ui(self):
+        ui = self.cfg.get("ui")
+        if not isinstance(ui, dict):
+            ui = {}
+            self.cfg["ui"] = ui
+        return ui
+
     @staticmethod
     def _item_key(item):
         return str(item.data(0, _KEY_ROLE) or "") if item is not None else ""
@@ -160,12 +199,54 @@ class FavoritesTree(QWidget):
         if key and not self._restoring:
             self._seen_keys.add(key)
             self._expanded_keys.add(key)
+            self._expanded_state[key] = True
+            self._ui()["navExpanded"] = dict(self._expanded_state)
 
     def _on_item_collapsed(self, item):
         key = self._item_key(item)
         if key and not self._restoring:
             self._seen_keys.add(key)
             self._expanded_keys.discard(key)
+            self._expanded_state[key] = False
+            self._ui()["navExpanded"] = dict(self._expanded_state)
+
+    def _on_current_changed(self, current, _previous):
+        if self._restoring:
+            return
+        self._ui()["navSelected"] = self._item_key(current)
+
+    def _find_key_item(self, parent, key):
+        """按稳定 key 深度查找节点，供重建后恢复选中态。"""
+        if not key:
+            return None
+        for i in range(parent.childCount()):
+            child = parent.child(i)
+            if self._item_key(child) == key:
+                return child
+            found = self._find_key_item(child, key)
+            if found is not None:
+                return found
+        return None
+
+    def _collect_expanded(self, parent, out):
+        """关闭窗口前从真实控件收集展开态，避免重建期间的状态漂移。"""
+        for i in range(parent.childCount()):
+            child = parent.child(i)
+            key = self._item_key(child)
+            if key and child.childCount():
+                out[key] = bool(child.isExpanded())
+            self._collect_expanded(child, out)
+
+    def store_state(self):
+        """把当前树状态写入共享 cfg（由主窗口 closeEvent 统一落盘）。"""
+        ui = self._ui()
+        ui["navSelected"] = self._item_key(self.tree.currentItem())
+        state = {}
+        self._collect_expanded(self.tree.invisibleRootItem(), state)
+        ui["navExpanded"] = state
+        self._expanded_state = dict(state)
+        self._expanded_keys = {k for k, on in state.items() if on}
+        self._seen_keys = set(state)
 
     def _apply_expansion(self, parent):
         """重建后恢复展开状态：收藏集/收藏分组默认展开，标签分组默认收起。"""
@@ -186,6 +267,9 @@ class FavoritesTree(QWidget):
 
     def reload(self):
         self._restoring = True
+        # 重建会 clear() 掉 currentItem：先从控件或配置取存档 key，末尾静默恢复
+        selected = self._item_key(self.tree.currentItem()) or \
+            str(self._ui().get("navSelected") or "")
         self.tree.clear()
         from .fsmodel import fav_icon
         from .icons import mac_folder, icon as _ic, color_dot
@@ -217,6 +301,7 @@ class FavoritesTree(QWidget):
             sit = QTreeWidgetItem(sroot, [" " + sf.get("name", "")])
             sit.setIcon(0, _ic("search"))
             sit.setData(0, Qt.UserRole, ("smart", sf))
+            sit.setData(0, _KEY_ROLE, "smart:" + str(sf.get("name") or ""))
             sit.setToolTip(0, f"范围：{sf.get('scope','')}\n条件：{sf.get('query','')}")
         # 虚拟链接分区：只遍历配置里的 links，零文件扫描
         from . import tags as _tags
@@ -231,14 +316,20 @@ class FavoritesTree(QWidget):
             lit.setData(0, Qt.UserRole, ("link", path))
             lit.setData(0, _KEY_ROLE, "link:" + path)
             lit.setToolTip(0, _tags.link_node_tooltip(self.cfg, lk))
-        # 标签分区：一次 exists 遍历算完全部计数，再分发到各节点
-        stats = _tags.build_tag_stats(self.cfg)
+        # 标签分区：复用主窗口传入的一次聚合缓存；独立构造时才自行计算。
+        # 注意保持单参数调用：既有回归会 monkeypatch build_tag_stats(cfg)。
+        stats = getattr(self, "_stats_override", None)
+        if stats is None:
+            stats = _tags.build_tag_stats(self.cfg)
         troot = QTreeWidgetItem(self.tree, [" 标签"])
         troot.setIcon(0, _ic("tag"))
         troot.setFlags(Qt.ItemIsEnabled)
         troot.setData(0, _KEY_ROLE, "root:tags")
         self._add_tag_children(troot, "", stats=stats)
         self._apply_expansion(self.tree.invisibleRootItem())
+        target = self._find_key_item(self.tree.invisibleRootItem(), selected)
+        if target is not None:
+            self.tree.setCurrentItem(target)
         self._restoring = False
 
     def _open(self, item, col):
@@ -317,6 +408,9 @@ class FavoritesTree(QWidget):
                 # 对象会返回副本，必须存 id(fav) 整数再按 id 在配置里回查。
                 # UserRole 继续存路径供 _open 使用。
                 it.setData(0, Qt.UserRole + 1, id(fav))
+                it.setData(0, _KEY_ROLE,
+                           ("favpath:%s:%s" % (set_key, path)) if set_key
+                           else ("favpath:" + path))
                 it.setToolTip(0, path)
 
     def _find_fav_by_id(self, fav_id):
@@ -557,8 +651,14 @@ class FavoritesTree(QWidget):
         if key == "edit":
             return self._smart_dialog(data[1])
         if key == "delete":
+            sf = data[1]
+            name = sf.get("name") if isinstance(sf, dict) else None
+            if name is None:                     # 身份失效或脏数据时宁可不删
+                return
+            # 按名称匹配：配置被重新读盘后旧对象身份会失效，is 比较会静默删不掉
             self.cfg["smart_folders"] = [s for s in self.cfg.get("smart_folders", [])
-                                         if s is not data[1]]
+                                         if not (isinstance(s, dict)
+                                                 and s.get("name") == name)]
             from . import config
             config.save(self.cfg)
             self.reload()
@@ -602,8 +702,12 @@ class FavoritesTree(QWidget):
             return
         item = dlg.values()
         sfs = self.cfg.setdefault("smart_folders", [])
-        if sf is not None and sf in sfs:
-            sfs[sfs.index(sf)] = item
+        old_name = sf.get("name") if isinstance(sf, dict) else None
+        idx = next((i for i, s in enumerate(sfs)
+                    if isinstance(s, dict) and s.get("name") == old_name), -1) \
+            if old_name is not None else -1
+        if idx >= 0:
+            sfs[idx] = item
         else:
             sfs.append(item)
         from . import config

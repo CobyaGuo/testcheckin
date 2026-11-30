@@ -16,24 +16,65 @@ import subprocess
 import sys
 import threading
 
-from PySide6.QtCore import QFileSystemWatcher, QSize, Qt, QTimer
+from PySide6.QtCore import (QFileSystemWatcher, QMetaObject, QSize, Qt, QThreadPool,
+                            QTimer, Slot)
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QInputDialog,
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
                                QPushButton, QSplitter, QStatusBar, QTabBar,
                                QTabWidget, QToolBar, QVBoxLayout, QWidget)
 from PySide6.QtGui import QColor, QIcon, QPen
+try:
+    from ..common.targets import open_target
+except ImportError:                       # lib.filemap 顶层导入路径
+    from common.targets import open_target
 from . import icons
 
 from . import config
 from . import tags
 from .dialogs import (BatchRenameDialog, Md5Dialog, ExportDialog,
-                      HealthCheckDialog)
-from .operations import OpQueue, OpRunner, delete_to_recycle_bin
+                      HealthCheckDialog, ImportSnapshotDialog)
+from .operations import (OpQueue, OpRunner, _cleanup_empty_unzip_dir,
+                         disk_capacity)
 from .pane import (VIEW_DETAIL, VIEW_ICONS, FilePane, FileSystemTree)
 from .queuebar import FavoritesTree, QueueBar
 from .theme import apply_theme
+try:
+    from ..common.qss import refresh_style
+    from ..common.access import HelpDialog, clamp_font_scale, install_base_shortcuts
+except ImportError:
+    from common.qss import refresh_style
+    from common.access import HelpDialog, clamp_font_scale, install_base_shortcuts
 from .viewer import QuickViewerPanel, SearchDialog, ViewerDialog
+
+
+def _cfg_fingerprint(cfg):
+    """配置指纹：判断 _commit_tags 是否真的需要落盘/重建。
+
+    只做内存序列化，不碰磁盘；JSON 化失败时退化为 repr 快照，绝不因脏数据抛错。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    try:
+        return json.dumps(cfg, sort_keys=True, ensure_ascii=False, default=repr)
+    except (TypeError, ValueError):
+        return repr(sorted((str(k), repr(v)) for k, v in cfg.items()))
+
+
+def _path_change_cb(win):
+    """取批量路径变更回调；兼容用 SimpleNamespace 伪造主窗口的回归脚本。"""
+    cb = getattr(win, "_queue_path_change", None)
+    if callable(cb):
+        return cb
+    cb = getattr(win, "_on_paths_moved", None)
+    return cb if callable(cb) else (lambda *_args: None)
+
+
+def _flush_pending_tags(win):
+    """任务结束时统一提交 tags；老 fake 主窗口没有该入口就跳过。"""
+    cb = getattr(win, "_commit_pending_tags", None)
+    if callable(cb):
+        cb()
+
 
 _ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
@@ -345,17 +386,29 @@ class PaneTabs(QTabWidget):
 
 
 class MainWindow(QMainWindow):
+    # 帮助对话框展示的产品专属快捷键（与 _shortcuts / 菜单中实际注册项一致）
+    EXTRA_SHORTCUTS = (
+        ("F2", "重命名"), ("F3", "查看"), ("F5", "复制"), ("F6", "移动"),
+        ("F7", "新建文件夹"), ("F8", "删除到回收站"), ("F9", "搜索"),
+        ("Ctrl+D / Ctrl+M", "复制 / 移动"), ("Alt+T", "打标签"), ("F10", "单栏 / 双栏"),
+    )
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("FileMap — 文件管理")
         self.cfg = config.load()
+        self._cfg_sig = _cfg_fingerprint(self.cfg)   # 无变化的 commit 直接跳过
+        self._tag_stats_cache = None                 # 收藏树/状态栏共用的一次聚合
+        _ui = self.cfg.get("ui") if isinstance(self.cfg.get("ui"), dict) else {}
+        self.ui_font_scale = clamp_font_scale(_ui.get("fontScale", 0))
         tags.set_registry(self.cfg)
+        self._pending_tag_changes = []   # 一次文件操作内累积，结束时只提交一次
         self.clip = []        # 剪贴板路径
         self.clip_mode = None # "copy" | "cut"
         self.op_queue = OpQueue()
         self.op = OpRunner(self, self.op_queue)
         self.panes = []
-        self._active_idx = self.cfg.get("active_pane", 0)
+        self._active_idx = self._norm_active_idx(self.cfg.get("active_pane", 0))
 
         # ---- 目录变更监听（只监听双栏前台目录）----
         # 后台 tab 完全不挂监听；只有被点开成为前台的 tab 才刷新。
@@ -514,13 +567,20 @@ class MainWindow(QMainWindow):
         self._show_config_warnings()
         self._maybe_onboarding()
 
+    def _set_status(self, text, *, warning=False):
+        """统一状态栏文案入口：警示色走动态属性，由主题 QSS 决定具体色值。"""
+        self.st_label.setProperty("warning", bool(warning))
+        QLabel.setText(self.st_label, text)
+        refresh_style(self.st_label)
+
     def _maybe_onboarding(self):
         """首次启动三技巧提示：不弹模态框，状态栏提示 + 可点的「?」按钮。"""
         if self.cfg.get("onboarding_seen"):
             return
         self.cfg["onboarding_seen"] = True
         config.save(self.cfg)
-        self.st_label.setText(
+        self._cfg_sig = _cfg_fingerprint(self.cfg)   # 引导已落盘，避免首次 commit 重复 fsync
+        self._set_status(
             "首次使用：① 右键文件→标签（或 Alt+T）分组 ② 点左侧标签分区聚合查看 "
             "③ 文件→新建链接… 收藏网页资源；点右侧 ? 看语法帮助")
         self.st_label.setToolTip(
@@ -532,9 +592,8 @@ class MainWindow(QMainWindow):
         if not warns:
             return
         msg = "配置告警（%d）：%s" % (len(warns), "；".join(warns))
-        self.st_label.setText(msg)
+        self._set_status(msg, warning=True)
         self.st_label.setToolTip(msg)
-        self.st_label.setStyleSheet("color: #e6a23c;")
 
     def _on_focus_changed(self, _old, now):
         """焦点落在哪个面板内，树/状态栏就跟随哪个面板。"""
@@ -558,7 +617,7 @@ class MainWindow(QMainWindow):
         m_file.addAction("压缩为 ZIP…", self.zip_selected)
         m_file.addAction("解压到此处", self.unpack_here)
         m_file.addSeparator()
-        m_file.addAction("在此处打开终端", lambda: self.active_pane()._open_shell_here())
+        m_file.addAction("在此处打开终端", lambda: self.active_pane().open_terminal())
         m_file.addAction("退出\tAlt+F4", self.close)
 
         m_edit = mb.addMenu("编辑")
@@ -586,6 +645,10 @@ class MainWindow(QMainWindow):
         m_theme = m_view.addMenu("主题")
         m_theme.addAction("深色", lambda: self.set_theme("dark"))
         m_theme.addAction("浅色（米灰）", lambda: self.set_theme("light"))
+        m_font = m_view.addMenu("字体缩放")
+        m_font.addAction("放大\tCtrl+=", self.zoom_in)
+        m_font.addAction("缩小\tCtrl+-", self.zoom_out)
+        m_font.addAction("恢复默认\tCtrl+0", self.reset_zoom)
         m_view.addSeparator()
         m_view.addAction("单栏 / 双栏\tF10", self.toggle_layout)
         m_view.addSeparator()
@@ -610,6 +673,7 @@ class MainWindow(QMainWindow):
         m_tools.addAction("刷新\tCtrl+R", self.refresh_all)
 
         m_help = mb.addMenu("帮助")
+        m_help.addAction("帮助 / 关于（F1）", self.show_help)
         m_help.addAction("快速上手（三个技巧）", self.show_onboarding)
         m_help.addAction("关于 FileMap", self.show_about)
 
@@ -624,12 +688,12 @@ class MainWindow(QMainWindow):
             "③ 链接资源：文件 → 新建链接…，或直接把浏览器地址拖进面板；"
             "描述随 .url 文件携带，也可在「标签与收藏」里导出备份。")
 
+    def show_help(self):
+        dialog = HelpDialog(self, "FileMap", self.EXTRA_SHORTCUTS)
+        dialog.exec()
+
     def show_about(self):
-        QMessageBox.about(
-            self, "关于 FileMap",
-            "FileMap — 中文双栏文件管理器\n\n"
-            "命名层级标签 · 零扫描聚合视图 · 标准 .url 链接资源\n"
-            "纯本地运行，无网络、无鉴权；配置存于当前用户目录。")
+        self.show_help()
 
     def _sync_fav_menu(self):
         if not hasattr(self, "m_fav_list"):
@@ -782,8 +846,9 @@ class MainWindow(QMainWindow):
             ("Ctrl+W", self.close_tab),
             ("Alt+1", lambda: self._focus_pane(0)), ("Alt+2", lambda: self._focus_pane(1)),
             ("Ctrl+Q", self.toggle_quick_viewer), ("Ctrl+Shift+B", self.toggle_fav_tree),
-            # Ctrl+F 与全行业「查找」肌肉记忆对齐；Ctrl+Y 保留为「重做」语义
-            ("Shift+Tab", self._cycle_focus), ("Ctrl+F", self._focus_filter),
+            # Ctrl+F 与 F1/Ctrl+=/-/0 统一由 install_base_shortcuts 注册；
+            # Ctrl+Y 保留为「重做」语义
+            ("Shift+Tab", self._cycle_focus),
             ("Ctrl+Y", self._focus_filter),
             ("F10", self.toggle_layout), ("Ctrl+E", self.same_folder),
             ("Ctrl+U", self.swap_panes),
@@ -796,6 +861,13 @@ class MainWindow(QMainWindow):
         # Esc：仅在虚拟视图态返回原目录；输入框/弹窗有焦点时让给它们
         esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
         esc.activated.connect(self.exit_virtual_view)
+        install_base_shortcuts(self, {
+            "F1": self.show_help,
+            "Ctrl+F": self._focus_filter,
+            "Ctrl+=": self.zoom_in,
+            "Ctrl+-": self.zoom_out,
+            "Ctrl+0": self.reset_zoom,
+        })
 
     def exit_virtual_view(self):
         """Esc 返回：复用「T 快捷键」的输入框检测模式，避免抢走输入字符。"""
@@ -827,7 +899,8 @@ class MainWindow(QMainWindow):
         self.pane_r.setVisible(not single)
         if self.cfg.get("view_mode", VIEW_DETAIL) == VIEW_ICONS:
             self.set_view_mode(VIEW_ICONS)
-        apply_theme(QApplication.instance(), self.cfg.get("theme", "dark"))
+        # 全局 QSS 只在 main() 应用一次（与 CommandMap / SSHMap 同约定）：
+        # 构造期不得抢占 app.styleSheet，否则同进程混构会覆盖另两款主题。
         # 恢复标签自定义名与颜色
         panes_cfg = self.cfg.get("panes", [])
         for pi, pc in enumerate(panes_cfg[:2]):
@@ -843,6 +916,12 @@ class MainWindow(QMainWindow):
                     if wd.tab_color:
                         pt.tabBar().bg[wd] = QColor(wd.tab_color)
         self.fs_tree.setVisible(self.cfg.get("fs_tree", False))
+        # 目录树选中态：优先按存档路径恢复，路径失效则回退当前面板路径
+        ui = self.cfg.get("ui")
+        ui = ui if isinstance(ui, dict) else {}
+        saved_fs = ui.get("fsSelected") or self.active_pane().current_path()
+        if isinstance(saved_fs, str) and saved_fs and os.path.isdir(saved_fs):
+            self.fs_tree.sync(saved_fs)
         self._sync_fav_menu()
         w = self.cfg.get("window", {})
         self.resize(w.get("w", 1280), w.get("h", 800))
@@ -886,6 +965,10 @@ class MainWindow(QMainWindow):
 
                 msg = ctypes.cast(message, ctypes.POINTER(_MSG)).contents
                 if msg.message == _WM_REFRESH_ICON:
+                    # 第二实例广播唤起：先恢复/前置窗口，再重设图标。
+                    self.showNormal()
+                    self.raise_()
+                    self.activateWindow()
                     self.setWindowIcon(make_app_icon())
                     return True, 0
             except Exception:
@@ -893,7 +976,24 @@ class MainWindow(QMainWindow):
         return super().nativeEvent(eventType, message)
 
     def closeEvent(self, ev):
+        # 先取消后台任务再落盘：否则复制/删除/压缩可能在配置写完后继续改动
+        # 标签或留下 .part；覆盖/重试询问最多等 180 秒也会把关窗卡住。
+        self.op.cancel_all()
+        for pt in self.panes:
+            for i in range(pt.count()):
+                pt.widget(i)._cancel_smart()
+        for dlg in self.findChildren(QDialog):
+            task = getattr(dlg, "task", None)
+            if task is not None and hasattr(task, "cancelled"):
+                task.cancelled.set()
         self.save_tabs()
+        # 左侧两棵树的选中/展开态写入共享 cfg，随后统一原子落盘
+        self.fav_tree.store_state()
+        ui = self.cfg.get("ui")
+        if not isinstance(ui, dict):
+            ui = {}
+            self.cfg["ui"] = ui
+        ui["fsSelected"] = self.active_pane().current_path()
         self.cfg["single_pane"] = not self.pane_r.isVisible()
         self.cfg["window"] = {"w": self.width(), "h": self.height(),
                               "maximized": self.isMaximized()}
@@ -913,9 +1013,18 @@ class MainWindow(QMainWindow):
             w = w.parentWidget()
         return w
 
+    @staticmethod
+    def _norm_active_idx(value):
+        """active_pane 的最后一道防线：非整数/越界一律回落到 0。"""
+        try:
+            idx = int(value)
+        except (TypeError, ValueError):
+            return 0
+        return idx if isinstance(idx, int) and 0 <= idx < 2 else 0
+
     def active_pane(self):
         """活动面板：跟踪最后一次点选的面板（按钮/菜单操作也指向它）。"""
-        pt = self.panes[self._active_idx]
+        pt = self.panes[self._norm_active_idx(self._active_idx)]
         if not pt.isVisible():
             pt = self.panes[0]
         return pt.current_pane()
@@ -932,7 +1041,9 @@ class MainWindow(QMainWindow):
     def _focus_pane(self, i):
         pt = self.panes[i]
         if pt.isVisible():
-            pt.current_pane().table.setFocus()
+            # 图标视图下当前视图是 icons，table 是隐藏控件；硬编码 .table
+            # 会把焦点设到看不见的地方，Alt+1/2 表现为失效。
+            pt.current_pane()._cur_view().setFocus()
 
     def _cycle_focus(self):
         """Shift+Tab：文件列表 → 目录树 → 命令行循环切焦点。"""
@@ -945,7 +1056,14 @@ class MainWindow(QMainWindow):
             pane._cur_view().setFocus()
 
     def _focus_filter(self):
-        self.active_pane().filter_edit.setFocus()
+        pane = self.active_pane()
+        if getattr(pane, "_virtual_name", ""):
+            # 虚拟视图下 filter_edit 被禁用，硬聚焦没有任何反馈；改开搜索
+            # 对话框，并明确告知返回目录后可继续用面板过滤。
+            self.search_here()
+            self._set_status("虚拟视图不支持面板过滤，已打开搜索对话框；按 Esc 返回目录后可过滤")
+            return
+        pane.filter_edit.setFocus()
 
     def _cycle_tab(self, delta):
         act = self.active_pane()
@@ -982,19 +1100,15 @@ class MainWindow(QMainWindow):
     def _shell_open(self, path):
         link = tags.link_by_path(self.cfg, path)
         if link:
-            import webbrowser
-            webbrowser.open(str(link.get("url") or ""))
-            self.st_label.setText("已在浏览器打开：" + str(link.get("name") or path))
+            err = open_target(str(link.get("url") or ""))
+            if err:
+                QMessageBox.warning(self, "打开失败", err)
+                return
+            self._set_status("已在浏览器打开：" + str(link.get("name") or path))
             return
-        try:
-            if sys.platform == "win32":
-                os.startfile(path)
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", path])
-            else:
-                subprocess.Popen(["xdg-open", path])
-        except OSError as exc:
-            QMessageBox.warning(self, "打开失败", str(exc))
+        err = open_target(path)
+        if err:
+            QMessageBox.warning(self, "打开失败", err)
 
     def copy_selected(self):
         pane = self.active_pane()
@@ -1004,9 +1118,10 @@ class MainWindow(QMainWindow):
             return
         srcs = [e.path for e in sel]
         task = self.op.run_copy(srcs, dst.current_path(), mode="copy",
-                                moved_cb=self._on_paths_moved)
+                                moved_cb=_path_change_cb(self))
         if task is not None:
-            task.sig.finished.connect(lambda *_: (pane.refresh(), dst.refresh()))
+            task.sig.finished.connect(
+                lambda *_: (_flush_pending_tags(self), pane.refresh(), dst.refresh()))
 
     def move_selected(self):
         pane = self.active_pane()
@@ -1016,24 +1131,26 @@ class MainWindow(QMainWindow):
             return
         srcs = [e.path for e in sel]
         task = self.op.run_copy(srcs, dst.current_path(), mode="move",
-                                moved_cb=self._on_paths_moved)
+                                moved_cb=_path_change_cb(self))
         if task is not None:
-            task.sig.finished.connect(lambda *_: (pane.refresh(), dst.refresh()))
+            task.sig.finished.connect(
+                lambda *_: (_flush_pending_tags(self), pane.refresh(), dst.refresh()))
 
     def _delete_focus_ok(self):
-        """Delete/Shift+Delete 是窗口级快捷键：焦点在文本输入框时应让
-        Delete 正常删字符，而不是删文件。仅在文件视图有焦点时执行文件删除。"""
+        """Delete/Shift+Delete 是窗口级快捷键：焦点在文本/富文本输入框时应让
+        Delete 正常编辑文本，而不是弹文件删除确认。仅在文件视图有焦点时删除。"""
+        from PySide6.QtWidgets import QPlainTextEdit, QTextEdit
         try:
             w = QApplication.focusWidget()
         except Exception:
             return True
         if w is None:
             return True
-        # 文本框/命令行/过滤框/路径框里按 Delete 属于文本编辑
-        if isinstance(w, QLineEdit):
+        # 命令行/过滤框/路径框/只读富文本预览里按 Delete 都属于文本编辑
+        if isinstance(w, (QLineEdit, QTextEdit, QPlainTextEdit)):
             return False
         parent = w.parent() if hasattr(w, "parent") else None
-        if parent is not None and isinstance(parent, QLineEdit):
+        if parent is not None and isinstance(parent, (QLineEdit, QTextEdit, QPlainTextEdit)):
             return False
         return True
 
@@ -1054,12 +1171,14 @@ class MainWindow(QMainWindow):
         box.exec()
         if box.clickedButton() is not yes:
             return
-        if delete_to_recycle_bin([e.path for e in sel]):
-            for e in sel:
-                self._on_paths_moved(e.path, None)
-            pane.refresh()
-        else:
-            QMessageBox.warning(self, "删除失败", "回收站操作失败（非 Windows 或权限不足）。")
+        # SHFileOperationW 可能长时间阻塞（十万文件的目录尤其明显），必须与
+        # purge 一样走 DeleteTask 后台任务，不能占 UI 线程。进度/错误由
+        # OpRunner 的非模态进度框统一呈现，成功后逐项清理标签/链接并刷新。
+        task = self.op.run_delete([e.path for e in sel])
+        _cb = _path_change_cb(self)
+        task.sig.file_done.connect(lambda p, cb=_cb: cb(p, None))
+        task.sig.finished.connect(
+            lambda *_: (_flush_pending_tags(self), pane.refresh()))
 
     def purge_selected(self):
         """Shift+Delete：永久删除（不可恢复）。必须二次强确认。"""
@@ -1083,24 +1202,51 @@ class MainWindow(QMainWindow):
         if box.clickedButton() is not yes:
             return
         task = self.op.run_purge([e.path for e in sel])
-        task.sig.file_done.connect(lambda p: self._on_paths_moved(p, None))
-        task.sig.finished.connect(lambda *_: pane.refresh())
+        _cb = _path_change_cb(self)
+        task.sig.file_done.connect(lambda p, cb=_cb: cb(p, None))
+        task.sig.finished.connect(
+            lambda *_: (_flush_pending_tags(self), pane.refresh()))
 
     def rename_selected(self):
+        """F2 单文件改名：与批量重命名共用后台任务、校验与重试/跳过入口。"""
         pane = self.active_pane()
         e = pane.current_entry()
         if not e:
             return
         new, ok = QInputDialog.getText(self, "重命名", "新名称：", text=e.name)
-        if not ok or not new.strip() or new == e.name:
+        name = (new or "").strip()
+        if not ok or not name or name == e.name:
             return
-        dst = os.path.join(os.path.dirname(e.path), new.strip())
-        try:
-            os.rename(e.path, dst)
-            self._on_paths_moved(e.path, dst)
-        except OSError as exc:
-            QMessageBox.warning(self, "重命名失败", str(exc))
-        pane.refresh()
+        from .dialogs import _bad_rename
+        from .operations import RenameTask
+        from .progress import ProgressDialog
+        if _bad_rename(name):
+            QMessageBox.warning(self, "重命名失败",
+                                "名称不能是 . / ..，也不能包含路径分隔符。")
+            return
+        dst = os.path.join(os.path.dirname(e.path), name)
+        # Windows 大小写不敏感：仅改大小写视为同一路径，必须放行
+        same_path = os.path.normcase(os.path.abspath(dst)) == \
+            os.path.normcase(os.path.abspath(e.path))
+        if os.path.lexists(dst) and not same_path:
+            QMessageBox.warning(self, "重命名失败", "目标已存在：" + name)
+            return
+        task = RenameTask([(e.path, dst, e.name)])
+        if hasattr(task, "set_interactive"):
+            task.set_interactive(True)
+        task.sig.moved.connect(self._on_paths_moved)
+        dlg = ProgressDialog(self, task, title="重命名")
+        task.sig.progress.connect(dlg.set_progress)
+        task.sig.file_done.connect(dlg.add_log)
+        if hasattr(task.sig, "error") and hasattr(dlg, "on_error"):
+            task.sig.error.connect(dlg.on_error)
+        if hasattr(task.sig, "status") and hasattr(dlg, "set_status"):
+            task.sig.status.connect(dlg.set_status)
+        task.sig.finished.connect(dlg.on_finished)
+        task.sig.finished.connect(dlg.close)
+        task.sig.finished.connect(lambda *_: pane.refresh())
+        dlg.show()
+        QThreadPool.globalInstance().start(task)
 
     def new_folder(self):
         pane = self.active_pane()
@@ -1125,6 +1271,14 @@ class MainWindow(QMainWindow):
         e = self.active_pane().current_entry()
         if e and not e.is_dir:
             self._shell_open(e.path)   # 用系统默认编辑器（记事本/VSCode 等关联）
+
+    def _forget_search_dialog(self, dlg):
+        """撤掉已关闭/已销毁搜索对话框的强引用（每次 F9 不再永久留一份）。"""
+        dialogs = getattr(self, "_search_dialogs", None)
+        if dialogs is not None:
+            dialogs[:] = [d for d in dialogs if d is not dlg]
+        if getattr(self, "_search_dialog", None) is dlg:
+            self._search_dialog = None
 
     def search_here(self):
         """独立搜索窗口：搜索是临时操作，不占用活动面板，搜索期间照常浏览。
@@ -1152,25 +1306,54 @@ class MainWindow(QMainWindow):
             self._search_dialogs = []
         self._search_dialogs.append(dlg)
         self._search_dialog = dlg
+        # 关闭(finished)/销毁时撤引用；搜索进行中仍由列表保活，closeEvent 负责
+        # 取消后台任务并断信号，不会在销毁后回投到已删控件。
+        dlg.finished.connect(lambda *_: self._forget_search_dialog(dlg))
+        dlg.destroyed.connect(lambda *_: self._forget_search_dialog(dlg))
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
 
     def _reveal(self, path):
-        """在活动面板中定位到搜索结果：文件则进入其目录并选中。"""
+        """在活动面板中定位到搜索结果：文件则进入其目录并选中。
+
+        目录扫描是异步的，300ms 定时器在大目录下会静默失效；改为监听
+        model.loaded，在扫描完成后按「当前视图自己的代理」映射并高亮，
+        详细列表与大图标两种视图都能正确定位。
+        """
         pane = self.active_pane()
         if os.path.isdir(path):
             pane.navigate(path)
             return
-        pane.navigate(os.path.dirname(path))
 
         def select():
+            view = pane._cur_view()
+            proxy = view.model()
             for r, e in enumerate(pane.model.entries):
-                if e.path == path:
-                    pane.table.selectRow(pane.proxy.mapFromSource(
-                        pane.model.index(r, 0)).row())
-                    break
-        QTimer.singleShot(300, select)
+                if e.path != path:
+                    continue
+                src = pane.model.index(r, 0)
+                idx = proxy.mapFromSource(src) if hasattr(proxy, "mapFromSource") else src
+                if hasattr(view, "selectRow"):
+                    view.selectRow(idx.row())
+                view.setCurrentIndex(idx)
+                view.scrollTo(idx)
+                return True
+            return False
+
+        def on_loaded(_loaded_path):
+            try:
+                pane.model.loaded.disconnect(on_loaded)
+            except (RuntimeError, TypeError):
+                pass
+            select()
+
+        pane.model.loaded.connect(on_loaded)
+        pane.navigate(os.path.dirname(path))
+        # 已经在目标目录且条目已加载时立即定位，避免等不到新的 loaded 信号。
+        target = os.path.normcase(os.path.abspath(os.path.dirname(path)))
+        if pane.model.path and os.path.normcase(os.path.abspath(pane.model.path)) == target:
+            select()
 
     def _save_search_as_smart(self, dlg):
         """把独立搜索框的范围与条件保存为智能文件夹（不打断当前搜索）。"""
@@ -1185,14 +1368,14 @@ class MainWindow(QMainWindow):
         if sel:
             self.clip = [e.path for e in sel]
             self.clip_mode = "copy"
-            self.st_label.setText("已复制 %d 项（Ctrl+V 粘贴到对侧）" % len(self.clip))
+            self._set_status("已复制 %d 项（Ctrl+V 粘贴到对侧）" % len(self.clip))
 
     def clipboard_cut(self):
         sel = self.active_pane().selected_entries()
         if sel:
             self.clip = [e.path for e in sel]
             self.clip_mode = "cut"
-            self.st_label.setText("已剪切 %d 项（Ctrl+V 粘贴到对侧）" % len(self.clip))
+            self._set_status("已剪切 %d 项（Ctrl+V 粘贴到对侧）" % len(self.clip))
 
     def paste_active(self):
         self.paste_into_pane(self.active_pane())
@@ -1201,13 +1384,61 @@ class MainWindow(QMainWindow):
         pane = pane or self.active_pane()
         if not self.clip or not pane.current_path():
             return
-        task = self.op.run_copy(list(self.clip), pane.current_path(),
-                                mode="move" if self.clip_mode == "cut" else "copy",
-                                moved_cb=self._on_paths_moved)
-        if self.clip_mode == "cut":
-            self.clip = []
+        dst_dir = os.path.abspath(pane.current_path())
+        dst = os.path.normcase(dst_dir)
+        srcs = []
+        for p in self.clip:
+            src = os.path.abspath(p)
+            if not os.path.exists(src):
+                continue
+            nsrc = os.path.normcase(src)
+            # 与拖放同口径：copy / cut 都拒绝粘进源目录自身或其子目录。
+            # copy 模式尤其危险——os.walk 会追上新创建的子目录，形成无限递归。
+            if nsrc == dst or os.path.normcase(os.path.dirname(src)) == dst:
+                continue
+            if dst.startswith(nsrc.rstrip(os.sep) + os.sep):
+                continue
+            srcs.append(src)
+        if not srcs:
+            self._set_status("粘贴：目标与源相同、位于源目录内或无有效项")
+            return
+        cutting = self.clip_mode == "cut"
+        cut_paths = list(self.clip) if cutting else []
+        task = self.op.run_copy(srcs, dst_dir,
+                                mode="move" if cutting else "copy",
+                                moved_cb=_path_change_cb(self))
         if task is not None:
-            task.sig.finished.connect(lambda *_: pane.refresh())
+            # 只清真正移动成功的路径：冲突跳过 / 预先过滤掉的项必须留在剪切板。
+            moved = set()
+            has_moved = hasattr(getattr(task, "sig", None), "moved")
+            if has_moved:
+                task.sig.moved.connect(
+                    lambda old, _new, acc=moved: acc.add(
+                        os.path.normcase(os.path.abspath(old))))
+
+            def _done(had_error, cut=cut_paths):
+                _flush_pending_tags(self)
+                pane.refresh()
+                if not cut:
+                    return
+                if had_error:
+                    # 全跳过/失败时不能把剪切列表丢掉，否则用户无法重试。
+                    self._set_status("移动有错误，已保留剪切列表便于重试")
+                    return
+                old_clip = list(self.clip)
+                if has_moved:
+                    left = [p for p in old_clip
+                            if os.path.normcase(os.path.abspath(p)) not in moved]
+                else:
+                    # 兼容只有 finished 信号的假任务（回归垫片）
+                    left = [p for p in old_clip if p not in cut]
+                self.clip = left
+                if len(left) == len(old_clip):
+                    self._set_status("没有项目实际移动，剪切列表已保留")
+                    return
+                if not self.clip:
+                    self.clip_mode = "copy"
+            task.sig.finished.connect(_done)
 
     def drop_paths(self, paths, dst_dir, mode="move"):
         """文件拖放落点：复用复制/移动队列，拒绝自嵌套与无意义的同目录操作。"""
@@ -1221,22 +1452,24 @@ class MainWindow(QMainWindow):
             if not os.path.exists(src):
                 continue
             nsrc = os.path.normcase(src)
-            # 拖到自己所在目录没有意义；移进自己的子目录会把目录套进自身。
+            # 拖到自己所在目录没有意义；复制/移动进自己的子目录都会把目录套进
+            # 自身——copy 模式 os.walk 会在惰性遍历中追上新目录，形成无限递归。
             if nsrc == dst or os.path.normcase(os.path.dirname(src)) == dst:
                 continue
-            if mode == "move" and dst.startswith(nsrc.rstrip(os.sep) + os.sep):
+            if dst.startswith(nsrc.rstrip(os.sep) + os.sep):
                 continue
             srcs.append(src)
         if not srcs:
-            self.st_label.setText("拖放：目标与源相同或无有效项")
+            self._set_status("拖放：目标与源相同或无有效项")
             return
         task = self.op.run_copy(srcs, dst_dir, mode=mode,
-                                moved_cb=self._on_paths_moved)
-        self.st_label.setText("拖放%s %d 项 → %s"
+                                moved_cb=_path_change_cb(self))
+        self._set_status("拖放%s %d 项 → %s"
                               % ("移动" if mode == "move" else "复制",
                                  len(srcs), dst_dir))
         if task is not None:
             def _refresh_all(*_):
+                _flush_pending_tags(self)
                 for pt in self.panes:
                     if pt.isVisible():
                         p = pt.current_pane()
@@ -1284,7 +1517,7 @@ class MainWindow(QMainWindow):
         for pt in self.panes:
             for i in range(pt.count()):
                 pt.widget(i).model.set_show_hidden(on)
-        self.st_label.setText("已%s显示隐藏文件" % ("" if on else "取消"))
+        self._set_status("已%s显示隐藏文件" % ("" if on else "取消"))
 
     def refresh_all(self):
         for pt in self.panes:
@@ -1298,9 +1531,11 @@ class MainWindow(QMainWindow):
             pt.new_tab()
 
     def close_tab(self):
-        for pt in self.panes:
-            if pt.hasFocus():
-                pt._close_tab(pt.currentIndex())
+        # QTabWidget.hasFocus() 只看自身；焦点实际在内部 QTableView/QListView
+        # 上时恒为 False，Ctrl+W 因此永不生效。与 _cycle_tab 同口径按活动面板找。
+        pt = self._pane_tabs(self.active_pane())
+        if pt is not None:
+            pt._close_tab(pt.currentIndex())
 
     def add_favorite(self):
         pane = self.active_pane()
@@ -1310,6 +1545,12 @@ class MainWindow(QMainWindow):
         name, ok = QInputDialog.getText(self, "添加收藏", "名称：", text=os.path.basename(path))
         if not ok or not name.strip():
             return
+        key = os.path.normcase(os.path.abspath(path))
+        for fav in self.cfg.get("favorites", []):
+            if isinstance(fav, dict) and fav.get("path") and \
+                    os.path.normcase(os.path.abspath(str(fav["path"]))) == key:
+                self._set_status("该目录已在收藏中，未重复添加")
+                return
         self.cfg.setdefault("favorites", []).append({"name": name.strip(), "path": path})
         config.save(self.cfg)
         # 新增收藏必须同步刷新收藏树：fav_tree 内部维护自己的 QTreeWidgetItem，
@@ -1354,7 +1595,7 @@ class MainWindow(QMainWindow):
                         break
         pane = self.active_pane()
         if not os.path.isdir(path):
-            self.st_label.setText("收藏路径不存在：%s" % raw)
+            self._set_status("收藏路径不存在：%s" % raw)
             self.st_label.setToolTip(raw)
             return
         self._pane_focused(pane)     # 描边高亮 + 共享树同步到目标面板
@@ -1395,9 +1636,32 @@ class MainWindow(QMainWindow):
             self.on_activate(e)
 
     def set_theme(self, name):
+        if name not in ("dark", "light"):
+            return
         self.cfg["theme"] = name
+        self._persist_access_state()
+        apply_theme(QApplication.instance(), name, self.ui_font_scale)
+
+    def zoom_in(self):
+        self._set_font_scale(self.ui_font_scale + 1)
+
+    def zoom_out(self):
+        self._set_font_scale(self.ui_font_scale - 1)
+
+    def reset_zoom(self):
+        self._set_font_scale(0)
+
+    def _set_font_scale(self, value):
+        self.ui_font_scale = clamp_font_scale(value)
+        self._persist_access_state()
+        apply_theme(QApplication.instance(), self.cfg.get("theme", "dark"),
+                    self.ui_font_scale)
+
+    def _persist_access_state(self):
+        ui = self.cfg.get("ui") if isinstance(self.cfg.get("ui"), dict) else {}
+        ui["fontScale"] = self.ui_font_scale
+        self.cfg["ui"] = ui
         config.save(self.cfg)
-        apply_theme(QApplication.instance(), name)
 
     def _build_mid_ops(self):
         """双栏中间的操作栏（FreeCommander 需求：两栏间直接操作）。"""
@@ -1439,7 +1703,8 @@ class MainWindow(QMainWindow):
         act.setCheckable(True)
         act.setChecked(bool(paths) and all(
             name in tags.names_for(self.cfg, p) for p in paths))
-        act.setToolTip(tags.note_tooltip(self.cfg, name))
+        act.setToolTip(tags.note_tooltip(self.cfg, name)
+                       + "\n点击：标记选中项 / 取消标记（未全选则统一标记，已全选则统一取消）")
         mapping[act] = name
         return act
 
@@ -1520,12 +1785,22 @@ class MainWindow(QMainWindow):
         menu.exec(pos or QCursor.pos())
 
     def toggle_tag_paths(self, paths, name):
-        """批量勾选/取消标签（只改配置，不碰文件）。"""
+        """批量标记/取消标记（只改配置，不碰文件）。
+
+        混合选择（部分已有、部分没有）按「标记选中项」心智统一补挂；
+        只有全部已有才统一移除。逐项 toggle 会把已有项反过来删掉，
+        与批量打标心智相反。
+        """
         if not paths or not tags.clean_name(name):
             return
+        all_tagged = all(name in tags.names_for(self.cfg, p) for p in paths)
         for p in paths:
-            tags.toggle(self.cfg, p, name)
+            if all_tagged:
+                tags.toggle(self.cfg, p, name)     # 已全选 → 统一取消标记
+            else:
+                tags.add(self.cfg, p, name)        # 未全选 → 统一标记选中项
         self._commit_tags()
+        self._set_status(("已取消标记：" if all_tagged else "已标记选中项：") + name)
 
     def new_tag_for_paths(self, paths):
         """新建标签：层级补全 + 父级下拉 + 描述一次填完，随后挂到选中文件。"""
@@ -1568,7 +1843,7 @@ class MainWindow(QMainWindow):
                                      values["note"], values.get("directory"),
                                      values["tags"])
         if path:
-            self.st_label.setText("已创建虚拟链接：%s（仅存配置，无实际文件）"
+            self._set_status("已创建虚拟链接：%s（仅存配置，无实际文件）"
                                   % values["name"])
         return path
 
@@ -1589,7 +1864,7 @@ class MainWindow(QMainWindow):
         name = host.replace("www.", "") or "网页"
         path = self.create_link_file(name, url, "", directory=directory)
         if path:
-            self.st_label.setText("已从拖放创建虚拟链接：%s（无实际文件）" % name)
+            self._set_status("已从拖放创建虚拟链接：%s（无实际文件）" % name)
         return path
 
     def copy_link_url(self, path=None):
@@ -1605,18 +1880,18 @@ class MainWindow(QMainWindow):
             url, _note = tags.read_link_file(path)
         if url:
             QGuiApplication.clipboard().setText(url)
-            self.st_label.setText("已复制链接地址：" + url)
+            self._set_status("已复制链接地址：" + url)
         return url
 
     def open_tag(self, name):
         """点击收藏树标签：当前面板聚合展示全部命中项（零目录扫描）。"""
         self.active_pane().show_tag(name, self.cfg)
-        self.st_label.setText("虚拟视图：标签聚合 %s（Esc 返回原目录）" % name)
+        self._set_status("虚拟视图：标签聚合 %s（Esc 返回原目录）" % name)
 
     def open_links_view(self):
         """点击「链接」分区：活动面板展示全部虚拟链接。"""
         self.active_pane().show_links(self.cfg)
-        self.st_label.setText("虚拟视图：全部链接（仅存配置，磁盘无实际文件；Esc 返回）")
+        self._set_status("虚拟视图：全部链接（仅存配置，磁盘无实际文件；Esc 返回）")
 
     def _rebuild_link_view(self):
         """链接配置变更后同步收藏树与正在显示的虚拟视图。"""
@@ -1654,7 +1929,7 @@ class MainWindow(QMainWindow):
             tags.toggle(self.cfg, path, name)
         self._commit_tags()
         self._rebuild_link_view()
-        self.st_label.setText("已更新虚拟链接：%s" % values["name"])
+        self._set_status("已更新虚拟链接：%s" % values["name"])
         return True
 
     def delete_virtual_link(self, path):
@@ -1670,7 +1945,7 @@ class MainWindow(QMainWindow):
         tags.remove_link(self.cfg, path)
         self._commit_tags()
         self._rebuild_link_view()
-        self.st_label.setText("已删除虚拟链接：%s（磁盘文件未受影响）" % link.get("name"))
+        self._set_status("已删除虚拟链接：%s（磁盘文件未受影响）" % link.get("name"))
         return True
 
     def _refresh_tag_view(self):
@@ -1681,11 +1956,30 @@ class MainWindow(QMainWindow):
                 if getattr(pane, "_result_mode", "") == "tag" and pane._tag_name:
                     pane.show_tag(pane._tag_name, self.cfg)
 
+    def _tag_stats(self):
+        """标签聚合一次算全，供收藏树与状态栏复用；结构未变直接命中缓存。"""
+        sig = _cfg_fingerprint(self.cfg)
+        cached = getattr(self, "_tag_stats_cache", None)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        stats = tags.build_tag_stats(self.cfg)
+        self._tag_stats_cache = (sig, stats)
+        return stats
+
     def _commit_tags(self):
-        """标签改动统一落盘 + 刷新图标/收藏树计数/聚合视图。"""
+        """标签改动统一落盘 + 刷新图标/收藏树计数/聚合视图。
+
+        配置指纹与上次一致时直接返回：重复调用不再重复 fsync、不再重建整棵树。
+        """
         from . import config, fsmodel
+        sig = _cfg_fingerprint(self.cfg)
+        if getattr(self, "_cfg_sig", None) == sig:
+            return
+        self._cfg_sig = sig
+        self._tag_stats_cache = None
         config.save(self.cfg)
         fsmodel.set_file_tags(tags.colors_map(self.cfg))
+        self.fav_tree._stats_override = self._tag_stats()
         self.fav_tree.reload()
         self._refresh_tag_view()
         for pt in self.panes:
@@ -1728,7 +2022,7 @@ class MainWindow(QMainWindow):
         n = tags.clean_ghosts(self.cfg, name)
         if n:
             self._commit_tags()
-        self.st_label.setText("已清理 %d 条失效标签记录" % n)
+        self._set_status("已清理 %d 条失效标签记录" % n)
         return n
 
     def health_check(self):
@@ -1741,15 +2035,16 @@ class MainWindow(QMainWindow):
             return 0
         picked = dlg.selected_rows()
         if not picked:
-            self.st_label.setText("体检完成：未勾选任何记录")
+            self._set_status("体检完成：未勾选任何记录")
             return 0
         removed = maintenance.clean_selected(self.cfg, picked)
         self._commit_tags()
         self._rebuild_fav_bar()
         self._sync_fav_menu()
-        n = removed["tag"] + removed["fav"]
-        self.st_label.setText("已清理 %d 条失效记录（标签 %d / 收藏 %d）"
-                              % (n, removed["tag"], removed["fav"]))
+        n = removed["tag"] + removed["fav"] + removed.get("link", 0)
+        extra = " / 链接描述 %d" % removed["link"] if removed.get("link") else ""
+        self._set_status("已清理 %d 条记录（标签 %d / 收藏 %d%s）"
+                              % (n, removed["tag"], removed["fav"], extra))
         return removed
 
     def export_summary(self):
@@ -1779,42 +2074,83 @@ class MainWindow(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "导出失败", str(e))
             return []
-        self.st_label.setText("已导出 %d 份：%s" % (
+        self._set_status("已导出 %d 份：%s" % (
             len(written), "、".join(os.path.basename(p) for p in written)))
         return written
 
-    def import_summary(self, path=None, mode="merge"):
-        """从 JSON 备份恢复标签/收藏/链接描述，合并或整体替换。"""
+    def import_summary(self, path=None, mode=None):
+        """从 JSON 备份恢复标签/收藏/链接描述；UI 可选合并或整体替换。"""
+        from copy import deepcopy
         from . import maintenance
+        from .fsmodel import set_file_tags
         if not path:
-            path, _ = QFileDialog.getOpenFileName(
-                self, "选择 filemap 备份", tags.links_dir(self.cfg),
-                "JSON 备份 (*.json);;所有文件 (*)")
+            dlg = ImportSnapshotDialog(self.cfg, self)
+            if not dlg.exec():
+                return []
+            values = dlg.values()
+            path, mode = values["path"], values["mode"]
+        mode = mode or "merge"
+        if mode not in ("merge", "replace"):
+            QMessageBox.warning(self, "导入失败", "未知的导入方式：%s" % mode)
+            return []
         if not path:
             return []
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, "r", encoding="utf-8-sig") as fh:
                 data = json.load(fh)
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, "导入失败", "备份文件无法读取：%s" % e)
             return []
+        err = maintenance.validate_snapshot(data)
+        if err:
+            QMessageBox.warning(self, "导入失败", err)
+            return []
+        backup = deepcopy(self.cfg)
         applied = maintenance.import_snapshot(self.cfg, data, mode)
         if not applied:
-            QMessageBox.warning(self, "导入失败", "文件不是 filemap 备份快照。")
+            self.cfg.clear()
+            self.cfg.update(backup)
+            QMessageBox.warning(self, "导入失败", "文件不是 filemap 备份快照（无可用数据）。")
             return []
-        tags.set_registry(self.cfg)
-        from .fsmodel import set_file_tags
-        set_file_tags(tags.colors_map(self.cfg))
-        config.save(self.cfg)
-        self._commit_tags()
+        try:
+            tags.set_registry(self.cfg)
+            set_file_tags(tags.colors_map(self.cfg))
+            self._commit_tags()      # 统一在这里落盘一次，不再重复 fsync
+        except Exception as exc:
+            # 未落盘：内存配置回滚到导入前，失败绝不留下半套配置
+            self.cfg.clear()
+            self.cfg.update(backup)
+            tags.set_registry(self.cfg)
+            set_file_tags(tags.colors_map(self.cfg))
+            QMessageBox.warning(self, "导入失败", "导入未落盘，已恢复原配置：%s" % exc)
+            return []
         self._rebuild_fav_bar()
         self._sync_fav_menu()
-        self.st_label.setText("已从备份导入 %d 类数据：%s"
-                              % (len(applied), "、".join(applied)))
+        self._set_status("已从备份导入 %d 类数据（%s）：%s"
+                         % (len(applied), mode, "、".join(applied)))
         return applied
 
+    def _queue_path_change(self, old, new):
+        """后台任务逐项回报的路径变更先入队，任务结束再统一落盘/重建。"""
+        if old:
+            self._pending_tag_changes.append((old, new))
+
+    def _commit_pending_tags(self):
+        """一次批量文件操作只做一次 tags 提交，避免每项都 fsync + 重建整棵树。"""
+        pending = self._pending_tag_changes
+        if not pending:
+            return
+        self._pending_tag_changes = []
+        changes = {}
+        for old, new in pending:
+            changes[old] = new
+        if tags.apply_path_changes(self.cfg, changes):
+            self._commit_tags()
+
     def _on_paths_moved(self, old, new):
-        """文件操作管道钩子：移动/改名后同步标签路径，删除(new=None)则摘除。"""
+        """单条即时改动（如 F2 改名）的同步接口；批量走队列版。"""
+        if not old:
+            return
         if tags.apply_path_changes(self.cfg, {old: new}):
             self._commit_tags()
 
@@ -1822,7 +2158,7 @@ class MainWindow(QMainWindow):
         """在活动面板打开智能文件夹（递归搜索结果）。"""
         name = sf.get("name", "")
         self.active_pane().show_smart(name, sf.get("scope", ""), sf.get("query", ""))
-        self.st_label.setText("虚拟视图：智能搜索 %s（Esc 返回原目录）" % name)
+        self._set_status("虚拟视图：智能搜索 %s（Esc 返回原目录）" % name)
 
     def add_smart_folder(self):
         self.fav_tree._smart_dialog()
@@ -1937,10 +2273,12 @@ class MainWindow(QMainWindow):
                 other.navigate(a)
 
     def apply_filter_both(self, text):
-        """Ctrl+Enter：把过滤条件应用到两侧全部标签。"""
+        """Ctrl+Enter：把过滤条件应用到两侧全部标签（含图标视图代理）。"""
         for pt in self.panes:
             for i in range(pt.count()):
-                pt.widget(i).filter_edit.setText(text)
+                pane = pt.widget(i)
+                pane.filter_edit.setText(text)
+                pane.set_filter(text)   # setText 同值时不会发信号，显式兜底同步
 
     def sync_fs_tree(self, path):
         """去抖后同步树：QFileSystemModel.index 会同步加载祖先目录链，
@@ -2011,11 +2349,16 @@ class MainWindow(QMainWindow):
     def _flush_dir_changes(self):
         import time
         now = time.monotonic()
+        delays = []
         for path in list(self._dirty_paths):
-            self._dirty_paths.discard(path)
-            # 冷却：高频写入目录 1 秒内只刷一次，避免事件风暴下反复全量扫描
-            if now - self._watch_last.get(path, 0) < 1.0:
+            last = self._watch_last.get(path, 0)
+            # 冷却：高频写入目录 1 秒内只刷一次，避免事件风暴下反复全量扫描。
+            # 但不能 discard——落在冷却窗口里的变更必须留在队列里，等窗口
+            # 结束再刷；旧实现先丢再 continue，这些变更只能靠手动 F5 找回。
+            if now - last < 1.0:
+                delays.append(max(10, int((1.0 - (now - last)) * 1000)))
                 continue
+            self._dirty_paths.discard(path)
             self._watch_last[path] = now
             for pane in self._watched_paths.get(path, []):
                 # 执行时再次校验前台身份：防抖窗口内可能已经切走
@@ -2024,6 +2367,10 @@ class MainWindow(QMainWindow):
                 if pane.current_path() != path:
                     continue
                 pane.refresh()
+        if delays:
+            # 最早到期的那条决定下一次定时；_on_dir_changed 的 250ms 防抖
+            # 会重置定时器，这里按剩余冷却时间再排一次，保证最终必刷。
+            self._watch_timer.start(min(delays))
 
     def _pane_focused(self, pane):
         """点到某面板（即使不改路径）也把树同步到它 + 描边高亮。"""
@@ -2104,14 +2451,36 @@ class MainWindow(QMainWindow):
     def unpack_here(self):
         pane = self.active_pane()
         sel = [e for e in pane.selected_entries() if e.ext == "zip"]
+        if not sel:
+            return
+        base_dir = pane.current_path()
+        if not base_dir:
+            return
+        done, errs = [], []
         for e in sel:
-            dst = os.path.join(pane.current_path(),
-                               os.path.splitext(e.name)[0])
-            os.makedirs(dst, exist_ok=True)
+            stem = os.path.splitext(e.name)[0] or "archive"
+            dst = os.path.join(base_dir, stem)
+            n = 2
+            while os.path.lexists(dst):        # 同名目录不能静默合并覆盖
+                dst = os.path.join(base_dir, "%s (%d)" % (stem, n))
+                n += 1
+            try:
+                os.makedirs(dst)               # 不用 exist_ok：并发下也绝不并入旧目录
+            except OSError as exc:
+                errs.append("%s：%s" % (e.name, exc))
+                continue
             task = self.op.run_unzip(e.path, dst)
             if task is not None:
                 task.sig.finished.connect(lambda *_: pane.refresh())
-            break
+                # 失败且仍为空才清：只可能是本函数刚 makedirs 出来的目录，
+                # 用户原有目录（同名避让后从不复用）与已有内容一律不碰。
+                task.sig.finished.connect(
+                    lambda err, d=dst: _cleanup_empty_unzip_dir(d) if err else None)
+            done.append(os.path.basename(dst))
+        if done:
+            self._set_status("已解压 %d 个 ZIP：%s" % (len(done), "、".join(done)))
+        if errs:
+            QMessageBox.warning(self, "部分解压未启动", "\n".join(errs[:10]))
 
     # ---- 命令行 -----------------------------------------------------------
     def _run_cmd(self):
@@ -2128,7 +2497,7 @@ class MainWindow(QMainWindow):
             if os.path.isdir(target):
                 pane.navigate(target)
             else:
-                self.st_label.setText("目录不存在：" + target)
+                self._set_status("目录不存在：" + target)
             return
         if text.startswith("!"):
             text = text[1:]
@@ -2140,16 +2509,16 @@ class MainWindow(QMainWindow):
         try:
             subprocess.Popen(text, cwd=cwd, shell=True,
                              creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
-            self.st_label.setText("已执行：" + text)
+            self._set_status("已执行：" + text)
         except OSError as exc:
             QMessageBox.warning(self, "执行失败", str(exc))
 
     # ---- 状态栏 -----------------------------------------------------------
     def quick_search_display(self, text):
         if text:
-            self.st_label.setText("快速搜索：%s   （↓ 不能用时可继续输入；Esc 取消）" % text)
+            self._set_status("快速搜索：%s   （↓ 不能用时可继续输入；Esc 取消）" % text)
         elif self.st_label.text().startswith("快速搜索"):
-            self.st_label.setText("就绪")
+            self._set_status("就绪")
 
     _free_cache = {}   # 盘符 -> (时间戳, 文本)，disk_usage 对网络盘可能很慢，60s 缓存
     _free_pending = set()
@@ -2161,18 +2530,18 @@ class MainWindow(QMainWindow):
         self._free_pending.add(key)
 
         def work():
-            try:
-                import shutil as _sh
-                import time as _time
-                free = "    磁盘剩余 %.1f GB" % (_sh.disk_usage(path).free / 1073741824.0)
-                self._free_cache[key] = (_time.time(), free)
-            except OSError:
-                pass
-            finally:
-                self._free_pending.discard(key)
+            import time as _time
+            cap = disk_capacity(path)
+            if cap is not None:
+                self._free_cache[key] = (_time.time(),
+                                         "    磁盘剩余 %.1f GB" % (cap[1] / 1073741824.0))
+                # 后台线程不能直接碰控件：排队回主线程刷新，首屏余量无需等下一次状态更新。
+                QMetaObject.invokeMethod(self, "_refresh_free_label", Qt.QueuedConnection)
+            self._free_pending.discard(key)
 
         threading.Thread(target=work, daemon=True).start()
 
+    @Slot()
     def _refresh_free_label(self):
         """磁盘余量后台就绪后刷新状态栏（不改变数量/选中信息）。"""
         self.update_status()
@@ -2185,7 +2554,10 @@ class MainWindow(QMainWindow):
         if not pane or not pane.model.entries:
             self.st_count.setText("")
             return
-        n_all = len(pane.model.entries)
+        # 状态栏首数必须与当前视图一致：图标视图走 icon_proxy，有过滤时
+        # 行数不同于详细列表，也不能拿未过滤的 model.entries 长度冒充。
+        n_all = pane._cur_view().model().rowCount()
+        n_total = len(pane.model.entries)
         sel = pane.selected_entries()
         n_sel = len(sel)
         size = sum(e.size for e in sel if not e.is_dir)
@@ -2200,8 +2572,10 @@ class MainWindow(QMainWindow):
                 self._request_disk_usage(key, pane.model.path or os.getcwd())
         except OSError:
             pass
-        self.st_count.setText("%d 项    选中 %d 项（%.1f MB）%s"
-                              % (n_all, n_sel, size / 1048576.0, free))
+        shown = ("%d 项（共 %d 项）" % (n_all, n_total)) \
+            if n_all != n_total else ("%d 项" % n_all)
+        self.st_count.setText("%s    选中 %d 项（%.1f MB）%s"
+                              % (shown, n_sel, size / 1048576.0, free))
         self._schedule_quick_viewer()
 
 
@@ -2209,23 +2583,61 @@ class MainWindow(QMainWindow):
 # 只传 0 参数，不跨进程传 HICON（句柄跨进程会失效），由旧进程自己用
 # 单例 make_app_icon() 重设，避免任务栏残留默认图标。
 _WM_REFRESH_ICON = 0x8000 + 0x31
+# 用窗口属性 + 全局原子定位主窗口，不再依赖标题文本（改标题/多显示器/主题
+# 都不该让单实例唤起失效）。属性只是标记，不跨进程传句柄。
+_ACTIVATE_PROP = "DeskTools_FileMap_MainWindow"
+_HWND_BROADCAST = 0xFFFF
+
+
+def _register_window_handle(hwnd):
+    """给主窗口打上可跨进程查找的属性标记。失败不影响主流程。"""
+    if os.name != "nt":
+        return
+    import ctypes
+    try:
+        user32 = ctypes.windll.user32
+        atom = user32.GlobalAddAtomW(_ACTIVATE_PROP)
+        if atom:
+            user32.SetPropW(ctypes.c_void_p(hwnd), ctypes.c_void_p(atom),
+                            ctypes.c_void_p(hwnd))
+    except Exception:
+        pass
 
 
 def _activate_existing_window():
-    """唤起已运行的 FileMap 主窗口到前台，并请求其重设图标。"""
-    import ctypes
-    title = "FileMap — 文件管理"
-    hwnd = ctypes.windll.user32.FindWindowW(None, title)
-    if not hwnd:
+    """唤起已运行的 FileMap 主窗口；不按标题查找，属性找不到就广播消息。"""
+    if os.name != "nt":
         return False
-    SW_RESTORE = 9
-    ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
-    ctypes.windll.user32.SetForegroundWindow(hwnd)
+    import ctypes
+    user32 = ctypes.windll.user32
+    found = []
     try:
-        ctypes.windll.user32.PostMessageW(hwnd, _WM_REFRESH_ICON, 0, 0)
+        atom = user32.GlobalFindAtomW(_ACTIVATE_PROP)
+        if atom:
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _visit(hwnd, _lparam):
+                if user32.GetPropW(hwnd, ctypes.c_void_p(atom)):
+                    found.append(hwnd)
+                    return False    # 找到即停止枚举
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_visit), 0)
     except Exception:
         pass
-    return True
+    if found:
+        hwnd = found[0]
+        try:
+            user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+    # 属性尚未注册（旧进程启动早期）时兜底：只有本程序处理这个 WM_APP 消息。
+    try:
+        user32.PostMessageW(_HWND_BROADCAST, _WM_REFRESH_ICON, 0, 0)
+    except Exception:
+        pass
+    return bool(found)
 
 
 def _try_single_instance():
@@ -2270,7 +2682,7 @@ def main():
         sys.exit(0)
     app = QApplication(sys.argv)
     app.setApplicationName("filemap")
-    # 主题由 MainWindow._restore() 按配置统一应用一次：避免启动阶段重复
+    # 主题在窗口构造完成后应用一次（见下方 apply_theme）：避免启动阶段重复
     # setStyleSheet（约 32ms/次），light 用户也不会先闪一帧 dark。
     # 图标只在 app 上设置一次（单例 QIcon），窗口继承应用图标；不要在
     # MainWindow.__init__ 里再构造第二份 QIcon，两份实例会导致窗口级图标
@@ -2279,7 +2691,10 @@ def main():
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
     win = MainWindow()
+    # 唯一一次全局主题应用：构造期保持 app.styleSheet 不变（X-07 约定）。
+    apply_theme(app, win.cfg.get("theme", "dark"), win.ui_font_scale)
     win.show()
+    _register_window_handle(int(win.winId()))
     sys.exit(app.exec())
 
 

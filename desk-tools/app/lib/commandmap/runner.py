@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .common import *  # noqa: F403
 
-RUNNER_FLAG = "--cmdpanel-runner"
+RUNNER_FLAG = "--cmdpanel-runner"   # 唯一定义：入口从本模块导入，避免多源握手常量
 
 def _assign_job(child):
     """给子进程挂 KILL_ON_JOB_CLOSE 的 Job：代理无论怎么死（含崩溃）子进程都陪葬。"""
@@ -154,7 +154,8 @@ def runner_main(payload):
     os._exit(code if 0 <= code < 256 else 1)
 
 
-if len(sys.argv) >= 3 and sys.argv[1] == RUNNER_FLAG:
+if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == RUNNER_FLAG:
+    # 仅 direct/-m 启动路径自执行；被入口 import 时不能抢跑代理分支。
     runner_main(sys.argv[2])   # 不导入 Qt、不创建 QApplication
     sys.exit(0)
 class OutputDecoder:
@@ -165,29 +166,63 @@ class OutputDecoder:
     但每次仍先试 UTF-8，以兼容同一命令里混用两种编码的输出。
     """
 
-    def __init__(self):
+    def __init__(self, preferred=None):
         self._pending = b""
-        self._preferred = None
+        # preferred 允许显式指定编码（测试用它走真实 GBK/mbcs 路径，不靠
+        # locale 打桩制造假通过）。显式指定时优先试它，否则沿用「先 UTF-8、
+        # 再回退本地编码」的既有策略以兼容同一命令里混用编码的输出。
+        self._forced = preferred.lower() if isinstance(preferred, str) else None
+        self._preferred = self._forced
+
+    @staticmethod
+    def _decode_prefix(enc, raw):
+        """返回 (可立即输出的前缀, 跨段尾部字节)；不是跨段截断则返回 None。
+
+        判定完全不依赖异常 reason 文案，也不依赖 exc.start/exc.end：
+        真实 mbcs 在半个字符处的 UnicodeDecodeError 是 (0,0) 且 reason 为
+        "No mapping for the Unicode character exists in the target code page."，
+        旧白名单必然漏判。这里只在末尾 4 字节（UTF-8 单字符上限）内寻找
+        最长可严格解码的前缀；找不到就说明是非法字节序列，不当成截断缓存，
+        防止坏字节跨块无限堆积。
+        """
+        try:
+            return raw.decode(enc), b""      # 整块解码成功，无跨段尾部
+        except UnicodeDecodeError:
+            pass
+        for cut in range(len(raw) - 1, max(-1, len(raw) - 4), -1):
+            try:
+                return raw[:cut].decode(enc), raw[cut:]
+            except UnicodeDecodeError:
+                continue
+        return None
 
     def decode(self, data):
         raw = self._pending + data
         self._pending = b""
-        candidates = ["utf-8"]
+        candidates = []
         local = locale.getpreferredencoding(False)
-        for enc in (self._preferred, local, "mbcs" if os.name == "nt" else None):
+        for enc in (self._forced, "utf-8", self._preferred, local,
+                    "mbcs" if os.name == "nt" else None):
             if enc and enc.lower() not in [c.lower() for c in candidates]:
                 candidates.append(enc)
         for enc in candidates:
-            try:
-                text = raw.decode(enc)
-                self._preferred = enc
-                return text
-            except UnicodeDecodeError as exc:
-                # 仅「数据意外结束」属于跨段字符，保留尾部等下一块补齐
-                if exc.end == len(raw) and exc.start > 0 and "unexpected end" in exc.reason:
-                    self._pending = raw[exc.start:]
-                    return ""
+            result = self._decode_prefix(enc, raw)
+            if result is None:
+                continue
+            prefix, tail = result
+            # 立即返回已解码前缀，只把拆散的多字节尾部留到下一块；
+            # 即使 prefix 为空（整块就是一个字符的开头）也绝不延迟整块。
+            self._pending = tail
+            self._preferred = enc
+            return prefix
         return raw.decode(self._preferred or "utf-8", "replace")
+
+    def flush(self):
+        """进程结束时落地最后一段残字节（真正的截断字符用替换符表示）。"""
+        rest, self._pending = self._pending, b""
+        if not rest:
+            return ""
+        return rest.decode(self._preferred or "utf-8", "replace")
 
 
 
