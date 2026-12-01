@@ -41,7 +41,9 @@ from . import tags
 from .dialogs import (BatchRenameDialog, Md5Dialog, ExportDialog,
                       HealthCheckDialog, ImportSnapshotDialog)
 from .operations import (OpQueue, OpRunner, _cleanup_empty_unzip_dir,
-                         disk_capacity)
+                         disk_capacity, delete_to_recycle_bin)
+from .undo import (UndoManager, UndoEntry, COPY, MOVE, RENAME, DELETE, MKDIR,
+                   restore_from_recycle_bin)
 from .pane import (VIEW_DETAIL, VIEW_ICONS, FilePane, FileSystemTree)
 from .queuebar import FavoritesTree, QueueBar
 from .theme import apply_theme
@@ -80,6 +82,13 @@ def _flush_pending_tags(win):
     cb = getattr(win, "_commit_pending_tags", None)
     if callable(cb):
         cb()
+
+
+def _push_undo_safe(win, entry):
+    """记录撤销条目；兼容无撤销栈的假主窗口（回归垫片）。"""
+    cb = getattr(win, "_push_undo", None)
+    if callable(cb):
+        cb(entry)
 
 
 _ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
@@ -472,6 +481,7 @@ class MainWindow(QMainWindow):
         self.ui_font_scale = clamp_font_scale(_ui.get("fontScale", 0))
         tags.set_registry(self.cfg)
         self._pending_tag_changes = []   # 一次文件操作内累积，结束时只提交一次
+        self.undo_stack = UndoManager()  # 文件操作撤销/重做栈（Ctrl+Z / Ctrl+Y）
         self.clip = []        # 剪贴板路径
         self.clip_mode = None # "copy" | "cut"
         self.op_queue = OpQueue()
@@ -841,6 +851,11 @@ class MainWindow(QMainWindow):
         m_file.addAction("退出\tAlt+F4", self.close)
 
         m_edit = mb.addMenu("编辑")
+        self._act_undo = m_edit.addAction("撤销\tCtrl+Z", self.undo)
+        self._act_redo = m_edit.addAction("重做\tCtrl+Y", self.redo)
+        self._act_undo.setEnabled(False)
+        self._act_redo.setEnabled(False)
+        m_edit.addSeparator()
         m_edit.addAction("复制\tCtrl+C", self.clipboard_copy)
         m_edit.addAction("剪切\tCtrl+X", self.clipboard_cut)
         m_edit.addAction("粘贴\tCtrl+V", self.paste_active)
@@ -1071,9 +1086,9 @@ class MainWindow(QMainWindow):
             ("Alt+1", lambda: self._focus_pane(0)), ("Alt+2", lambda: self._focus_pane(1)),
             ("Ctrl+Q", self.toggle_quick_viewer), ("Ctrl+Shift+B", self.toggle_fav_tree),
             # Ctrl+F 与 F1/Ctrl+=/-/0 统一由 install_base_shortcuts 注册；
-            # Ctrl+Y 保留为「重做」语义
+            # Ctrl+Z 撤销 / Ctrl+Y 重做（系统文件管理器习惯）。
             ("Shift+Tab", self._cycle_focus),
-            ("Ctrl+Y", self._focus_filter),
+            ("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo),
             ("F10", self.toggle_layout), ("Ctrl+E", self.same_folder),
             ("Ctrl+U", self.swap_panes),
             ("Ctrl+Tab", lambda: self._cycle_tab(1)),
@@ -1416,9 +1431,17 @@ class MainWindow(QMainWindow):
         # OpRunner 的非模态进度框统一呈现，成功后逐项清理标签/链接并刷新。
         task = self.op.run_delete([e.path for e in sel])
         _cb = _path_change_cb(self)
-        task.sig.file_done.connect(lambda p, cb=_cb: cb(p, None))
-        task.sig.finished.connect(
-            lambda *_: (_flush_pending_tags(self), pane.refresh()))
+        deleted = []
+        task.sig.file_done.connect(lambda p, cb=_cb, acc=deleted: (
+            cb(p, None), acc.append(p)))
+        def _delete_done(*_):
+            _flush_pending_tags(self)
+            pane.refresh()
+            if deleted:
+                _push_undo_safe(self, UndoEntry(
+                    DELETE, "删除 %d 项" % len(deleted),
+                    {"paths": list(deleted)}))
+        task.sig.finished.connect(_delete_done)
 
     def purge_selected(self):
         """Shift+Delete：永久删除（不可恢复）。必须二次强确认。"""
@@ -1483,7 +1506,10 @@ class MainWindow(QMainWindow):
         task = RenameTask([(e.path, dst, e.name)])
         if hasattr(task, "set_interactive"):
             task.set_interactive(True)
+        renamed = []
         task.sig.moved.connect(self._on_paths_moved)
+        task.sig.moved.connect(
+            lambda old, new, acc=renamed: acc.append((old, new)))
         dlg = ProgressDialog(self, task, title="重命名")
         task.sig.progress.connect(dlg.set_progress)
         task.sig.file_done.connect(dlg.add_log)
@@ -1493,7 +1519,13 @@ class MainWindow(QMainWindow):
             task.sig.status.connect(dlg.set_status)
         task.sig.finished.connect(dlg.on_finished)
         task.sig.finished.connect(dlg.close)
-        task.sig.finished.connect(lambda *_: pane.refresh())
+        def _rename_done(*_):
+            pane.refresh()
+            if renamed:
+                _push_undo_safe(self, UndoEntry(
+                    RENAME, "重命名 %d 项" % len(renamed),
+                    {"pairs": list(renamed)}))
+        task.sig.finished.connect(_rename_done)
         dlg.show()
         QThreadPool.globalInstance().start(task)
 
@@ -1505,10 +1537,14 @@ class MainWindow(QMainWindow):
         name, ok = QInputDialog.getText(self, "新建文件夹", "名称：", text="新建文件夹")
         if not ok or not name.strip():
             return
+        created = os.path.join(base, name.strip())
         try:
-            os.mkdir(os.path.join(base, name.strip()))
+            os.mkdir(created)
         except OSError as exc:
             QMessageBox.warning(self, "新建失败", str(exc))
+            return
+        _push_undo_safe(self, UndoEntry(
+            MKDIR, "新建文件夹", {"paths": [created]}))
         pane.refresh()
 
     def view_selected(self):
@@ -1655,22 +1691,37 @@ class MainWindow(QMainWindow):
             self._set_status("粘贴：目标与源相同、位于源目录内或无有效项")
             return
         cut_paths = list(self.clip) if cutting else []
-        task = self.op.run_copy(srcs, dst_dir,
-                                mode="move" if cutting else "copy",
-                                moved_cb=_path_change_cb(self),
-                                policy="ask" if cutting else "backup")
+        moved_pairs = []          # (src, dst) 实际移动成功，撤销/重做用
+        copied_pairs = []         # (src, dst) 实际复制成功（含 copy N 改名）
+        task = self.op.run_copy(
+            srcs, dst_dir,
+            mode="move" if cutting else "copy",
+            moved_cb=_path_change_cb(self),
+            policy="ask" if cutting else "backup",
+            copied_cb=(lambda s, d, acc=copied_pairs: acc.append((s, d)))
+            if not cutting else None,
+            moved_collect=moved_pairs)
         if task is not None:
             # 只清真正移动成功的路径：冲突跳过 / 预先过滤掉的项必须留在剪切板。
             moved = set()
-            has_moved = hasattr(getattr(task, "sig", None), "moved")
+            sig = getattr(task, "sig", None)
+            has_moved = hasattr(sig, "moved")
             if has_moved:
                 task.sig.moved.connect(
                     lambda old, _new, acc=moved: acc.add(
                         os.path.normcase(os.path.abspath(old))))
 
-            def _done(had_error, cut=cut_paths):
+            def _done(had_error, cut=cut_paths, cp=copied_pairs,
+                      mv=moved_pairs, cutting=cutting):
                 _flush_pending_tags(self)
                 pane.refresh()
+                # 记录一条撤销：移动用 moved 对，复制用 copied 对。
+                if cutting and mv:
+                    _push_undo_safe(self, UndoEntry(
+                        MOVE, "移动 %d 项" % len(mv), {"pairs": list(mv)}))
+                elif not cutting and cp:
+                    _push_undo_safe(self, UndoEntry(
+                        COPY, "复制 %d 项" % len(cp), {"pairs": list(cp)}))
                 if not cut:
                     return
                 if had_error:
@@ -1714,14 +1765,28 @@ class MainWindow(QMainWindow):
         if not srcs:
             self._set_status("拖放：目标与源相同或无有效项")
             return
-        task = self.op.run_copy(srcs, dst_dir, mode=mode,
-                                moved_cb=_path_change_cb(self))
+        moved_pairs = []
+        copied_pairs = []
+        task = self.op.run_copy(
+            srcs, dst_dir, mode=mode,
+            moved_cb=_path_change_cb(self),
+            moved_collect=moved_pairs,
+            copied_cb=(lambda s, d, acc=copied_pairs: acc.append((s, d)))
+            if mode == "copy" else None)
         self._set_status("拖放%s %d 项 → %s"
                               % ("移动" if mode == "move" else "复制",
                                  len(srcs), dst_dir))
         if task is not None:
             def _refresh_all(*_):
                 _flush_pending_tags(self)
+                if mode == "move" and moved_pairs:
+                    _push_undo_safe(self, UndoEntry(
+                        MOVE, "移动 %d 项" % len(moved_pairs),
+                        {"pairs": list(moved_pairs)}))
+                elif mode == "copy" and copied_pairs:
+                    _push_undo_safe(self, UndoEntry(
+                        COPY, "复制 %d 项" % len(copied_pairs),
+                        {"pairs": list(copied_pairs)}))
                 for pt in self.panes:
                     if pt.isVisible():
                         p = pt.current_pane()
@@ -2439,6 +2504,112 @@ class MainWindow(QMainWindow):
             return
         if tags.apply_path_changes(self.cfg, {old: new}):
             self._commit_tags()
+
+    # ---- 撤销 / 重做 ------------------------------------------------------
+    def _undo_copy_fn(self, src, dst):
+        """redo 复制用：单文件/目录复制到指定路径，成功返回 bool。"""
+        from .undo import _move_path
+        try:
+            if os.path.isdir(src):
+                import shutil
+                shutil.copytree(src, dst, dirs_exist_ok=False)
+            else:
+                parent = os.path.dirname(dst)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                import shutil
+                shutil.copy2(src, dst)
+            return os.path.lexists(dst)
+        except Exception:
+            return False
+
+    def _apply_undo_entry(self, entry, reverse=True):
+        """执行一条撤销/重做记录，返回 (ok, path_changes)。纯分派，可单测。"""
+        from . import undo as U
+        data = entry.data
+        pairs = [(a, b) for a, b in data.get("pairs", []) if a and b]
+        paths = [p for p in data.get("paths", []) if p]
+        trash = delete_to_recycle_bin
+        if entry.kind == COPY:
+            return (U.undo_copy(pairs, trash) if reverse
+                    else U.redo_copy(pairs, self._undo_copy_fn))
+        if entry.kind == MOVE:
+            return U.undo_pairs(pairs) if reverse else U.redo_pairs(pairs)
+        if entry.kind == RENAME:
+            return U.undo_renames(pairs) if reverse else U.redo_renames(pairs)
+        if entry.kind == DELETE:
+            return (U.undo_delete(paths) if reverse
+                    else U.redo_delete(paths, trash))
+        if entry.kind == MKDIR:
+            return U.undo_mkdir(paths) if reverse else U.redo_mkdir(paths)
+        return False, []
+
+    def _push_undo(self, entry):
+        """记录撤销条目；假主窗口（回归垫片无 undo_stack）安全跳过。"""
+        stack = getattr(self, "undo_stack", None)
+        if stack is None:
+            return
+        stack.push(entry)
+        sync = getattr(self, "_sync_undo_actions", None)
+        if callable(sync):
+            sync()
+
+    def _sync_undo_actions(self):
+        """同步撤销/重做菜单项启用态与提示文字。"""
+        a_u = getattr(self, "_act_undo", None)
+        a_r = getattr(self, "_act_redo", None)
+        if a_u is not None:
+            a_u.setEnabled(self.undo_stack.can_undo())
+            label = self.undo_stack.undo_label()
+            a_u.setText(("撤销 %s\tCtrl+Z" % label) if label else "撤销\tCtrl+Z")
+        if a_r is not None:
+            a_r.setEnabled(self.undo_stack.can_redo())
+            label = self.undo_stack.redo_label()
+            a_r.setText(("重做 %s\tCtrl+Y" % label) if label else "重做\tCtrl+Y")
+
+    def undo(self):
+        entry = self.undo_stack.undo_entry()
+        if entry is None:
+            self._set_status("没有可撤销的操作")
+            self._sync_undo_actions()
+            return
+        ok, changes = self._apply_undo_entry(entry, reverse=True)
+        if not ok:
+            self.undo_stack.push_undo_back(entry)
+            self._set_status("撤销未完成：%s（部分文件可能已被改动）" % entry.label,
+                             warning=True)
+            self.refresh_all()
+            self._sync_undo_actions()
+            return
+        self.undo_stack.push_redo(entry)
+        for old, new in changes:
+            self._queue_path_change(old, new)
+        _flush_pending_tags(self)
+        self.refresh_all()
+        self._set_status("已撤销：%s" % entry.label)
+        self._sync_undo_actions()
+
+    def redo(self):
+        entry = self.undo_stack.redo_entry()
+        if entry is None:
+            self._set_status("没有可重做的操作")
+            self._sync_undo_actions()
+            return
+        ok, changes = self._apply_undo_entry(entry, reverse=False)
+        if not ok:
+            self.undo_stack.push_redo(entry)
+            self._set_status("重做未完成：%s（目标可能已不存在）" % entry.label,
+                             warning=True)
+            self.refresh_all()
+            self._sync_undo_actions()
+            return
+        self.undo_stack.push_undo_back(entry)
+        for old, new in changes:
+            self._queue_path_change(old, new)
+        _flush_pending_tags(self)
+        self.refresh_all()
+        self._set_status("已重做：%s" % entry.label)
+        self._sync_undo_actions()
 
     def smart_open(self, sf):
         """在活动面板打开智能文件夹（递归搜索结果）。"""

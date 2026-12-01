@@ -57,6 +57,8 @@ QPushButton:flat, QPushButton[flat="true"] { background: transparent; border: 0;
 QPushButton:flat:hover { color: #e8eaf0; background: #262b38; border-radius: 6px; }
 
 __COMMON_INPUT_BASE__
+/* 行内重命名：22px 行高内必须完整显示字形，去掉通用输入框的上下大 padding */
+QLineEdit#inlineRename { padding: 0 3px; border-radius: 3px; }
 __COMMON_COMBO__
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #3b82f6; }
 QPlainTextEdit#codePreview { font-family: Consolas, monospace; }
@@ -228,6 +230,8 @@ QPushButton:flat, QPushButton[flat="true"] { background: transparent; border: 0;
 QPushButton:flat:hover { color: #1f2430; background: #dde1ea; border-radius: 6px; }
 
 __COMMON_INPUT_BASE__
+/* 行内重命名：22px 行高内必须完整显示字形，去掉通用输入框的上下大 padding */
+QLineEdit#inlineRename { padding: 0 3px; border-radius: 3px; }
 __COMMON_COMBO__
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #3b82f6; }
 QPlainTextEdit#codePreview { font-family: Consolas, monospace; }

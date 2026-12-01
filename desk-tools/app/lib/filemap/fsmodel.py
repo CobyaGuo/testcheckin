@@ -406,6 +406,10 @@ class FsModel(QAbstractTableModel):
             return None
         e = self.entries[index.row()]
         col = index.column()
+        # Qt 编辑器（edit()）用 EditRole 取初始文本；只给 DisplayRole 时
+        # 内联重命名一打开就是空框，看不到原名。
+        if role == Qt.EditRole:
+            return e.name if col == COL_NAME else None
         if role == Qt.DisplayRole:
             if col == COL_NAME:
                 return e.name

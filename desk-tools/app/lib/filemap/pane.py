@@ -24,8 +24,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QComp
                                QFileSystemModel, QHBoxLayout, QHeaderView,
                                QLabel, QLineEdit,
                                QListView, QMenu, QMessageBox, QPushButton, QRubberBand,
-                               QSizePolicy, QSplitter, QStackedWidget, QTableView, QToolButton,
-                               QTreeView, QVBoxLayout, QWidget)
+                               QSizePolicy, QSplitter, QStackedWidget, QStyledItemDelegate,
+                               QTableView, QToolButton, QTreeView, QVBoxLayout, QWidget)
 
 from .fsmodel import (COL_NAME, COL_SIZE, COL_TYPE, COL_MTIME, Entry, FsModel,
                       FsProxy, _fmt_size, sys_icon)
@@ -336,6 +336,34 @@ class _FileDragViewMixin:
             return
         self._drag_pane.main.drop_paths(paths, target, "copy")
         ev.acceptProposedAction()
+
+
+class _RenameDelegate(QStyledItemDelegate):
+    """行内重命名委托：保证编辑框高度足够显示完整字形（含下划线等下缘）。
+
+    QLineEdit 通用样式 padding:5px 上下 + 边框 1px 占 12px，而表格行高仅 22px，
+    编辑器被压到 20px 后文本区只剩 8px < 字体高 11px，下缘被裁。这里给编辑器
+    打上 inlineRename 对象名（QSS 用 0 上下 padding），并把几何高度兜底到
+    sizeHint()，双保险。
+    """
+    def createEditor(self, parent, option, index):
+        editor = super().createEditor(parent, option, index)
+        if isinstance(editor, QLineEdit):
+            editor.setObjectName("inlineRename")
+            # objectName 变化后需重 polish 才能套上专用 QSS
+            editor.style().unpolish(editor)
+            editor.style().polish(editor)
+        return editor
+
+    def updateEditorGeometry(self, editor, option, index):
+        super().updateEditorGeometry(editor, option, index)
+        if isinstance(editor, QLineEdit):
+            rect = editor.geometry()
+            need = max(editor.sizeHint().height(), editor.fontMetrics().height() + 4)
+            if rect.height() < need:
+                rect.setTop(rect.top() - (need - rect.height()) // 2)
+                rect.setHeight(need)
+                editor.setGeometry(rect)
 
 
 class _FileTableView(_FileDragViewMixin, QTableView):
@@ -776,6 +804,7 @@ class FilePane(QWidget):
         self.table = _FileTableView()
         self.table.init_drag_view(self)
         self.table._slow_rename_enabled = True
+        self.table.setItemDelegate(_RenameDelegate(self.table))
         self.table.setModel(self.proxy)
         self.table.setSelectionBehavior(QTableView.SelectRows)
         self.table.setSelectionMode(QTableView.ExtendedSelection)
@@ -806,6 +835,7 @@ class FilePane(QWidget):
         self.icons = _FileIconView()
         self.icons.init_drag_view(self)
         self.icons._slow_rename_enabled = True
+        self.icons.setItemDelegate(_RenameDelegate(self.icons))
         self.icons.setViewMode(QListView.IconMode)
         self.icons.setResizeMode(QListView.Adjust)
         self.icons.setGridSize(QSize(92, 72))

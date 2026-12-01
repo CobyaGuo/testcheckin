@@ -229,6 +229,7 @@ class OpSignals(QObject):
     progress = Signal(int, int)           # 已完成字节, 总字节
     file_done = Signal(str)               # 单个文件完成
     moved = Signal(str, str)              # 移动/改名完成：旧路径, 新路径（标签路径同步钩子）
+    copied = Signal(str, str)             # 复制完成：源, 实际目标（含 backup 改名，撤销用）
     conflict = Signal(str, str, object)   # src, dst, 回调(bool: 覆盖?)
     error = Signal(str, str, object)      # src, 错误文本, 回调(bool: 跳过?)
     status = Signal(str)                  # 阶段提示（如"正在统计文件大小"）
@@ -360,7 +361,10 @@ class OpTask(QRunnable):
     def _transfer_one(self, src, done, total):
         name = os.path.basename(src.rstrip("\\/"))
         dst = os.path.join(self.dst_dir, name)
-        if os.path.abspath(src) == os.path.abspath(dst):
+        same_path = os.path.abspath(src) == os.path.abspath(dst)
+        # 粘回源目录做备份时 src 与 dst 恰好同名同路径：以前这里直接 return，
+        # 备份策略根本走不到下面的 copy N 分支。只有非备份策略才跳过自复制。
+        if same_path and not (self.policy == "backup" and self.mode == "copy"):
             return done
         if os.path.lexists(dst):
             if self.policy == "ask":
@@ -391,6 +395,9 @@ class OpTask(QRunnable):
             done = self._copy_tree(src, dst, done, total, delete_after=(self.mode == "move"))
             if self.mode == "move" and os.path.isdir(dst) and not os.path.exists(src):
                 self.sig.moved.emit(src, dst)
+            elif self.mode == "copy" and os.path.isdir(dst):
+                # 目录落盘成功：记录实际目标（backup 改名后的 copy N 路径）
+                self.sig.copied.emit(src, dst)
             return done
         # 单文件
         tmp = dst + ".part"
@@ -414,6 +421,9 @@ class OpTask(QRunnable):
         if self.mode == "move":
             os.remove(src)
             self.sig.moved.emit(src, dst)
+        else:
+            # 单文件复制落盘成功：记录实际目标供撤销（backup 改名由 dst 携带）
+            self.sig.copied.emit(src, dst)
         return done + os.path.getsize(dst) if os.path.isfile(dst) else done
 
     def _copy_tree(self, src, dst, done, total, delete_after=False):
@@ -847,11 +857,18 @@ class OpRunner:
         if app is not None:
             app.processEvents()
 
-    def run_copy(self, srcs, dst_dir, mode="copy", moved_cb=None, policy=None):
+    def run_copy(self, srcs, dst_dir, mode="copy", moved_cb=None, policy=None,
+                 copied_cb=None, moved_collect=None):
         task = self._track(OpTask(srcs, dst_dir, mode,
                                   policy=policy or "ask"))
         if moved_cb is not None:
             task.sig.moved.connect(moved_cb)
+        # 撤销记录用的收集回调必须在任务启动前接好（run_copy 内部会 start）。
+        if copied_cb is not None and hasattr(task.sig, "copied"):
+            task.sig.copied.connect(copied_cb)
+        if moved_collect is not None:
+            task.sig.moved.connect(
+                lambda old, new: moved_collect.append((old, new)))
         if self.queue is not None:
             self.queue.add(task, "%s %d 项 → %s"
                            % ("复制" if mode == "copy" else "移动", len(srcs), dst_dir))
