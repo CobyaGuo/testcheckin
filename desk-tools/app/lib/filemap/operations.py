@@ -200,7 +200,7 @@ def _same_volume(a, b):
 
 
 def _unique_dst(dst):
-    """目标重名时自动加 (2) (3) …后缀。"""
+    """目标重名时自动加 (2) (3) …后缀（兼容既有 rename 策略/测试）。"""
     if not os.path.lexists(dst):
         return dst
     base, ext = os.path.splitext(dst)
@@ -208,6 +208,20 @@ def _unique_dst(dst):
     while os.path.lexists("%s (%d)%s" % (base, n, ext)):
         n += 1
     return "%s (%d)%s" % (base, n, ext)
+
+
+def _backup_dst(dst):
+    """粘贴备份用：同名生成「名称 copy 1.ext」「名称 copy 2.ext」…
+
+    原文件保留不动；扩展名放在编号后，目录名同样适用。
+    """
+    if not os.path.lexists(dst):
+        return dst
+    base, ext = os.path.splitext(dst)
+    n = 1
+    while os.path.lexists("%s copy %d%s" % (base, n, ext)):
+        n += 1
+    return "%s copy %d%s" % (base, n, ext)
 
 
 class OpSignals(QObject):
@@ -225,7 +239,8 @@ class OpTask(QRunnable):
     """后台执行 copy/move。
 
     mode: "copy" | "move"
-    冲突策略: "ask"(信号回调，UI 默认) / "overwrite" / "skip" / "rename"。
+    冲突策略: "ask"(信号回调，UI 默认) / "overwrite" / "skip" / "rename"
+    / "backup"(粘贴复制同名自动生成 copy N，不弹窗)。
     后三种仅供脚本/测试直接调用（无 UI 弹窗时不能用 ask），保留兼容；
     overwrite_all 从未被任何调用方读取，已移除。
     """
@@ -357,6 +372,8 @@ class OpTask(QRunnable):
                 return done
             elif self.policy == "rename":
                 dst = _unique_dst(dst)
+            elif self.policy == "backup" and self.mode == "copy":
+                dst = _backup_dst(dst)
         # 同盘移动直接 rename，秒级完成；只有目标不存在时才走快路径，
         # 避免覆盖语义与冲突对话被打乱。跨盘/权限/占用失败则照旧复制+删源。
         if self.mode == "move" and not os.path.lexists(dst):
@@ -830,8 +847,9 @@ class OpRunner:
         if app is not None:
             app.processEvents()
 
-    def run_copy(self, srcs, dst_dir, mode="copy", moved_cb=None):
-        task = self._track(OpTask(srcs, dst_dir, mode))
+    def run_copy(self, srcs, dst_dir, mode="copy", moved_cb=None, policy=None):
+        task = self._track(OpTask(srcs, dst_dir, mode,
+                                  policy=policy or "ask"))
         if moved_cb is not None:
             task.sig.moved.connect(moved_cb)
         if self.queue is not None:

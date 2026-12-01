@@ -1448,14 +1448,23 @@ class MainWindow(QMainWindow):
             lambda *_: (_flush_pending_tags(self), pane.refresh()))
 
     def rename_selected(self):
-        """F2 单文件改名：与批量重命名共用后台任务、校验与重试/跳过入口。"""
+        """F2 单文件改名：对话框入口，落盘统一走 rename_entry。"""
         pane = self.active_pane()
         e = pane.current_entry()
         if not e:
             return
         new, ok = QInputDialog.getText(self, "重命名", "新名称：", text=e.name)
-        name = (new or "").strip()
-        if not ok or not name or name == e.name:
+        if not ok:
+            return
+        self.rename_entry(e, new, pane=pane)
+
+    def rename_entry(self, e, new_name, pane=None):
+        """单文件改名落盘：F2 对话框与内联慢双击共用同一校验/任务链。"""
+        if e is None:
+            return
+        pane = pane or self.active_pane()
+        name = (new_name or "").strip()
+        if not name or name == e.name:
             return
         from .dialogs import _bad_rename
         from .operations import RenameTask
@@ -1626,15 +1635,18 @@ class MainWindow(QMainWindow):
             return
         dst_dir = os.path.abspath(pane.current_path())
         dst = os.path.normcase(dst_dir)
+        cutting = self.clip_mode == "cut"
         srcs = []
         for p in self.clip:
             src = os.path.abspath(p)
             if not os.path.exists(src):
                 continue
             nsrc = os.path.normcase(src)
-            # 与拖放同口径：copy / cut 都拒绝粘进源目录自身或其子目录。
-            # copy 模式尤其危险——os.walk 会追上新创建的子目录，形成无限递归。
-            if nsrc == dst or os.path.normcase(os.path.dirname(src)) == dst:
+            # 剪切不能原地粘贴；复制允许粘回源目录，同名自动生成 copy N 备份。
+            # 但复制/移动进源目录的子目录仍必须拒绝——os.walk 会追上新目录，
+            # 形成无限递归。
+            if nsrc == dst or (cutting and
+                               os.path.normcase(os.path.dirname(src)) == dst):
                 continue
             if dst.startswith(nsrc.rstrip(os.sep) + os.sep):
                 continue
@@ -1642,11 +1654,11 @@ class MainWindow(QMainWindow):
         if not srcs:
             self._set_status("粘贴：目标与源相同、位于源目录内或无有效项")
             return
-        cutting = self.clip_mode == "cut"
         cut_paths = list(self.clip) if cutting else []
         task = self.op.run_copy(srcs, dst_dir,
                                 mode="move" if cutting else "copy",
-                                moved_cb=_path_change_cb(self))
+                                moved_cb=_path_change_cb(self),
+                                policy="ask" if cutting else "backup")
         if task is not None:
             # 只清真正移动成功的路径：冲突跳过 / 预先过滤掉的项必须留在剪切板。
             moved = set()

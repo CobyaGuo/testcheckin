@@ -245,6 +245,7 @@ class FsModel(QAbstractTableModel):
 
     loaded = Signal(str)          # 目录加载完成（含失败），参数为路径
     load_failed = Signal(str, str)
+    rename_requested = Signal(object, str)  # 内联改名：Entry, 新名称
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -374,7 +375,26 @@ class FsModel(QAbstractTableModel):
         # 仍由 _FileDragViewMixin.startDrag 决定，这里只放开 Qt 的状态机入口。
         if not index.isValid():
             return Qt.ItemIsDropEnabled
-        return super().flags(index) | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
+        flags = super().flags(index) | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
+        # 名称列可编辑：只有视图显式调用 edit()（慢双击 / F2 语义）时才进入，
+        # editTriggers 仍为 NoEditTriggers，快速双击照旧打开文件。
+        if index.column() == COL_NAME:
+            flags |= Qt.ItemIsEditable
+        return flags
+
+    def setData(self, index, value, role=Qt.EditRole):
+        """内联重命名：把新名字交给主窗口的同一条重命名任务链。"""
+        if role != Qt.EditRole or not index.isValid() or index.column() != COL_NAME:
+            return False
+        if index.row() >= len(self.entries):
+            return False
+        name = str(value or "").strip()
+        if not name or name == self.entries[index.row()].name:
+            return True
+        if "/" in name or "\\" in name or name in (".", ".."):
+            return False
+        self.rename_requested.emit(self.entries[index.row()], name)
+        return True
 
     def headerData(self, sec, orient, role=Qt.DisplayRole):
         if orient == Qt.Horizontal and role == Qt.DisplayRole:

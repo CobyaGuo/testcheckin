@@ -4,6 +4,7 @@ import os
 import stat
 import string
 import threading
+import time
 from datetime import datetime
 
 from PySide6.QtCore import (QDir, QItemSelectionModel, QMetaObject, QModelIndex,
@@ -35,6 +36,10 @@ VIEW_DETAIL, VIEW_ICONS = "detail", "icons"
 # 内部拖放专用 MIME：外部程序（聊天窗口/资源管理器）只认 text/uri-list，
 # 内部则靠这个自定义类型区分「从 filemap 拖出」与「从外部拖入」。
 _DRAG_MIME = "application/x-filemap-paths"
+
+# 系统文件夹式慢双击：两次单击间隔超过 Qt 双击阈值后才进入重命名；
+# 快速双击仍由 doubleClicked 走"打开/进入目录"，两者不冲突。
+SLOW_RENAME_DELAY_MS = 600
 
 
 def drag_mime_data(paths):
@@ -120,6 +125,9 @@ class _FileDragViewMixin:
         self._rubber_band = None         # QRubberBand 懒创建
         self._rubber_base = set()        # 框选前的选择集（Ctrl/Shift 增量用）
         self._drag_was_enabled = True    # 框选期间临时关掉的 dragEnabled 原值
+        self._slow_rename_enabled = False  # 仅文件列表/图标视图开启
+        self._last_click = None          # (row, monotonic)，判定慢双击的上一击
+        self._slow_rename = None         # (row, press_pos)，本次单击待转重命名
 
     def _event_pos(self, event):
         try:
@@ -148,6 +156,20 @@ class _FileDragViewMixin:
         self._drag_press_on_selected = bool(
             index.isValid() and self.selectionModel() is not None
             and self.selectionModel().isSelected(index))
+        self._slow_rename = None
+        now = time.monotonic()
+        if left and index.isValid() and getattr(self, "_slow_rename_enabled", False):
+            prev = self._last_click
+            delay = max(SLOW_RENAME_DELAY_MS,
+                        QApplication.instance().doubleClickInterval()
+                        if QApplication.instance() else 0) / 1000.0
+            if (prev is not None and prev[0] == index.row()
+                    and self._drag_press_on_selected
+                    and now - prev[1] >= delay):
+                self._slow_rename = (index.row(), pos)
+            self._last_click = (index.row(), now)
+        elif left:
+            self._last_click = None
         if left and not index.isValid():
             self._rubber_origin = pos
             self._drag_was_enabled = self.dragEnabled()
@@ -187,12 +209,21 @@ class _FileDragViewMixin:
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        pending = getattr(self, "_slow_rename", None)
+        self._slow_rename = None
+        pos = self._event_pos(event)
+        moved = pending is not None and (pos - pending[1]).manhattanLength() > 4
         if self._rubber_origin is not None:
             self._rubber_origin = None
             if self._rubber_band is not None:
                 self._rubber_band.hide()
             self.setDragEnabled(self._drag_was_enabled)
         super().mouseReleaseEvent(event)
+        if pending is not None and not moved and getattr(self, "_slow_rename_enabled", False):
+            col = 0 if isinstance(self, QListView) else COL_NAME
+            idx = self.model().index(pending[0], col)
+            if idx.isValid() and idx.flags() & Qt.ItemIsEditable:
+                self.edit(idx)
 
     def _apply_rubber_selection(self, rect):
         """虚线框碰到即选中；Ctrl/Shift 起拖时保留按下前的选择集。"""
@@ -631,6 +662,7 @@ class FilePane(QWidget):
         self.proxy.setSourceModel(self.model)
         self.model.loaded.connect(self._on_loaded)
         self.model.load_failed.connect(self._on_load_failed)
+        self.model.rename_requested.connect(self._on_inline_rename)
         self.smart_done.connect(self._on_smart_results)
         # 区分「模型重置导致的选中清空」与「用户主动改选」
         self._model_resetting = False
@@ -743,6 +775,7 @@ class FilePane(QWidget):
         # ---- 详细视图（文件表）----
         self.table = _FileTableView()
         self.table.init_drag_view(self)
+        self.table._slow_rename_enabled = True
         self.table.setModel(self.proxy)
         self.table.setSelectionBehavior(QTableView.SelectRows)
         self.table.setSelectionMode(QTableView.ExtendedSelection)
@@ -772,6 +805,7 @@ class FilePane(QWidget):
         self.icon_proxy.setSourceModel(self.model)
         self.icons = _FileIconView()
         self.icons.init_drag_view(self)
+        self.icons._slow_rename_enabled = True
         self.icons.setViewMode(QListView.IconMode)
         self.icons.setResizeMode(QListView.Adjust)
         self.icons.setGridSize(QSize(92, 72))
@@ -1301,6 +1335,12 @@ class FilePane(QWidget):
                 return
 
     # ---- 交互 ------------------------------------------------------------
+    def _on_inline_rename(self, entry, new_name):
+        """模型 setData 收到的新名称：交给主窗口复用 F2 的同一条落盘链。"""
+        main = getattr(self, "main", None)
+        if main is not None and hasattr(main, "rename_entry"):
+            main.rename_entry(entry, new_name, pane=self)
+
     def _on_double(self, index):
         # 详细列表与大图标共用本槽，但两者各有代理且排序方向可以不同：
         # 必须按发送者取对应视图的 Entry，否则降序后图标首行会打开主代理
@@ -1324,6 +1364,11 @@ class FilePane(QWidget):
                 a_open = menu.addAction("打开" if e.is_dir else "打开（系统默认程序）")
                 a_open.triggered.connect(lambda: self.activate.emit(e))
                 menu.addSeparator()
+            if getattr(self, "main", None) is not None:
+                a_copy = menu.addAction("复制 (Ctrl+C)" + suffix)
+                a_copy.triggered.connect(self.main.clipboard_copy)
+                a_cut = menu.addAction("剪切 (Ctrl+X)" + suffix)
+                a_cut.triggered.connect(self.main.clipboard_cut)
             a_copy_name = menu.addAction("复制文件名" + suffix)
             a_copy_name.triggered.connect(
                 lambda s=list(sel): QGuiApplication.clipboard().setText(
