@@ -8,6 +8,7 @@
 """
 import json
 import os
+import time
 from pathlib import Path
 
 try:
@@ -46,10 +47,27 @@ DEFAULTS = {
     "link_notes": {},   # 兼容历史真实 .url 描述
     # 首次启动引导：三句话讲清标签/搜索/链接这三个核心价值点
     "onboarding_seen": False,
+    # 「最近文档」：最近打开/查看的文件，每条 {path, at}，最多 RECENT_MAX 条
+    "recent_files": [],
     "fav_tree": True,          # 标签分区是核心价值，侧栏默认展开而非藏起来
     # 左侧树状态：收藏树按稳定 key 记录选中/展开，目录树按绝对路径记录选中
     "ui": {"navSelected": "", "navExpanded": {}, "fsSelected": ""},
 }
+
+
+RECENT_MAX = 50       # 「最近文档」保留条数上限
+
+
+def recent_key(path):
+    """最近文档去重键：Windows 大小写不敏感，Unix 保持大小写敏感。"""
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = os.path.abspath(os.path.expandvars(os.path.expanduser(raw)))
+        return os.path.normcase(p)
+    except Exception:
+        return raw
 
 
 _WARNINGS = []
@@ -213,6 +231,31 @@ def load(defaults=None):
     elif isinstance(links, list):
         merged["links"] = [x for x in as_list(links)
                            if isinstance(x, dict) and x.get("path") and x.get("url")]
+    # 最近文档：只接受路径+时间完整的记录，去重并截断到 50 条；
+    # 坏数据若留到 UI 会在构造虚拟视图时抛异常。
+    recent = merged.get("recent_files")
+    if recent is not None and not isinstance(recent, list):
+        _warn("最近文档配置格式错误，已忽略")
+        merged["recent_files"] = []
+    elif isinstance(recent, list):
+        good, seen = [], set()
+        for item in recent:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path")
+            if not isinstance(path, str) or not path.strip():
+                continue
+            try:
+                at = float(item.get("at"))
+            except (TypeError, ValueError):
+                continue
+            key = recent_key(path)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            good.append({"path": path, "at": at})
+        merged["recent_files"] = good[:RECENT_MAX]
+
     if as_str(merged.get("links_dir"), None) is None:
         # DEFAULTS 可能被测试/嵌入方替换成最小字典，不能假设键一定存在
         merged["links_dir"] = defaults.get("links_dir") or os.path.join(
@@ -268,3 +311,48 @@ def save(cfg):
         Path(CONFIG_PATH), cfg,
         on_error=lambda text: _warn("配置保存失败，本次改动未落盘：%s" % text))
     return err is None
+
+
+def clear_recent(cfg, persist=True):
+    """清空最近文档记录（不动任何文件）。"""
+    if isinstance(cfg, dict):
+        cfg["recent_files"] = []
+    if persist:
+        save(cfg)
+
+
+def add_recent(cfg, path, when=None, persist=True):
+    """记录一次文件访问：去重前置、最多 50 条、立即落盘。
+
+    只收真实文件（目录/虚拟链接不进「最近文档」）；路径不存在时静默跳过，
+    避免删除后的文件反复污染列表。返回是否真的记了一条。
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return False
+    resolved = os.path.abspath(os.path.expandvars(os.path.expanduser(raw)))
+    if not os.path.isfile(resolved):
+        return False
+    key = recent_key(resolved)
+    if not key:
+        return False
+    try:
+        at = float(when) if when is not None else time.time()
+    except (TypeError, ValueError):
+        at = time.time()
+    items = cfg.get("recent_files") if isinstance(cfg, dict) else None
+    items = items if isinstance(items, list) else []
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        old = str(item.get("path") or "")
+        if old and recent_key(old) == key:
+            continue                       # 同名路径只留最新一次
+        out.append(item)
+    out.insert(0, {"path": resolved, "at": at})
+    if isinstance(cfg, dict):
+        cfg["recent_files"] = out[:RECENT_MAX]
+    if persist:
+        save(cfg)
+    return True

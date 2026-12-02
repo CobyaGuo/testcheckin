@@ -870,12 +870,7 @@ class FilePane(QWidget):
         self.results_list.setShowGrid(False)
         self.results_list.verticalHeader().setVisible(False)
         self.results_list.verticalHeader().setDefaultSectionSize(22)
-        rh = self.results_list.horizontalHeader()
-        rh.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in ((1, 240), (2, 130), (3, 84), (4, 140)):
-            rh.setSectionResizeMode(col, QHeaderView.Interactive)
-            rh.resizeSection(col, width)
-        rh.setStretchLastSection(False)
+        self._set_result_columns()
         # 表头可点击排序；默认由 show_tag / 搜索收尾时按修改时间倒序
         self.results_list.setSortingEnabled(True)
         self.results_list.doubleClicked.connect(self._result_activated)
@@ -891,6 +886,8 @@ class FilePane(QWidget):
         self._virtual_name = ""
         self._virtual_kind = ""     # "smart" / "tag"
         self._smart_return_path = ""
+        # 最近文档视图记住传入的配置对象（主窗口原地改写），供刷新时重读
+        self._recent_cfg = None
         self._filter_tip = self.filter_edit.toolTip()
 
         self.stack = QStackedWidget()
@@ -1171,7 +1168,15 @@ class FilePane(QWidget):
             self.navigate(self._history[self._hist_pos], push_history=False)
 
     def refresh(self):
-        """刷新当前目录：异步扫描前记录视图位置，扫描完成后恢复。"""
+        """刷新当前视图：最近文档重建列表，其余仍刷真实目录。
+
+        最近文档是配置驱动的结果视图，model.refresh() 只会扫真实目录，
+        所以 Ctrl+R / 切标签 / 目录监听触发的刷新必须在这里分流。
+        """
+        if getattr(self, "_result_mode", "") == "recent" and \
+                self.stack.currentIndex() == 2:
+            self.refresh_recent()
+            return
         self._snapshot_nav_state()
         self.model.refresh()
 
@@ -1381,18 +1386,29 @@ class FilePane(QWidget):
         if e:
             self.activate.emit(e)
 
-    def _context_menu(self, pos: QPoint):
+    def build_context_menu(self, sel=None):
+        """构建文件/目录右键菜单，返回 (menu, 查看目标)；不 exec，便于测试。"""
         # 菜单显示与动作执行必须同口径：主窗口的批量重命名/解压/压缩/MD5
         # 都作用于 selected_entries()。旧实现只看 current_entry()，右键多选
         # 时 current ≠ selection，会出现「显示解压 zip、实际处理别的条目」。
-        sel = self.selected_entries()
+        sel = self.selected_entries() if sel is None else sel
         e = sel[0] if len(sel) == 1 else None
+        view_e = None
         menu = QMenu(self)
         if sel:
             suffix = "（%d 项）" % len(sel) if len(sel) > 1 else ""
             if e is not None:
                 a_open = menu.addAction("打开" if e.is_dir else "打开（系统默认程序）")
                 a_open.triggered.connect(lambda: self.activate.emit(e))
+                menu.addSeparator()
+            # 「查看」与 F3 同义：文件进只读查看器，目录进快速查看面板。
+            # 多选时跟随当前行，与 F3 的行为口径一致。
+            view_e = e or self.current_entry()
+            if view_e is not None and getattr(self, "main", None) is not None:
+                a_view = menu.addAction("查看 (F3)" + suffix)
+                # triggered 会带 checked(bool)，必须显式吞掉再传查看目标
+                a_view.triggered.connect(
+                    lambda _checked=False, v=view_e: self.main.view_entry(v))
                 menu.addSeparator()
             if getattr(self, "main", None) is not None:
                 a_copy = menu.addAction("复制 (Ctrl+C)" + suffix)
@@ -1440,6 +1456,10 @@ class FilePane(QWidget):
         a_open_shell.triggered.connect(self.open_terminal)
         a_props = menu.addAction("刷新")
         a_props.triggered.connect(self.refresh)
+        return menu, view_e
+
+    def _context_menu(self, pos: QPoint):
+        menu, _view_e = self.build_context_menu()
         menu.exec(self._cur_view().viewport().mapToGlobal(pos))
 
     def open_terminal(self):
@@ -1494,8 +1514,12 @@ class FilePane(QWidget):
             QMessageBox.warning(self, "打开终端失败", "未找到可用的终端程序：%s" % err)
 
     # ---- 智能文件夹 / 标签聚合（四列结果视图）----------------------------
-    def _append_result_row(self, e, ghost=False, lookup=None):
-        """结果视图追加一行：文件名 + 所在目录 + 大小 + 修改时间；失效项灰显。"""
+    def _append_result_row(self, e, ghost=False, lookup=None, time_text=None):
+        """结果视图追加一行：文件名 + 所在目录 + 大小 + 时间；失效项灰显。
+
+        time_text 供「最近文档」覆盖成访问时间；Entry.mtime 仍存访问时刻，
+        排序键保持统一（第 4 列按时间倒序）。
+        """
         from . import tags as _tags
         root = self.results_model.invisibleRootItem()
         it = QStandardItem(e.name)
@@ -1511,10 +1535,10 @@ class FilePane(QWidget):
         tag_names = _tags.names_for(cfg, e.path)
         tag_cell = QStandardItem("  ".join(tag_names))
         size = QStandardItem("—" if ghost else ("" if e.is_dir else _fmt_size(e.size)))
-        mtime = QStandardItem("—" if ghost else e.mtime_text())
+        mtime = QStandardItem(time_text or ("—" if ghost else e.mtime_text()))
         size.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         size.setToolTip("已失效" if ghost else "%d 字节" % e.size)
-        mtime.setToolTip("已失效" if ghost else (e.mtime_text() or "未知"))
+        mtime.setToolTip(time_text or ("已失效" if ghost else (e.mtime_text() or "未知")))
         if getattr(self, "_result_mode", "") in ("tag", "links"):
             # 聚合/链接视图：完整路径 + 全部标签及各自描述 + 链接描述
             tip = _tags.file_tooltip(cfg, e.path, ghost=ghost, lookup=lookup)
@@ -1532,6 +1556,26 @@ class FilePane(QWidget):
             for cell in (it, loc, tag_cell, size, mtime):
                 cell.setForeground(gray)
         root.appendRow([it, loc, tag_cell, size, mtime])
+
+    def _set_result_headers(self, last="修改时间"):
+        """结果视图第 4 列随虚拟视图切换：最近文档显示「访问时间」。"""
+        self.results_model.setHorizontalHeaderLabels(
+            ["文件名", "所在目录", "标签", "大小", last])
+
+    def _set_result_columns(self, stretch_col=0, widths=(240, 240, 130, 84, 140)):
+        """统一设置结果视图列宽：只有一列吃剩余空间，其余给固定宽度。
+
+        默认让文件名拉伸；最近文档改成让「所在目录」拉伸、文件名固定
+        240px，避免路径列过宽时把最左的文件名列挤到只剩一个字。
+        """
+        h = self.results_list.horizontalHeader()
+        h.setStretchLastSection(False)
+        for i in range(5):
+            h.setSectionResizeMode(i, QHeaderView.Stretch
+                                   if i == stretch_col else QHeaderView.Interactive)
+        for i, w in enumerate(widths):
+            if i != stretch_col:
+                h.resizeSection(i, w)
 
     def sort_results(self, column=4, order=Qt.DescendingOrder):
         """表头指示与模型排序同步；默认列 4（修改时间）倒序，最新在前。"""
@@ -1566,6 +1610,8 @@ class FilePane(QWidget):
         self._smart_return_path = self._return_path   # 回传时校验用户是否已真实导航
         self._smart_truncated = False
         self.results_model.removeRows(0, self.results_model.rowCount())
+        self._set_result_headers()
+        self._set_result_columns()
         root = self.results_model.invisibleRootItem()
         if not os.path.isdir(scope):
             root.appendRow(self._placeholder_row(f"（无效的搜索范围：{scope}）"))
@@ -1600,6 +1646,8 @@ class FilePane(QWidget):
         self._enter_virtual("tag", name)   # 标签被删/改名也不影响标题：只显示原名
         self._smart_truncated = False
         self.results_model.removeRows(0, self.results_model.rowCount())
+        self._set_result_headers()
+        self._set_result_columns()
         lookup = _tags.Lookup(cfg)     # 一次聚合只建一次哈希索引 / 每条路径只 stat 一次
         rows = _tags.aggregate(cfg, name, lookup=lookup)
         # 同一 lookup 下再算一次全标签聚合：零额外 stat，缓存给状态栏复用，
@@ -1638,6 +1686,8 @@ class FilePane(QWidget):
         self._enter_virtual("links", "链接")
         self._smart_truncated = False
         self.results_model.removeRows(0, self.results_model.rowCount())
+        self._set_result_headers()
+        self._set_result_columns()
         rows = _tags.links(cfg)
         lookup = _tags.Lookup(cfg)
         for link in rows:
@@ -1651,6 +1701,103 @@ class FilePane(QWidget):
         else:
             self.sort_results()
         self.stack.setCurrentWidget(self.results_list)
+        self.status_changed.emit()
+
+    def _recent_view_state(self):
+        """重建最近文档前记住选中路径与首行；不在结果页时返回空状态。"""
+        if self.stack.currentIndex() != 2:
+            return [], 0
+        selected = []
+        for idx in self.results_list.selectedIndexes():
+            if idx.column() != 0:
+                continue
+            e = idx.data(Qt.UserRole)
+            if isinstance(e, Entry):
+                selected.append(e.path)
+        top = self.results_list.indexAt(
+            self.results_list.viewport().rect().topLeft())
+        return selected, top.row() if top.isValid() else 0
+
+    def _restore_recent_view(self, selected, top_row):
+        """按路径恢复选中项，再尽量回到原首行（列表可能因新记录变长）。"""
+        if selected:
+            want = set(os.path.normcase(os.path.abspath(p)) for p in selected)
+            row = -1
+            for r in range(self.results_model.rowCount()):
+                it = self.results_model.item(r, 0)
+                e = it.data(Qt.UserRole) if it is not None else None
+                if e is not None and os.path.normcase(os.path.abspath(e.path)) in want:
+                    row = r
+                    break
+            if row >= 0:
+                self.results_list.setCurrentIndex(self.results_model.index(row, 0))
+                self.results_list.selectRow(row)
+        if 0 < top_row < self.results_model.rowCount():
+            self.results_list.scrollTo(self.results_model.index(top_row, 0),
+                                       QTableView.PositionAtTop)
+
+    def refresh_recent(self):
+        """用当前配置重建最近文档列表（主窗口原地改写同一份 cfg）。"""
+        cfg = self._recent_cfg
+        if cfg is None:
+            main = getattr(self, "main", None)
+            cfg = getattr(main, "cfg", None) if main is not None else None
+        if cfg is None:
+            return False
+        self.show_recent(cfg)
+        return True
+
+    def show_recent(self, cfg):
+        """最近文档：纯配置遍历 + 每条一次 stat，按访问时间倒序展示。
+
+        与智能搜索/标签聚合共用结果视图与 Esc 返回；失效路径灰显保留，
+        让用户能看清曾被访问过的位置，而不是静默消失。
+        """
+        from . import tags as _tags
+        selected, top_row = self._recent_view_state()
+        self._recent_cfg = cfg
+        self._cancel_smart()
+        self._result_mode = "recent"
+        self._tag_name = ""
+        self._smart_info = ("最近文档", "", "")
+        self._enter_virtual("recent", "最近文档")
+        self._smart_truncated = False
+        self.results_model.removeRows(0, self.results_model.rowCount())
+        self._set_result_headers("访问时间")
+        # 最近文档：文件名固定 240px（不再被长长的目录列挤成一个字），
+        # 让「所在目录」吃剩余空间；切回其它虚拟视图会恢复默认布局。
+        self._set_result_columns(stretch_col=1,
+                                 widths=(240, 240, 120, 80, 140))
+        lookup = _tags.Lookup(cfg)
+        rows = cfg.get("recent_files") if isinstance(cfg, dict) else None
+        rows = rows if isinstance(rows, list) else []
+        for rec in rows:
+            if not isinstance(rec, dict):
+                continue
+            path = str(rec.get("path") or "").strip()
+            if not path:
+                continue
+            try:
+                at = float(rec.get("at") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
+            st = lookup.stat(path)
+            ok = st is not None
+            e = Entry(os.path.basename(path), path,
+                      bool(st) and stat.S_ISDIR(st.st_mode),
+                      st.st_size if st else 0, at, False)
+            try:
+                when = datetime.fromtimestamp(at).strftime("%Y-%m-%d %H:%M")
+            except (OSError, OverflowError, ValueError):
+                when = "—"
+            self._append_result_row(e, ghost=not ok, lookup=lookup, time_text=when)
+        if self.results_model.rowCount() == 0:
+            self.results_model.appendRow(self._placeholder_row(
+                "（暂无最近文档，打开或查看文件后自动记录）"))
+        else:
+            self.sort_results()          # Entry.mtime = 访问时刻，倒序即最近在前
+        self.stack.setCurrentWidget(self.results_list)
+        self._restore_recent_view(selected, top_row)
         self.status_changed.emit()
 
     @Slot(int, object, bool, bool)
@@ -1703,6 +1850,7 @@ class FilePane(QWidget):
             acts["open"] = m.addAction(
                 "打开链接（浏览器）" if virtual else
                 ("打开" if e.is_dir else "打开（系统默认程序）"))
+            acts["view"] = m.addAction("查看 (F3)")
             if not virtual:
                 acts["reveal"] = m.addAction("在所在目录显示")
             acts["copy_name"] = m.addAction("复制文件名")
@@ -1729,7 +1877,8 @@ class FilePane(QWidget):
             m.addSeparator()
             acts["manage"] = m.addAction("管理此标签…")
             acts["clean"] = m.addAction("清理失效标签记录…")
-        else:
+        elif self._result_mode != "recent":
+            # 最近文档是固定列表，没有可保存的搜索条件
             acts["save"] = m.addAction("保存为智能文件夹…")
         return m, acts
 
@@ -1741,6 +1890,8 @@ class FilePane(QWidget):
         name, scope, query = self._smart_info
         if act is acts.get("open") and e:
             self.activate.emit(e)
+        elif act is acts.get("view") and e:
+            self.main.view_entry(e)
         elif act is acts.get("reveal") and e:
             self.main._reveal(e.path)
         elif act is acts.get("copy_name") and e:
@@ -1809,6 +1960,8 @@ class FilePane(QWidget):
             text = f"标签 [{self._tag_name}]：{self.results_model.rowCount()} 个结果{suffix}"
         elif getattr(self, "_result_mode", "") == "links":
             text = f"虚拟链接：{self.results_model.rowCount()} 条（仅存配置，无实际文件）"
+        elif getattr(self, "_result_mode", "") == "recent":
+            text = f"最近文档：{self.results_model.rowCount()} 条访问记录"
         else:
             name, _scope, _query = self._smart_info
             suffix = "（已截断，仅前 %d 条）" % _SmartSearch.MAX_RESULTS \

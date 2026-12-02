@@ -18,8 +18,8 @@ import threading
 import time
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QFileSystemWatcher,
-                            QMetaObject, QPoint, QPropertyAnimation, QSize, Qt,
-                            QThreadPool, QTimer, Slot)
+                            QMetaObject, QPoint, QPropertyAnimation, QRect, QSize,
+                            Qt, QThreadPool, QTimer, Slot)
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QGraphicsOpacityEffect,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -157,42 +157,134 @@ def _color_icon(color):
 
 
 class ColoredTabBar(QTabBar):
-    """支持按标签设置背景色的标签条。
+    """自绘标签条：彩色胶囊 + 精致关闭按钮（不再使用 Qt 原生 ×）。
 
-    颜色以【面板对象】为键（拖动换位后仍正确）；
-    文字颜色按背景亮度自动选黑/白，保证可读。
+    Qt 原生 close-button 的尺寸/位置在小号标签上不可控，着色标签的自绘
+    还会把它盖住。这里统一绘制：× 只在选中/悬停时显示，16px 命中区、
+    6px 内边距、悬停圆形底，明暗主题各用一套色板；颜色仍以面板对象为键，
+    拖动换位后不错位。
     """
+
+    CLOSE_SLOT = 22      # 右侧为关闭按钮预留的宽度
+    CLOSE_SIZE = 16      # 命中 / 悬停区域
+    CROSS_HALF = 3       # × 两条线各自的半长
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.bg = {}          # pane -> QColor
+        self.bg = {}             # pane -> QColor
+        self._hover_idx = -1
+        self._close_hover = False
+        self.setTabsClosable(False)   # 关闭按钮完全自绘
+        self.setMouseTracking(True)
+
+    @staticmethod
+    def _ev_pos(ev):
+        """Qt6 的 position() 是 QPointF，tabAt 需要整数 QPoint。"""
+        pos = ev.position() if hasattr(ev, "position") else ev.pos()
+        return QPoint(int(pos.x()), int(pos.y()))
+
+    def tabSizeHint(self, index):
+        hint = super().tabSizeHint(index)
+        hint.setWidth(hint.width() + self.CLOSE_SLOT)
+        return hint
+
+    def _close_rect(self, index):
+        r = self.tabRect(index)
+        s = self.CLOSE_SIZE
+        return QRect(r.right() - s - 5, r.center().y() - s // 2, s, s)
+
+    def _palette(self):
+        app = QApplication.instance()
+        light = app is not None and app.property("theme") == "light"
+        if light:
+            return dict(bg=QColor("#e6e9f0"), hover=QColor("#dce2ee"),
+                        sel=QColor("#ffffff"), border=QColor("#d0d5e0"),
+                        sel_border=QColor("#b9c6dc"), fg=QColor("#5a6272"),
+                        sel_fg=QColor("#1f2430"), close_bg=QColor("#c9d0e0"),
+                        close_fg=QColor("#6b7385"))
+        return dict(bg=QColor("#242836"), hover=QColor("#2e3446"),
+                    sel=QColor("#31486e"), border=QColor("#2c3040"),
+                    sel_border=QColor("#3d5a8a"), fg=QColor("#aab1c2"),
+                    sel_fg=QColor("#ffffff"), close_bg=QColor("#46527a"),
+                    close_fg=QColor("#c6cfe4"))
 
     def paintEvent(self, ev):
         super().paintEvent(ev)
-        if not self.bg:
-            return
         from PySide6.QtGui import QPainter, QPainterPath
+        pal = self._palette()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         fm = self.fontMetrics()
+        current = self.currentIndex()
         for i in range(self.count()):
-            color = self.bg.get(self.parent().widget(i))
-            if color is None:
-                continue
             r = self.tabRect(i).adjusted(0, 1, -1, 0)
+            pane = self.parent().widget(i) if self.parent() is not None else None
+            color = self.bg.get(pane)
+            selected = i == current
+            hovered = i == self._hover_idx
+            if color is not None:
+                fill = color.lighter(112) if hovered and not selected else QColor(color)
+                border = color.darker(120)
+                lum = 0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
+                text = QColor("#1f2430") if lum > 150 else QColor("#ffffff")
+            else:
+                fill = pal["sel"] if selected else (pal["hover"] if hovered else pal["bg"])
+                border = pal["sel_border"] if selected else pal["border"]
+                text = pal["sel_fg"] if selected else pal["fg"]
             path = QPainterPath()
-            path.addRoundedRect(r, 7, 7)   # 圆角胶囊，与 QSS 样式一致
-            p.fillPath(path, color)
-            if i == self.currentIndex():
+            path.addRoundedRect(r, 7, 7)
+            p.fillPath(path, fill)
+            p.setPen(QPen(border, 1))
+            p.drawPath(path)
+            if color is not None and selected:
                 p.setPen(QPen(QColor("#7cb0ff"), 2))
                 p.setBrush(Qt.NoBrush)
                 p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 6, 6)
-            fg = QColor("#1f2430") if (0.299 * color.red() + 0.587 * color.green()
-                                       + 0.114 * color.blue()) > 150 else QColor("#ffffff")
-            p.setPen(fg)
-            text = fm.elidedText(self.tabText(i), Qt.ElideRight,
-                                 max(r.width() - 18, 24))
-            p.drawText(r.adjusted(9, 0, -12, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+            p.setPen(text)
+            label = fm.elidedText(self.tabText(i), Qt.ElideRight,
+                                  max(r.width() - self.CLOSE_SLOT - 12, 24))
+            p.drawText(r.adjusted(10, 0, -self.CLOSE_SLOT, 0),
+                       Qt.AlignVCenter | Qt.AlignLeft, label)
+            # 关闭按钮：选中/悬停才显示，悬停到按钮本身给圆形底色
+            if selected or hovered:
+                cr = self._close_rect(i)
+                if hovered and self._close_hover:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(pal["close_bg"])
+                    p.drawEllipse(cr)
+                p.setPen(QPen(pal["close_fg"], 1.4, Qt.SolidLine, Qt.RoundCap))
+                p.setBrush(Qt.NoBrush)
+                cx, cy = cr.center().x(), cr.center().y()
+                h = self.CROSS_HALF
+                p.drawLine(cx - h, cy - h, cx + h, cy + h)
+                p.drawLine(cx + h, cy - h, cx - h, cy + h)
+        p.end()
+
+    def mousePressEvent(self, ev):
+        pos = self._ev_pos(ev)
+        i = self.tabAt(pos)
+        if i >= 0 and self._close_rect(i).contains(pos):
+            self.tabCloseRequested.emit(i)
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        pos = self._ev_pos(ev)
+        i = self.tabAt(pos)
+        over_close = i >= 0 and self._close_rect(i).contains(pos)
+        if i != self._hover_idx or over_close != self._close_hover:
+            self._hover_idx = i
+            self._close_hover = over_close
+            self.update()
+        super().mouseMoveEvent(ev)
+
+    def leaveEvent(self, ev):
+        if self._hover_idx != -1 or self._close_hover:
+            self._hover_idx = -1
+            self._close_hover = False
+            self.update()
+        super().leaveEvent(ev)
 
 
 class PaneTabs(QTabWidget):
@@ -205,9 +297,14 @@ class PaneTabs(QTabWidget):
         self.setTabBar(ColoredTabBar(self))
         self.tabBar().installEventFilter(self)
         self.setDocumentMode(True)
-        self.setTabsClosable(True)
+        # 关闭按钮由 ColoredTabBar 自绘：这里不能再打开 Qt 原生 ×，
+        # 否则会和自绘按钮重叠，且着色标签的自绘会把它盖住。
+        self.setTabsClosable(False)
         self.setMovable(True)
         self.tabCloseRequested.connect(self._close_tab)
+        # 自绘关闭按钮时 tabsClosable=False，Qt 会断开 tabBar→tabWidget 的
+        # 内建转发，所以这里直接接一次，保证点 × 仍走同一关闭逻辑。
+        self.tabBar().tabCloseRequested.connect(self._close_tab)
         plus = QPushButton("＋")
         plus.setFlat(True)
         plus.setToolTip("新建标签 (Ctrl+T)")
@@ -254,6 +351,61 @@ class PaneTabs(QTabWidget):
         self.main._sync_dir_watch(w, path)   # 本侧少了前台 tab，重算监听
         self.main.save_tabs()
 
+    def build_tab_menu(self, idx):
+        """构建标签右键菜单，返回 (menu, acts)，与结果视图菜单同口径便于测试。"""
+        menu = QMenu(self)
+        acts = {"lock": {}}
+        acts["new"] = menu.addAction("新建标签 (Ctrl+T)")
+        acts["rename"] = menu.addAction("重命名标签…")
+        m_lock = menu.addMenu("锁定标签")
+        cur_lock = getattr(self.widget(idx), "tab_lock", "")
+        for val, lname in (("", "不锁定"), ("nav", "锁定 - 允许导航"),
+                           ("sub", "锁定 - 仅限子文件夹"), ("hard", "锁定 - 禁止导航")):
+            la = m_lock.addAction(("● " if cur_lock == val else "　 ") + lname)
+            la.triggered.connect(lambda _=False, v=val, i=idx: self.set_tab_lock(i, v))
+            acts["lock"][val] = la
+        m_col = menu.addMenu("标签颜色")
+        for color, cname in TAB_COLORS:
+            act = m_col.addAction("● " + cname)
+            if color:
+                act.setIcon(_color_icon(color))
+            act.triggered.connect(lambda _=False, c=color, i=idx: self.set_tab_color(i, c))
+        acts["close"] = menu.addAction("关闭标签 (Ctrl+W)")
+        acts["close_others"] = menu.addAction("关闭其他标签")
+        acts["close_left"] = menu.addAction("关闭左侧标签")
+        acts["close_right"] = menu.addAction("关闭右侧标签")
+        acts["close_others"].setEnabled(self.count() > 1)
+        acts["close_left"].setEnabled(idx > 0)
+        acts["close_right"].setEnabled(idx < self.count() - 1)
+        m_move = menu.addMenu("移动 / 复制到对侧")
+        acts["move"] = m_move.addAction("移动标签到对侧")
+        acts["copy"] = m_move.addAction("复制标签到对侧")
+        return menu, acts
+
+    def handle_tab_action(self, chosen, acts, idx):
+        """菜单动作分发；未知项（含子菜单标题）一律忽略。"""
+        if chosen is acts.get("new"):
+            self.new_tab()
+        elif chosen is acts.get("rename"):
+            self.rename_tab(idx)
+        elif chosen is acts.get("close"):
+            self._close_tab(idx)
+        elif chosen is acts.get("close_others"):
+            self._close_tabs([i for i in range(self.count()) if i != idx])
+        elif chosen is acts.get("close_left"):
+            self._close_tabs(range(idx))
+        elif chosen is acts.get("close_right"):
+            self._close_tabs(range(idx + 1, self.count()))
+        elif chosen is acts.get("move"):
+            self.transfer_tab(idx, copy=False)
+        elif chosen is acts.get("copy"):
+            self.transfer_tab(idx, copy=True)
+        else:
+            for v, la in acts["lock"].items():
+                if chosen is la:
+                    self.set_tab_lock(idx, v)
+                    break
+
     def _tab_menu(self, pos):
         idx = self.tabBar().tabAt(pos)
         if idx < 0:
@@ -261,43 +413,29 @@ class PaneTabs(QTabWidget):
             if pane:
                 pane._context_menu(pos)
             return
-        menu = QMenu(self)
-        a_new = menu.addAction("新建标签 (Ctrl+T)")
-        a_ren = menu.addAction("重命名标签…")
-        m_lock = menu.addMenu("锁定标签")
-        cur_lock = getattr(self.widget(idx), "tab_lock", "")
-        lacts = {}
-        for val, lname in (("", "不锁定"), ("nav", "锁定 - 允许导航"),
-                           ("sub", "锁定 - 仅限子文件夹"), ("hard", "锁定 - 禁止导航")):
-            la = m_lock.addAction(("● " if cur_lock == val else "　 ") + lname)
-            la.triggered.connect(lambda _=False, v=val, i=idx: self.set_tab_lock(i, v))
-            lacts[val] = la
-        m_col = menu.addMenu("标签颜色")
-        for color, cname in TAB_COLORS:
-            act = m_col.addAction("● " + cname)
-            if color:
-                act.setIcon(_color_icon(color))
-            act.triggered.connect(lambda _=False, c=color, i=idx: self.set_tab_color(i, c))
-        a_close = menu.addAction("关闭标签 (Ctrl+W)")
-        m_move = menu.addMenu("移动 / 复制到对侧")
-        a_mv = m_move.addAction("移动标签到对侧")
-        a_cp = m_move.addAction("复制标签到对侧")
-        chosen = menu.exec(self.mapToGlobal(pos))
-        if chosen is a_new:
-            self.new_tab()
-        elif chosen is a_ren:
-            self.rename_tab(idx)
-        elif chosen is a_close:
-            self._close_tab(idx)
-        elif chosen is a_mv:
-            self.transfer_tab(idx, copy=False)
-        elif chosen is a_cp:
-            self.transfer_tab(idx, copy=True)
-        else:
-            for v, la in lacts.items():
-                if chosen is la:
-                    self.set_tab_lock(idx, v)
-                    break
+        menu, acts = self.build_tab_menu(idx)
+        self.handle_tab_action(menu.exec(self.mapToGlobal(pos)), acts, idx)
+
+    def _close_tabs(self, indices):
+        """批量关闭：跳过锁定项、至少保留一个标签，且与单标签关闭同一收尾。"""
+        closed, locked = 0, 0
+        for i in sorted(set(indices), reverse=True):
+            if self.count() <= 1:
+                break
+            if getattr(self.widget(i), "tab_lock", ""):
+                locked += 1
+                continue
+            w = self.widget(i)
+            self.removeTab(i)
+            w.deleteLater()
+            closed += 1
+        if closed:
+            QTimer.singleShot(0, self.main._sync_dir_watch)
+            self.main.save_tabs()
+        if locked:
+            self.window().statusBar().showMessage(
+                "有 %d 个标签已锁定，未关闭" % locked, 3000)
+        return closed
 
     def rename_tab(self, idx):
         pane = self.widget(idx)
@@ -511,12 +649,18 @@ class MainWindow(QMainWindow):
         self.fav_tree = FavoritesTree(self.cfg)
         self.fav_tree.navigate.connect(self.navigate_favorite)
         self.fav_tree.smart_requested.connect(self.smart_open)
+        self.fav_tree.recent_requested.connect(self.open_recent)
         self.fav_tree.tag_requested.connect(self.open_tag)
         self.fav_tree.link_list_requested.connect(self.open_links_view)
         self.fav_tree.open_file.connect(self._shell_open)
         self.fav_tree.changed.connect(self._rebuild_fav_bar)
         self.fav_tree.changed.connect(self._sync_fav_menu)
         self.fav_tree.changed.connect(self._refresh_tag_view)
+        self.fav_tree.changed.connect(self._queue_recent_refresh)
+        # 最近文档记录变化后的统一刷新入口：单发定时器合并同一轮的多次写入
+        self._recent_refresh_timer = QTimer(self)
+        self._recent_refresh_timer.setSingleShot(True)
+        self._recent_refresh_timer.timeout.connect(self._refresh_recent_views)
 
         # ---- 文件系统树：全局唯一，左右两栏共用，跟活动面板走 ----
         self.fs_tree = FileSystemTree()
@@ -1352,6 +1496,8 @@ class MainWindow(QMainWindow):
         else:
             target = path
             name = os.path.basename(path)
+            if config.add_recent(self.cfg, path):   # 最近文档：只记真实文件
+                self._queue_recent_refresh()
         token = self._toast_begin(name, QCursor.pos())
 
         def do_open():
@@ -1548,9 +1694,25 @@ class MainWindow(QMainWindow):
         pane.refresh()
 
     def view_selected(self):
-        e = self.active_pane().current_entry()
-        if e and not e.is_dir:
-            ViewerDialog(e.path, self).show()
+        self.view_entry(self.active_pane().current_entry())
+
+    def view_entry(self, entry):
+        """F3 / 右键「查看」统一入口：文件进只读查看器，目录进快速查看面板。
+
+        两者都记入「最近文档」；目录沿用现有快速查看面板的只读信息展示，
+        不另开顶层窗口，也不改双击/打开路由。
+        """
+        if entry is None:
+            return
+        if config.add_recent(self.cfg, entry.path):   # 内部只收真实文件，目录自动跳过
+            self._queue_recent_refresh()
+        if entry.is_dir:
+            self.quick_viewer.setVisible(True)
+            self.quick_viewer.show_entry(entry)
+            self._set_status("查看文件夹：" + entry.path)
+            return
+        ViewerDialog(entry.path, self).show()
+        self._set_status("查看：" + entry.path)
 
     def edit_selected(self):
         e = self.active_pane().current_entry()
@@ -2616,6 +2778,27 @@ class MainWindow(QMainWindow):
         name = sf.get("name", "")
         self.active_pane().show_smart(name, sf.get("scope", ""), sf.get("query", ""))
         self._set_status("虚拟视图：智能搜索 %s（Esc 返回原目录）" % name)
+
+    def _queue_recent_refresh(self):
+        """最近文档记录被改写：下一轮事件循环合并刷新所有已打开的视图。"""
+        timer = getattr(self, "_recent_refresh_timer", None)
+        if timer is not None:
+            timer.start(0)
+        else:
+            self._refresh_recent_views()   # 兼容无定时器的假窗口
+
+    def _refresh_recent_views(self):
+        """左右两栏所有最近文档视图都按当前配置重建，不必关掉重开。"""
+        for pt in getattr(self, "panes", []):
+            for i in range(pt.count()):
+                w = pt.widget(i)
+                if getattr(w, "_result_mode", "") == "recent":
+                    w.refresh_recent()
+
+    def open_recent(self):
+        """左栏「最近文档」：在活动面板以虚拟结果视图展示（Esc 返回）。"""
+        self.active_pane().show_recent(self.cfg)
+        self._set_status("最近文档：最近打开/查看的文件（Esc 返回原目录）")
 
     def add_smart_folder(self):
         self.fav_tree._smart_dialog()

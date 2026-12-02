@@ -139,6 +139,7 @@ class FavoritesTree(QWidget):
     navigate = Signal(str)
     changed = Signal()
     smart_requested = Signal(dict)   # 双击智能文件夹→主窗口在活动面板打开
+    recent_requested = Signal()      # 单击「最近文档」→活动面板展示 50 条访问记录
     tag_requested = Signal(str)      # 单击标签→活动面板聚合展示
     link_list_requested = Signal()   # 单击「链接」分区→活动面板展示全部虚拟链接
     open_file = Signal(str)          # 双击收藏的文件→系统默认程序打开
@@ -303,6 +304,14 @@ class FavoritesTree(QWidget):
             sit.setData(0, Qt.UserRole, ("smart", sf))
             sit.setData(0, _KEY_ROLE, "smart:" + str(sf.get("name") or ""))
             sit.setToolTip(0, f"范围：{sf.get('scope','')}\n条件：{sf.get('query','')}")
+        # 最近文档：配置里最多 50 条，零文件扫描；点击在活动面板展开虚拟结果视图
+        from . import config as _cfg
+        rroot = QTreeWidgetItem(self.tree, [" 最近文档"])
+        rroot.setIcon(0, _ic("list"))
+        rroot.setFlags(Qt.ItemIsEnabled)
+        rroot.setData(0, Qt.UserRole, ("recent", None))
+        rroot.setData(0, _KEY_ROLE, "root:recent")
+        rroot.setToolTip(0, "最近打开/查看的 %d 个文件" % _cfg.RECENT_MAX)
         # 虚拟链接分区：只遍历配置里的 links，零文件扫描
         from . import tags as _tags
         lroot = QTreeWidgetItem(self.tree, [" 链接"])
@@ -334,6 +343,9 @@ class FavoritesTree(QWidget):
 
     def _open(self, item, col):
         data = item.data(0, Qt.UserRole)
+        if isinstance(data, tuple) and data[0] == "recent":
+            self.recent_requested.emit()
+            return
         if isinstance(data, tuple) and data[0] == "smart":
             self.smart_requested.emit(data[1])
             return
@@ -501,6 +513,29 @@ class FavoritesTree(QWidget):
         for key, action in acts.items():
             action.setObjectName("tagact:" + key)
         return m, acts
+
+    def build_recent_menu(self):
+        """「最近文档」分区右键：只提供清空记录，不给收藏类动作。"""
+        m = QMenu(self)
+        act = m.addAction("清空最近文档记录…")
+        act.setObjectName("recentact:clear")
+        return m, {"clear": act}
+
+    def handle_recent_action(self, act, acts):
+        if act is None:
+            return
+        key = (act.objectName() or "")[len("recentact:"):] \
+            if (act.objectName() or "").startswith("recentact:") else ""
+        key = key or next((k for k, a in acts.items() if a is act), "")
+        if key != "clear":
+            return
+        if QMessageBox.question(self, "清空最近文档",
+                                "清空全部最近文档记录？不会删除任何文件。"
+                                ) != QMessageBox.Yes:
+            return
+        from . import config
+        config.clear_recent(self.cfg)
+        self.changed.emit()
 
     def build_link_root_menu(self):
         """「链接」分区根节点右键：新建虚拟链接 / 查看全部。"""
@@ -966,6 +1001,12 @@ class FavoritesTree(QWidget):
             if key == "root:smart":
                 menu = QMenu(self)
                 self._smart_menu(menu, None)
+                return
+            if key == "root:recent":
+                menu, acts = self.build_recent_menu()
+                menu.triggered.connect(
+                    lambda act: self.handle_recent_action(act, acts))
+                menu.exec(self.tree.mapToGlobal(pos))
                 return
             if key == "root:links":
                 menu, acts = self.build_link_root_menu()
