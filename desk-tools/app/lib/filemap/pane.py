@@ -37,9 +37,11 @@ VIEW_DETAIL, VIEW_ICONS = "detail", "icons"
 # 内部则靠这个自定义类型区分「从 filemap 拖出」与「从外部拖入」。
 _DRAG_MIME = "application/x-filemap-paths"
 
-# 系统文件夹式慢双击：两次单击间隔超过 Qt 双击阈值后才进入重命名；
-# 快速双击仍由 doubleClicked 走"打开/进入目录"，两者不冲突。
+# 系统文件夹式慢双击：两次单击间隔必须落在 [下限, 上限] 窗口内才进入重命名。
+# 下限取 max(600ms, Qt 双击阈值)，保证快速双击仍走 doubleClicked「打开/进入目录」；
+# 上限防止选中后隔很久（例如上午点一次、下午再点一次）仍被算作慢双击。
 SLOW_RENAME_DELAY_MS = 600
+SLOW_RENAME_MAX_MS = 3000
 
 
 def drag_mime_data(paths):
@@ -160,13 +162,17 @@ class _FileDragViewMixin:
         now = time.monotonic()
         if left and index.isValid() and getattr(self, "_slow_rename_enabled", False):
             prev = self._last_click
+            app = QApplication.instance()
             delay = max(SLOW_RENAME_DELAY_MS,
-                        QApplication.instance().doubleClickInterval()
-                        if QApplication.instance() else 0) / 1000.0
+                        app.doubleClickInterval() if app else 0) / 1000.0
+            # 上限至少比下限宽 2 秒：用户把系统双击阈值调得极大时窗口也不会反向失效。
+            window_max = max(SLOW_RENAME_MAX_MS / 1000.0, delay + 2.0)
+            gap = now - prev[1] if prev is not None else None
             if (prev is not None and prev[0] == index.row()
                     and self._drag_press_on_selected
-                    and now - prev[1] >= delay):
+                    and gap is not None and delay <= gap <= window_max):
                 self._slow_rename = (index.row(), pos)
+            # 无论是否触发，本次都成为下一轮的第一击；超时的旧记录不再复用。
             self._last_click = (index.row(), now)
         elif left:
             self._last_click = None
