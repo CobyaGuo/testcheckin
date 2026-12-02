@@ -75,3 +75,61 @@ export function ensureBusinessTables(db, app) {
   }
   return created
 }
+
+// ---------------------------------------------------------------------------
+// 旧库补列：服务端库由客户端整库备份恢复带入，而 CREATE TABLE IF NOT EXISTS 对已存在
+// 的旧表是空操作。客户端本地库启动时会跑 src/utils/autoMigrate.js / perfDb.js 的
+// ALTER 迁移补列，但 server 的 initSyncSchema 过去只补「缺失的表」，不补「已有表的
+// 缺失列」→ 客户端整行 after-image（如 auto_round.branch_build）写穿时 SQLite 报
+// "table auto_round has no column named branch_build" → batch 500、浏览器 500/ABORTED。
+// 这里把各 app 业务表的「后来追加的列」按真源声明，server 启动时幂等补列，与客户端
+// 迁移口径逐字一致；只补已存在表的缺列，表缺失时由 ensureBusinessTables / 整库恢复负责。
+// 新增同步字段时：客户端 autoMigrate.js / perfDb.js 与本表必须同步追加。
+const COLUMN_ADDITIONS = Object.freeze({
+  auto: Object.freeze({
+    auto_round: Object.freeze({
+      env: "TEXT DEFAULT ''", type: "TEXT DEFAULT ''", branch_build: "TEXT DEFAULT ''"
+    }),
+    auto_annotation: Object.freeze({
+      reason: "TEXT NOT NULL DEFAULT ''", note: "TEXT NOT NULL DEFAULT ''",
+      ticket: "TEXT NOT NULL DEFAULT ''", ke_link: "TEXT NOT NULL DEFAULT ''"
+    }),
+    auto_job_url: Object.freeze({
+      duration_sec: 'REAL DEFAULT NULL', started_at: 'TEXT DEFAULT NULL'
+    })
+  }),
+  perf: Object.freeze({
+    perf_version: Object.freeze({
+      report: "TEXT DEFAULT ''", branch_build: "TEXT DEFAULT ''"
+    }),
+    perf_record: Object.freeze({
+      country_key: "TEXT DEFAULT ''", scenario_id: "TEXT DEFAULT ''", run_tag: "TEXT DEFAULT ''",
+      start_ts: "TEXT DEFAULT ''", end_ts: "TEXT DEFAULT ''", totals: "TEXT DEFAULT ''"
+    }),
+    perf_case: Object.freeze({ ord: 'INTEGER DEFAULT 0' }),
+    perf_country: Object.freeze({ ord: 'INTEGER DEFAULT 0' }),
+    perf_scenario: Object.freeze({ ord: 'INTEGER DEFAULT 0' })
+  })
+})
+
+/**
+ * 幂等补列：对已存在的旧业务表按 COLUMN_ADDITIONS 追加缺失列（PRAGMA table_info 查列，
+ * 存在即跳过）。表不存在时跳过（交给 ensureBusinessTables / 整库恢复）。
+ * 返回本次实际补的列数（0 = 所有表结构都是最新）。
+ */
+export function ensureBusinessColumns(db, app) {
+  const groups = COLUMN_ADDITIONS[app]
+  if (!groups) return 0
+  let added = 0
+  for (const [table, cols] of Object.entries(groups)) {
+    const exists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table)
+    if (!exists) continue
+    const have = new Set(db.prepare('PRAGMA table_info(' + table + ')').all().map(r => r.name))
+    for (const [col, decl] of Object.entries(cols)) {
+      if (have.has(col)) continue
+      db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + col + ' ' + decl)
+      added += 1
+    }
+  }
+  return added
+}

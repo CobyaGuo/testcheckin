@@ -12,7 +12,7 @@ import {
 import { bestClusterMatch, decodeVec, AUTO_ASSIGN_THRESHOLD } from './shared/ai/keAssign.js'
 // rev7.5：server 旧库（rev7.3 之前恢复出来的备份）缺 ke_* 业务表 → ke op 写穿全部
 // 400 'table-not-allowed' 毒丸，知识库永不跨端同步。openDb 时按白名单幂等补建。
-import { ensureBusinessTables } from './shared/backend/businessSchema.js'
+import { ensureBusinessTables, ensureBusinessColumns } from './shared/backend/businessSchema.js'
 
 export class SyncRequestError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -63,6 +63,10 @@ export function initSyncSchema(db, app) {
   // rev7.5：业务表补建（ke_* 等）必须早于任何 batch 校验——旧库缺表时
   // businessColumns 会 400，客户端 op 被隔离成毒丸。已存在的表绝不动结构。
   ensureBusinessTables(db, app)
+  // 旧库补列：由客户端整库备份恢复的 server 库可能缺后来追加的列（如
+  // auto_round.branch_build / perf_version.branch_build），整行 after-image 写穿时
+  // SQLite 报 "no column named X" → batch 500。幂等补列，口径与客户端迁移一致。
+  ensureBusinessColumns(db, app)
   db.prepare('INSERT OR IGNORE INTO sync_state(app, appRev, minAppRev) VALUES(?, 0, 1)').run(app)
   return readSyncState(db, app)
 }
