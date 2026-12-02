@@ -15,6 +15,8 @@ export const SYNC_TABLES = Object.freeze({
   auto: Object.freeze({
     auto_round: { keys: ['id'], mode: UPSERT },
     auto_case: { keys: ['key'], mode: UPSERT },
+    // v9 用例档案：scope='__final__' 与 scope=轮次 id 可同 case_key 共存，键必须含 scope。
+    auto_case_archive: { keys: ['scope', 'case_key'], mode: UPSERT },
     auto_result: { keys: ['round_id', 'case_key'], mode: UPSERT },
     auto_annotation: { keys: ['round_id', 'case_key'], mode: UPSERT },
     auto_attempt: { keys: ['round_id', 'case_key', 'seq'], mode: APPEND },

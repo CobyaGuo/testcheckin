@@ -32,12 +32,29 @@ const KE_CLUSTER_DDL = `CREATE TABLE IF NOT EXISTS ke_cluster (
 /** 客户端（src/utils/autoDb.js SCHEMA）与 server 补建共用的 ke 三表 DDL。 */
 export const AUTO_KE_TABLES_DDL = [KE_DOC_DDL, KE_VEC_DDL, KE_CLUSTER_DDL].join(';\n') + ';'
 
+/** 测试用例档案（v9）：scope='__final__' 为最终用例，scope=轮次 id 为该轮用例。
+ *  step / description / properties / attachments 全量落 TEXT(JSON)，列表只读索引列。
+ *  同步键必须含 scope：两套记录的行可以同 case_key 共存。 */
+export const AUTO_CASE_ARCHIVE_DDL = `CREATE TABLE IF NOT EXISTS auto_case_archive (
+  scope TEXT NOT NULL, case_key TEXT NOT NULL,
+  cls TEXT DEFAULT '', mod TEXT DEFAULT '', name TEXT DEFAULT '', case_name TEXT DEFAULT '',
+  country TEXT DEFAULT '', env TEXT DEFAULT '', cats TEXT DEFAULT '', tc_ids TEXT DEFAULT '',
+  status TEXT DEFAULT 'pass', raw_status TEXT DEFAULT '', duration REAL DEFAULT 0,
+  stack TEXT DEFAULT '', message TEXT DEFAULT '', hostname TEXT DEFAULT '',
+  suite TEXT DEFAULT '', suite_ts TEXT DEFAULT '',
+  description TEXT DEFAULT '', steps TEXT DEFAULT '', attachments TEXT DEFAULT '', properties TEXT DEFAULT '',
+  step_count INTEGER DEFAULT 0, source_round TEXT DEFAULT '', imported_at TEXT DEFAULT '', status_at TEXT DEFAULT '',
+  conflict INTEGER DEFAULT 0, conflict_sources TEXT DEFAULT '', note TEXT DEFAULT '', edited INTEGER DEFAULT 0,
+  PRIMARY KEY (scope, case_key)
+) WITHOUT ROWID`
+
 /** 按 app 组织的补建 DDL；键 = 表名，仅列「旧 server 库可能缺失」的表。 */
 export const ENSURE_TABLE_DDL = Object.freeze({
   auto: Object.freeze({
     ke_doc: KE_DOC_DDL,
     ke_vec: KE_VEC_DDL,
-    ke_cluster: KE_CLUSTER_DDL
+    ke_cluster: KE_CLUSTER_DDL,
+    auto_case_archive: AUTO_CASE_ARCHIVE_DDL
   }),
   perf: Object.freeze({})
 })
