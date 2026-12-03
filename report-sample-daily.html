@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工作日报 · 2026-12-02 → 2026-12-02 · 周三</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:#fafafa;color:#24292f;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.page{max-width:800px;margin:0 auto;padding:28px 24px 48px}
+.hd{margin-bottom:18px}
+.hd h1{font-size:22px;line-height:1.3;margin:0;font-weight:700;color:#1f2329}
+.hd .meta{margin-top:6px;font-size:12px;color:#6b7280}
+.conclusion{margin-top:14px;padding:10px 14px;border-left:3px solid #52C41A;background:#f6f7f9;color:#24292f;font-size:14px}
+.conclusion.overdue{border-left-color:#EA6668;background:#f6f7f9}
+.kpis{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0 22px}
+.kpi{flex:1 1 110px;border:1px solid #e3e5e8;border-radius:8px;background:#fff;padding:10px 12px;min-width:110px}
+.kpi .l{font-size:12px;color:#6b7280}
+.kpi .v{font-size:20px;font-weight:700;margin-top:2px;color:#24292f;font-variant-numeric:tabular-nums}
+.kpi .v.good{color:#52C41A}
+.kpi .v.warn{color:#FAAD14}
+.kpi .v.bad,.kpi.bad{border-color:#EA6668}
+.kpi.bad .v{color:#EA6668}
+.kpi .u{font-size:11px;color:#9ca3af;margin-left:3px;font-weight:400}
+.sec{margin-top:24px}
+.sec > h2{font-size:15px;margin:0 0 10px;padding-bottom:6px;border-bottom:1px solid #e3e5e8;font-weight:700;color:#1f2329}
+.pill{display:inline-block;font-size:11px;line-height:1.5;border-radius:999px;padding:1px 8px;border:1px solid #e3e5e8;color:#4b5563;background:#fff;margin-left:6px;vertical-align:middle;white-space:nowrap}
+.pill.block{color:#EA6668;border-color:#EA6668}
+.pill.prio{color:#FAAD14;border-color:#FAAD14;background:#fff}
+.pill.ok{color:#52C41A;border-color:#52C41A;background:#fff}
+.risk{border:1px solid #e3e5e8;border-radius:8px;background:#fff;padding:10px 12px;margin-bottom:9px;break-inside:avoid;page-break-inside:avoid}
+.risk.overdue{border-left:3px solid #EA6668}
+.risk .top{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.risk .key{font-weight:700;color:#1f2329}
+.risk .title{color:#24292f}
+.risk .od{margin-left:auto;text-align:right;color:#EA6668;font-weight:700;font-size:13px;white-space:nowrap}
+.risk .row{margin-top:6px;font-size:12px;color:#6b7280;display:flex;flex-wrap:wrap;gap:4px 14px}
+.risk .row b{font-weight:500;color:#4b5563}
+.sec-meta{font-size:12px;color:#6b7280;margin:-4px 0 10px}
+.pg{border:1px solid #e3e5e8;border-radius:10px;padding:12px 14px;margin-bottom:8px;background:#fff;break-inside:avoid;page-break-inside:avoid}
+.pg:last-child{margin-bottom:0}
+.pg-h{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.pg-h .key{font-weight:600;color:#1f2329}
+.pg-h .title{color:#24292f}
+.pg-h .due{font-size:11.5px;color:#6b7280;white-space:nowrap}
+.pg-h .age{margin-left:auto;font-size:12px;color:#6b7280;white-space:nowrap}
+.pg-h .od{color:#EA6668;font-weight:700}
+.pg-b{margin-top:9px;padding-left:12px;border-left:1px solid #e5e5e5;display:flex;flex-direction:column;gap:6px}
+.pg-i{display:flex;gap:10px;align-items:baseline}
+.pg-t{flex:0 0 42px;font-size:11.5px;color:#6b7280;font-variant-numeric:tabular-nums}
+.pg-x{font-size:13px;line-height:1.55;min-width:0;color:#24292f}
+.pg-k{font-size:11.5px;color:#9ca3af;margin-right:5px}
+.plan{border:1px dashed #d1d5db;border-radius:8px;padding:12px 14px;color:#6b7280;background:#fff}
+.plan .item{margin-bottom:4px}
+.plan .item:last-child{margin-bottom:0}
+details.appendix{border:1px solid #e3e5e8;border-radius:8px;background:#fff;padding:10px 14px;margin-top:24px;break-inside:avoid;page-break-inside:avoid}
+details.appendix > summary{cursor:pointer;font-weight:700;font-size:15px;color:#1f2329}
+details.appendix h3{font-size:13px;margin:14px 0 6px;color:#4b5563}
+.kv{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12.5px}
+.kv .k{color:#6b7280;min-width:96px}
+.kv .v{color:#24292f;font-variant-numeric:tabular-nums}
+.ticket{border-top:1px solid #eef0f2;padding:9px 0;break-inside:avoid;page-break-inside:avoid}
+.ticket:first-of-type{border-top:0}
+.ticket .th{font-weight:700;color:#1f2329}
+.ticket .line{font-size:12px;color:#4b5563;margin-top:3px}
+.ticket .cmt{font-size:12px;color:#6b7280;margin-top:3px}
+.empty{color:#9ca3af;font-size:13px}
+@media (max-width:600px){
+  .page{padding:18px 14px 32px}
+  .hd h1{font-size:19px}
+  .kpi{flex:1 1 100%;min-width:0}
+  .risk .od{margin-left:0;width:100%;text-align:left}
+  .pg-h .age{margin-left:0;width:100%}
+  .kv .k{min-width:0}
+}
+@media print{
+  @page{size:A4;margin:14mm}
+  html,body{background:#fff}
+  .page{max-width:none;margin:0;padding:0}
+  details.appendix{display:block}
+  details.appendix > summary{list-style:none;cursor:default}
+  details.appendix > summary::-webkit-details-marker{display:none}
+  details.appendix[open] > summary:after{content:""}
+  .risk,.ticket,.pg,.kpi,details.appendix{break-inside:avoid;page-break-inside:avoid}
+}
+</style>
+</head>
+<body><main class="page"><header class="hd"><h1>工作日报</h1><div class="meta">2026-12-02 → 2026-12-02 · 周三 · 工作日 1/1 · 特殊日期 0</div><div class="meta">生成时间：2026-12-02 23:00</div><div class="conclusion overdue">本日无完成项，2 项逾期，其中 TBA-1 为最高优先级且阻塞，已逾期 11 天。</div></header><section class="kpis"><div class="kpi"><div class="l">完成任务</div><div class="v ">0</div></div><div class="kpi"><div class="l">关闭缺陷</div><div class="v ">0</div></div><div class="kpi"><div class="l">专注时长（分钟）</div><div class="v ">0<span class="u">分钟</span></div></div><div class="kpi bad"><div class="l">逾期未完成</div><div class="v bad">2</div></div></section><section class="sec"><h2>需要你处理</h2><div class="risk overdue"><div class="top"><span class="key">TBA-1</span><span class="title">test</span><span class="pill block">阻塞</span><span class="pill prio">最高</span><span class="od">逾期 11 天</span></div><div class="row"><span><b>截止</b> 2026-11-21</span><span><b>已开 20 天</b></span><span><b>今日记录</b> 今天的事情1</span></div></div><div class="risk overdue"><div class="top"><span class="key">BUG-3</span><span class="title">xxxafdsfsgf</span><span class="pill ">修复中</span><span class="pill ">低</span><span class="od">逾期 5 天</span></div><div class="row"><span><b>截止</b> 2026-11-27</span><span><b>已开 27 天</b></span><span><b>今日记录</b> 今天的状态2</span></div></div></section><section class="sec"><h2>今日进展</h2><div class="sec-meta">2 个工单 · 3 条记录</div><div class="pg"><div class="pg-h"><span class="key">TBA-1</span><span class="title">test</span><span class="pill block">阻塞</span><span class="pill prio">最高</span><span class="due">截止 11-21</span><div class="age"><span>已开 20 天</span> · <span class="od">逾期 11 天</span></div></div><div class="pg-b"><div class="pg-i"><span class="pg-t">22:54</span><span class="pg-x">今天的计划1</span></div><div class="pg-i"><span class="pg-t"></span><span class="pg-x">今天的事情1</span></div></div></div><div class="pg"><div class="pg-h"><span class="key">BUG-3</span><span class="title">xxxafdsfsgf</span><span class="pill ">修复中</span><span class="pill ">低</span><span class="due">截止 11-27</span><div class="age"><span>已开 27 天</span> · <span class="od">逾期 5 天</span></div></div><div class="pg-b"><div class="pg-i"><span class="pg-t">22:54</span><span class="pg-x">今天的状态2</span></div></div></div></section><section class="sec"><h2>明日计划</h2><div class="plan"><div class="item">TBA-1· test · 继续跟进 · 今天的事情1</div><div class="item">BUG-3· xxxafdsfsgf · 继续跟进 · 今天的状态2</div></div></section><details class="appendix"><summary>附录</summary><h3>指标明细</h3><div class="kv"><span class="k">完成任务</span><span class="v">0</span></div><div class="kv"><span class="k">关闭缺陷</span><span class="v">0</span></div><div class="kv"><span class="k">新建任务</span><span class="v">0</span></div><div class="kv"><span class="k">新增缺陷</span><span class="v">0</span></div><div class="kv"><span class="k">番茄专注（分）</span><span class="v">0</span></div><div class="kv"><span class="k">工作类别专注</span><span class="v">0</span></div><div class="kv"><span class="k">打卡次数</span><span class="v">0</span></div><div class="kv"><span class="k">逾期未完成</span><span class="v">2</span></div><div class="kv"><span class="k">时间消耗（分钟）</span><span class="v">0</span></div><div class="kv"><span class="k">日均完成任务 (按工作日折算)</span><span class="v">0</span></div><div class="kv"><span class="k">日均专注（分） (按工作日折算)</span><span class="v">0</span></div><h3>工单全量信息</h3><div class="ticket"><div class="th">BUG-3 xxxafdsfsgf</div><div class="line">状态：修复中 · 优先级：低</div><div class="line">开始：— · 截止：2026-11-27 · 已开 27 天 · 逾期 5 天</div><div class="line">象限：不重要·不紧急 · RP：— · 标签：—</div><div class="cmt">me：今天的状态2</div></div><div class="ticket"><div class="th">TBA-1 test</div><div class="line">状态：阻塞 · 优先级：最高</div><div class="line">开始：— · 截止：2026-11-21 · 已开 20 天 · 逾期 11 天</div><div class="line">象限：不重要·不紧急 · RP：— · 标签：—</div><div class="cmt">me：今天的计划1</div><div class="cmt">me：今天的事情1</div></div><h3>时间投入</h3><div class="kv"><span class="k">打卡次数</span><span class="v">0 · 0 min</span></div><div class="kv"><span class="k">时间消耗（分钟）</span><span class="v">0 (任务投入 0 / 缺陷投入 0)</span></div><div class="kv"><span class="k">番茄专注（分）</span><span class="v">0 (工作类别专注 0)</span></div></details></main>
+</body>
+</html>
