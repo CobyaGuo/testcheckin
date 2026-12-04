@@ -44,13 +44,49 @@ SLOW_RENAME_DELAY_MS = 600
 SLOW_RENAME_MAX_MS = 3000
 
 
+def _cf_hdrop_bytes(paths):
+    """构造 Windows CF_HDROP(DROPFILES) 原始字节，供 Outlook 等程序识别为附件。
+
+    Outlook 的拖放目标优先请求 CF_HDROP；Qt 虽能从 text/uri-list 自动转换，
+    但同时携带 text/plain 时 Outlook 会退而取文本，表现为"粘贴路径"而非附件。
+    这里显式提供 CF_HDROP（宽字符路径表），让附件识别不再依赖自动转换。
+    """
+    if os.name != "nt" or not paths:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class DROPFILES(ctypes.Structure):
+            _fields_ = [("pFiles", wintypes.DWORD),
+                        ("pt", wintypes.POINT),
+                        ("fNC", wintypes.BOOL),
+                        ("fWide", wintypes.BOOL)]
+
+        df = DROPFILES()
+        df.pFiles = ctypes.sizeof(DROPFILES)
+        df.fWide = 1
+        chunks = [bytes(df)]
+        for p in paths:
+            chunks.append(os.path.abspath(p).encode("utf-16le") + b"\x00")
+        chunks.append(b"\x00")
+        return b"".join(chunks)
+    except Exception:
+        return None
+
+
 def drag_mime_data(paths):
-    """构造标准文件拖放数据 + 内部路径清单。"""
+    """构造标准文件拖放数据 + 内部路径清单 + Windows 附件格式。"""
     md = QMimeData()
     md.setUrls([QUrl.fromLocalFile(p) for p in paths])
     text = "\n".join(paths)
     md.setText(text)
     md.setData(_DRAG_MIME, QByteArray(text.encode("utf-8")))
+    # 显式 CF_HDROP：Outlook 请求该格式时直接拿到 DROPFILES，作为附件接收。
+    hdrop = _cf_hdrop_bytes(paths)
+    if hdrop is not None:
+        md.setData('application/x-qt-windows-mime;value="CF_HDROP"',
+                   QByteArray(hdrop))
     return md
 
 

@@ -19,7 +19,7 @@ import time
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QFileSystemWatcher,
                             QMetaObject, QPoint, QPropertyAnimation, QRect, QSize,
-                            Qt, QThreadPool, QTimer, Slot)
+                            Qt, QThreadPool, QTimer, Signal, Slot)
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QGraphicsOpacityEffect,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -44,7 +44,8 @@ from .operations import (OpQueue, OpRunner, _cleanup_empty_unzip_dir,
                          disk_capacity, delete_to_recycle_bin)
 from .undo import (UndoManager, UndoEntry, COPY, MOVE, RENAME, DELETE, MKDIR,
                    restore_from_recycle_bin)
-from .pane import (VIEW_DETAIL, VIEW_ICONS, FilePane, FileSystemTree)
+from .pane import (VIEW_DETAIL, VIEW_ICONS, FilePane, FileSystemTree,
+                   drag_mime_data, paths_from_mime)
 from .queuebar import FavoritesTree, QueueBar
 from .theme import apply_theme
 try:
@@ -54,6 +55,40 @@ except ImportError:
     from common.qss import refresh_style
     from common.access import HelpDialog, clamp_font_scale, install_base_shortcuts
 from .viewer import QuickViewerPanel, SearchDialog, ViewerDialog
+
+
+def _system_clipboard_paths():
+    """读取系统剪贴板里的本地文件路径（外部程序复制的文件）。
+
+    只认 text/uri-list：纯文本路径不作为文件来源，避免把任意文字当文件粘贴。
+    假窗口/无剪贴板环境返回空列表，保持既有垫片行为。
+    """
+    try:
+        cb = QGuiApplication.clipboard()
+        md = cb.mimeData() if cb is not None else None
+        if md is None or not md.hasFormat("text/uri-list"):
+            return []
+        paths = [os.path.abspath(p) for p in paths_from_mime(md)]
+        return [p for p in paths if os.path.exists(p)]
+    except Exception:
+        return []
+
+
+def _paths_signature(paths):
+    """路径集合指纹：忽略顺序与大小写，用于判断系统剪贴板是否被外部覆盖。"""
+    return frozenset(os.path.normcase(os.path.abspath(p)) for p in (paths or []))
+
+
+def _write_system_clipboard(paths):
+    """把文件清单写进系统剪贴板（uri-list + 内部 MIME），供外部程序粘贴。"""
+    try:
+        cb = QGuiApplication.clipboard()
+        if cb is None or not paths:
+            return False
+        cb.setMimeData(drag_mime_data(list(paths)))
+        return True
+    except Exception:
+        return False
 
 
 def _cfg_fingerprint(cfg):
@@ -168,6 +203,13 @@ class ColoredTabBar(QTabBar):
     CLOSE_SLOT = 22      # 右侧为关闭按钮预留的宽度
     CLOSE_SIZE = 16      # 命中 / 悬停区域
     CROSS_HALF = 3       # × 两条线各自的半长
+    MAX_ROWS = 3         # 标签最多三行
+    MIN_TAB_H = 20       # 关闭按钮 16px + 上下留白，保证命中区完整落在标签内
+    MIN_TAB_W = 48       # 面板最小宽度口径，仍能放下关闭按钮
+    TAB_W = 120          # 目标标签宽度；行内按可用宽等比例微调，右侧不留空
+    CORNER_W = 28        # 左右角落按钮宽度，越窄标签区越接近整栏宽
+
+    addTabRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -176,17 +218,119 @@ class ColoredTabBar(QTabBar):
         self._close_hover = False
         self.setTabsClosable(False)   # 关闭按钮完全自绘
         self.setMouseTracking(True)
+        self.setUsesScrollButtons(False)  # 多行布局自行容纳，不靠滚动按钮
+        self.setToolTip("双击标签栏新建标签")
+
+    def _available_width(self):
+        """QTabWidget 给标签栏的实际宽度：整栏宽减左右角落按钮。
+
+        QTabWidget 不会自动把 tabBar 拉到整栏宽，角落按钮还默认各占 80px，
+        所以既要缩小按钮，也要让 sizeHint 主动报告可用宽度。这里与
+        sizeHint 用同一个口径，避免布局与绘制互相挤压。
+        """
+        parent = self.parentWidget()
+        if isinstance(parent, QTabWidget):
+            used = 0
+            for corner in (Qt.TopLeftCorner, Qt.TopRightCorner):
+                w = parent.cornerWidget(corner)
+                if w is not None:
+                    used += w.width() or w.sizeHint().width()
+            return max(self.MIN_TAB_W, parent.width() - used)
+        return max(self.MIN_TAB_W, self.width())
 
     @staticmethod
     def _ev_pos(ev):
-        """Qt6 的 position() 是 QPointF，tabAt 需要整数 QPoint。"""
+        """Qt6 的 position() 是 QPointF，命中需要整数 QPoint。"""
         pos = ev.position() if hasattr(ev, "position") else ev.pos()
         return QPoint(int(pos.x()), int(pos.y()))
 
     def tabSizeHint(self, index):
         hint = super().tabSizeHint(index)
-        hint.setWidth(hint.width() + self.CLOSE_SLOT)
+        # 目标宽度；实际固定宽度由 _cell_width 按「向上取整的每行数」算，
+        # 比目标略小，保证起新行前上一行刚好排满。
+        hint.setWidth(self.TAB_W)
+        hint.setHeight(max(hint.height(), self.MIN_TAB_H))
         return hint
+
+    # ---- 多行布局 ----------------------------------------------------------
+    def _row_counts(self, rows=None):
+        """前几行放满同一数量，余数放末行，配合 divmod 命中。"""
+        n = self.count()
+        if n <= 0:
+            return []
+        per_row, actual_rows = self._layout()
+        if rows is not None:
+            actual_rows = rows
+        if actual_rows <= 0:
+            return []
+        return [per_row] * (actual_rows - 1) + [n - per_row * (actual_rows - 1)]
+
+    def _cell_width(self, row=0):
+        """所有行统一的固定宽度：整栏宽除以「向上取整的每行数」。"""
+        per_row, _rows = self._layout()
+        return self._available_width() / max(1, per_row)
+
+    def _layout(self):
+        """返回 (每行标签数, 行数)：固定宽度，起新行前上一行排满。
+
+        每行数量按 TAB_W 向上取整：若按目标宽度放满后还剩半格，也把标签
+        略缩小一格放到同一行，而不是把下一个标签挤到第二行留下空白。
+        行数最多三行，超出时再按三行均分并同步缩小固定宽度。
+        """
+        n = self.count()
+        if n <= 0:
+            return 1, 1
+        avail = max(1, self._available_width())
+        per_row = max(1, (avail + self.TAB_W - 1) // self.TAB_W)
+        rows = (n + per_row - 1) // per_row
+        if rows > self.MAX_ROWS:
+            per_row = (n + self.MAX_ROWS - 1) // self.MAX_ROWS
+            rows = (n + per_row - 1) // per_row
+        return per_row, min(self.MAX_ROWS, rows)
+
+    def tabRect(self, index):
+        if index < 0 or index >= self.count():
+            return super().tabRect(index)
+        per_row, _rows = self._layout()
+        row, col = divmod(index, per_row)
+        cw = self._cell_width()
+        ch = self.tabSizeHint(index).height()
+        # 每行从左边开始，按浮点边界取整：满行的最后一片正好贴到右边缘。
+        x = int(round(col * cw))
+        w = int(round((col + 1) * cw)) - x
+        return QRect(x, row * ch, w, ch)
+
+    def sizeHint(self):
+        """起新行前当前行收缩排满；末行按统一固定宽度自然留白。"""
+        _per_row, rows = self._layout()
+        ch = max(self.MIN_TAB_H, self.tabSizeHint(0).height()) if self.count() \
+            else self.MIN_TAB_H
+        return QSize(self._available_width(), ch * rows)
+
+    def minimumSizeHint(self):
+        # 允许窗口收窄时标签栏跟着收缩，不把面板最小宽度撑到整栏宽。
+        return QSize(self.MIN_TAB_W + 2 * self.CORNER_W, self.MIN_TAB_H)
+
+    def _hit(self, pos):
+        """自绘多行布局的命中测试；Qt 内建 tabAt 只认单行缓存，不能用。"""
+        for i in range(self.count()):
+            if self.tabRect(i).contains(pos):
+                return i
+        return -1
+
+    def _apply_height(self):
+        """QTabWidget 不总按 sizeHint 分配高度，直接固定到三行所需高度。"""
+        h = self.sizeHint().height()
+        if self.height() != h:
+            self.setFixedHeight(h)
+
+    def tabInserted(self, index):
+        super().tabInserted(index)
+        QTimer.singleShot(0, self._apply_height)
+
+    def tabRemoved(self, index):
+        super().tabRemoved(index)
+        QTimer.singleShot(0, self._apply_height)
 
     def _close_rect(self, index):
         r = self.tabRect(index)
@@ -209,11 +353,13 @@ class ColoredTabBar(QTabBar):
                     close_fg=QColor("#c6cfe4"))
 
     def paintEvent(self, ev):
-        super().paintEvent(ev)
+        # 不能走 super()：Qt 内建按单行缓存绘制，多行时会留下错位残影。
         from PySide6.QtGui import QPainter, QPainterPath
         pal = self._palette()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
+        # 覆盖父控件在标签间隙画出的单行选中指示（多行下会错位成白色菱形）。
+        p.fillRect(self.rect(), pal["bg"])
         fm = self.fontMetrics()
         current = self.currentIndex()
         for i in range(self.count()):
@@ -262,22 +408,36 @@ class ColoredTabBar(QTabBar):
 
     def mousePressEvent(self, ev):
         pos = self._ev_pos(ev)
-        i = self.tabAt(pos)
+        i = self._hit(pos)
         if i >= 0 and self._close_rect(i).contains(pos):
             self.tabCloseRequested.emit(i)
             ev.accept()
             return
-        super().mousePressEvent(ev)
+        if i >= 0:
+            self.setCurrentIndex(i)
+            ev.accept()
+            return
+        ev.ignore()
+
+    def mouseDoubleClickEvent(self, ev):
+        # 满行已排满，末行可能留白；标签本体（关闭按钮除外）和空白处
+        # 双击都新建标签，保留原有习惯。
+        pos = self._ev_pos(ev)
+        i = self._hit(pos)
+        if i >= 0 and self._close_rect(i).contains(pos):
+            ev.ignore()
+            return
+        self.addTabRequested.emit()
+        ev.accept()
 
     def mouseMoveEvent(self, ev):
         pos = self._ev_pos(ev)
-        i = self.tabAt(pos)
+        i = self._hit(pos)
         over_close = i >= 0 and self._close_rect(i).contains(pos)
         if i != self._hover_idx or over_close != self._close_hover:
             self._hover_idx = i
             self._close_hover = over_close
             self.update()
-        super().mouseMoveEvent(ev)
 
     def leaveEvent(self, ev):
         if self._hover_idx != -1 or self._close_hover:
@@ -285,6 +445,27 @@ class ColoredTabBar(QTabBar):
             self._close_hover = False
             self.update()
         super().leaveEvent(ev)
+
+
+class _TabCornerButton(QPushButton):
+    """角落按钮：QPushButton 默认 sizeHint 宽 80，会把标签栏白占两端。
+
+    QTabWidget 按角落按钮的 sizeHint 预留空间，setFixedWidth 只改实际宽度，
+    所以必须同时缩小 sizeHint，标签栏才能真正铺满整栏。
+    """
+
+    def __init__(self, text, tooltip, callback, parent=None):
+        super().__init__(text, parent)
+        self.setFlat(True)
+        self.setFixedWidth(ColoredTabBar.CORNER_W)
+        self.setToolTip(tooltip)
+        self.clicked.connect(callback)
+
+    def sizeHint(self):
+        return QSize(ColoredTabBar.CORNER_W, 20)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
 
 
 class PaneTabs(QTabWidget):
@@ -295,8 +476,9 @@ class PaneTabs(QTabWidget):
         self.main = main
         self._strip_side = strip_side
         self.setTabBar(ColoredTabBar(self))
-        self.tabBar().installEventFilter(self)
-        self.setDocumentMode(True)
+        self.tabBar().addTabRequested.connect(self.new_tab)
+        # 多行自绘标签不再用 documentMode：Qt 会按单行缓存画选中三角，错位到首行。
+        self.setDocumentMode(False)
         # 关闭按钮由 ColoredTabBar 自绘：这里不能再打开 Qt 原生 ×，
         # 否则会和自绘按钮重叠，且着色标签的自绘会把它盖住。
         self.setTabsClosable(False)
@@ -305,25 +487,40 @@ class PaneTabs(QTabWidget):
         # 自绘关闭按钮时 tabsClosable=False，Qt 会断开 tabBar→tabWidget 的
         # 内建转发，所以这里直接接一次，保证点 × 仍走同一关闭逻辑。
         self.tabBar().tabCloseRequested.connect(self._close_tab)
-        plus = QPushButton("＋")
-        plus.setFlat(True)
-        plus.setToolTip("新建标签 (Ctrl+T)")
-        plus.clicked.connect(self.new_tab)
+        plus = _TabCornerButton("＋", "新建标签 (Ctrl+T)", self.new_tab, self)
         self.setCornerWidget(plus, Qt.TopRightCorner)
+        # 左上角：列出本栏全部标签，点选即切换（标签多行时尤其有用）
+        tab_list = _TabCornerButton("☰", "查看本栏所有标签", self._show_tab_list, self)
+        self.setCornerWidget(tab_list, Qt.TopLeftCorner)
+        self._tab_list_btn = tab_list
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._tab_menu)
         self.tabBar().setElideMode(Qt.ElideRight)
-        self.tabBar().setUsesScrollButtons(True)
+        # 多行自绘布局自行容纳所有标签，不再启用单行滚动按钮。
+        self.tabBar().setUsesScrollButtons(False)
         self.currentChanged.connect(self._on_tab_switched)
 
-    def eventFilter(self, obj, ev):
-        """双击标签栏空白处新建标签。"""
-        from PySide6.QtCore import QEvent
-        if obj is self.tabBar() and ev.type() == QEvent.MouseButtonDblClick \
-                and self.tabBar().tabAt(ev.pos()) < 0:
-            self.new_tab()
-            return True
-        return super().eventFilter(obj, ev)
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        # 宽度变化可能改变行数；由父容器调度，避免 tabBar 自身 resize↔高度循环。
+        QTimer.singleShot(0, self.tabBar()._apply_height)
+
+    def _build_tab_list_menu(self):
+        """构建本栏标签清单：当前标签打勾，点选即切换。"""
+        menu = QMenu(self)
+        current = self.currentIndex()
+        for i in range(self.count()):
+            label = self.tabText(i) or os.path.basename(self.widget(i).current_path())
+            act = menu.addAction(("✓ " if i == current else "   ") + label)
+            act.triggered.connect(lambda _checked=False, idx=i: self.setCurrentIndex(idx))
+        return menu
+
+    def _show_tab_list(self):
+        if not self.count():
+            return
+        menu = self._build_tab_list_menu()
+        anchor = getattr(self, "_tab_list_btn", None) or self
+        menu.exec(anchor.mapToGlobal(QPoint(0, anchor.height())))
 
     def other_tabs(self):
         return self.main.panes[1] if self.main.panes[0] is self else self.main.panes[0]
@@ -407,7 +604,7 @@ class PaneTabs(QTabWidget):
                     break
 
     def _tab_menu(self, pos):
-        idx = self.tabBar().tabAt(pos)
+        idx = self.tabBar()._hit(pos)
         if idx < 0:
             pane = self.currentWidget()
             if pane:
@@ -1809,26 +2006,39 @@ class MainWindow(QMainWindow):
               "query": dlg.input.text().strip()}
         self.fav_tree._smart_dialog(prefill=sf)
 
-    # ---- 剪贴板（程序内，非系统剪贴板）--------------------------------------
+    # ---- 剪贴板（内部 clip + 系统剪贴板双向同步）-----------------------------
     def clipboard_copy(self):
         sel = self.active_pane().selected_entries()
         if sel:
             self.clip = [e.path for e in sel]
             self.clip_mode = "copy"
-            self._set_status("已复制 %d 项（Ctrl+V 粘贴到对侧）" % len(self.clip))
+            # 同时写系统剪贴板：外部程序（资源管理器/Outlook）可直接 Ctrl+V。
+            # 剪切写到外部也是复制语义，绝不删源文件。
+            _write_system_clipboard(self.clip)
+            self._set_status("已复制 %d 项（Ctrl+V 可粘贴到 FileMap 或外部）" % len(self.clip))
 
     def clipboard_cut(self):
         sel = self.active_pane().selected_entries()
         if sel:
             self.clip = [e.path for e in sel]
             self.clip_mode = "cut"
-            self._set_status("已剪切 %d 项（Ctrl+V 粘贴到对侧）" % len(self.clip))
+            _write_system_clipboard(self.clip)
+            self._set_status("已剪切 %d 项（Ctrl+V 粘贴到 FileMap 会移动，外部为复制）" % len(self.clip))
 
     def paste_active(self):
         self.paste_into_pane(self.active_pane())
 
     def paste_into_pane(self, pane=None):
         pane = pane or self.active_pane()
+        # 系统剪贴板被外部程序覆盖时，以系统剪贴板的文件为准（外部 → FileMap）。
+        # 只对完整初始化的真实窗口生效；回归垫片（SimpleNamespace）没有 undo_stack，
+        # 保持原有内部 clip 行为，避免测试剪贴板串扰。
+        if hasattr(self, "undo_stack"):
+            sys_paths = _system_clipboard_paths()
+            sys_sig = _paths_signature(sys_paths)
+            if sys_paths and sys_sig != _paths_signature(getattr(self, "clip", None)):
+                self.clip = sys_paths
+                self.clip_mode = "copy"
         if not self.clip or not pane.current_path():
             return
         dst_dir = os.path.abspath(pane.current_path())

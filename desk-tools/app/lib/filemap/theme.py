@@ -98,8 +98,8 @@ QTabBar::tab {
     border: 1px solid #2c3040;
     border-top-left-radius: 8px; border-top-right-radius: 8px;
     border-bottom-left-radius: 6px; border-bottom-right-radius: 6px;
-    padding: 4px 12px; font-size: 11px; margin-right: 4px; margin-top: 2px;
-    min-width: 120px; max-width: 150px; text-align: left;
+    padding: 3px 6px; font-size: 10px; margin-right: 2px; margin-top: 1px;
+    min-width: 60px; max-width: 76px; text-align: left;
 }
 QTabBar::tab:hover { background: #2b3044; border-color: #3a4152; }
 QTabBar::tab:selected { background: #31486e; border-color: #3d5a8a; color: #ffffff; }
@@ -267,8 +267,8 @@ QTabBar::tab {
     border: 1px solid #d0d5e0;
     border-top-left-radius: 8px; border-top-right-radius: 8px;
     border-bottom-left-radius: 6px; border-bottom-right-radius: 6px;
-    padding: 4px 12px; font-size: 11px; margin-right: 4px; margin-top: 2px;
-    min-width: 120px; max-width: 150px; text-align: left;
+    padding: 3px 6px; font-size: 10px; margin-right: 2px; margin-top: 1px;
+    min-width: 60px; max-width: 76px; text-align: left;
 }
 QTabBar::tab:hover { background: #dde2ec; border-color: #b6bdd0; }
 QTabBar::tab:selected { background: #ffffff; border-color: #b9c6dc; color: #1f2430; }
