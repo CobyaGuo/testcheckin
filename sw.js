@@ -9,8 +9,8 @@
 //    把 206 局部响应写进 cache.put 会抛 TypeError 并打断请求；缓存命中也没有
 //    Content-Range 语义，不能拿来答分片请求。
 //  · 数据层（IndexedDB/SQLite）本来就在本地，不归 SW 管。
-// 版本号由构建脚本注入（checkin-web-20261204-133127-711 占位 = 构建时间戳精确到毫秒，每次构建必不同）；
-// 图标文件名由构建注入版本号（["./workbench/icon.20261204-133127-711.svg","./workbench/icon-192.20261204-133127-711.png","./workbench/icon-512.20261204-133127-711.png","./workbench/maskable-512.20261204-133127-711.png"] 占位），不同构建不同名，不做同名覆盖。
+// 版本号由构建脚本注入（checkin-web-20261206-155654-998 占位 = 构建时间戳精确到毫秒，每次构建必不同）；
+// 图标文件名由构建注入版本号（["./workbench/icon.20261206-155654-998.svg","./workbench/icon-192.20261206-155654-998.png","./workbench/icon-512.20261206-155654-998.png","./workbench/maskable-512.20261206-155654-998.png"] 占位），不同构建不同名，不做同名覆盖。
 // 旧缓存于 activate 阶段自动清理（按当前缓存名动态比对，不写死旧名）+ clients.claim 立即接管。
 // 更新策略（2026-11-04 改为全自动）：新 SW 装好缓存后立即 skipWaiting 激活 + claim 接管，
 // activate 清完旧缓存后广播 SW_UPDATED；页面侧据此弹「点击立即生效」（reload 属用户主动，
@@ -19,29 +19,31 @@
 // 旧缓存永不清理，表现为「部署了新版本 PWA 却永远不更新」。
 //
 // 批次 139（独立工作台并入本 SW 预缓存）：浏览器同 scope 只允许一个 SW，
-// task 工作台与自动化独立工作台同源 → 共用本根 SW（v3.16 起四台壳分布在
+// task 工作台与自动化独立工作台同源 → 共用本根 SW（v3.16 起各台壳分布在
 // 各自目录，SW 仍在根 scope），
 // 但两套壳与图标各自独立预缓存；缓存版本号 = checkin-web-<主版本>-auto-<auto版本>，
-// auto 分量（auto-20261204-133131-753 占位 + ["./auto/auto-icon.20261204-133131-753.svg","./auto/auto-icon-192.20261204-133131-753.png","./auto/auto-icon-512.20261204-133131-753.png","./auto/auto-maskable-512.20261204-133131-753.png"] 图标清单）由 vite.auto.config.js
+// auto 分量（auto-20261206-155658-348 占位 + ["./auto/auto-icon.20261206-155658-348.svg","./auto/auto-icon-192.20261206-155658-348.png","./auto/auto-icon-512.20261206-155658-348.png","./auto/auto-maskable-512.20261206-155658-348.png"] 图标清单）由 vite.auto.config.js
 // 独立注入 —— 两套版本号各自随构建必变，互不覆盖。auto.html 导航兜底回 auto 壳（绝不
 // 回退成主应用壳）。auto.html 页面侧注入的注册脚本负责注册与「已更新」提示。
-const CACHE = 'checkin-web-20261204-133127-711' + '-auto-' + 'auto-20261204-133131-753' + '-perf-' + 'perf-20261204-133134-925' + '-marknote-' + '20261204-133140-899'
+const CACHE = 'checkin-web-20261206-155654-998' + '-auto-' + 'auto-20261206-155658-348' + '-perf-' + 'perf-20261206-155701-036' + '-marknote-' + '20261206-155705-724' + '-focus-' + '20261206-155707-588'
 // 构建期注入：版本化图标文件名数组（JSON），随构建变化 → 每次发版预缓存的都是新文件
-const ICON_FILES = ["./workbench/icon.20261204-133127-711.svg","./workbench/icon-192.20261204-133127-711.png","./workbench/icon-512.20261204-133127-711.png","./workbench/maskable-512.20261204-133127-711.png"]
+const ICON_FILES = ["./workbench/icon.20261206-155654-998.svg","./workbench/icon-192.20261206-155654-998.png","./workbench/icon-512.20261206-155654-998.png","./workbench/maskable-512.20261206-155654-998.png"]
 // 独立工作台 auto.html 的版本化图标（vite.auto.config.js 注入）
-const AUTO_ICON_FILES = ["./auto/auto-icon.20261204-133131-753.svg","./auto/auto-icon-192.20261204-133131-753.png","./auto/auto-icon-512.20261204-133131-753.png","./auto/auto-maskable-512.20261204-133131-753.png"]
+const AUTO_ICON_FILES = ["./auto/auto-icon.20261206-155658-348.svg","./auto/auto-icon-192.20261206-155658-348.png","./auto/auto-icon-512.20261206-155658-348.png","./auto/auto-maskable-512.20261206-155658-348.png"]
 // 独立工作台 perf.html 的版本化图标（vite.perf.config.js 注入）
-const PERF_ICON_FILES = ["./perf/perf-icon.20261204-133134-925.svg","./perf/perf-icon-192.20261204-133134-925.png","./perf/perf-icon-512.20261204-133134-925.png","./perf/perf-maskable-512.20261204-133134-925.png"]
+const PERF_ICON_FILES = ["./perf/perf-icon.20261206-155701-036.svg","./perf/perf-icon-192.20261206-155701-036.png","./perf/perf-icon-512.20261206-155701-036.png","./perf/perf-maskable-512.20261206-155701-036.png"]
 // 独立工作台 marknote.html 的版本化图标（vite.marknote.config.js 注入）
-const MARKNOTE_ICON_FILES = ["./marknote/marknote-notes-192.20261204-133140-899.png","./marknote/marknote-notes-512.20261204-133140-899.png","./marknote/marknote-notes-maskable-512.20261204-133140-899.png","./marknote/marknote-notes.20261204-133140-899.svg"]
+const MARKNOTE_ICON_FILES = ["./marknote/marknote-notes-192.20261206-155705-724.png","./marknote/marknote-notes-512.20261206-155705-724.png","./marknote/marknote-notes-maskable-512.20261206-155705-724.png","./marknote/marknote-notes.20261206-155705-724.svg"]
+// 独立工作台 focus.html 的版本化图标（vite.focus.config.js 注入）
+const FOCUS_ICON_FILES = ["./focus/focus-icon.20261206-155707-588.png","./focus/focus-icon-192.20261206-155707-588.png","./focus/focus-icon-512.20261206-155707-588.png","./focus/focus-maskable-512.20261206-155707-588.png","./focus/focus-icon.20261206-155707-588.svg"]
 // v3.16：manifest 与版本化图标已下沉到各自应用目录；v3.16.1 起根目录不再有应用壳 index.html，
-// 四台应用壳只在 dist/<app>/index.html。预缓存路径相对根 SW：
+// 五台应用壳只在 dist/<app>/index.html。预缓存路径相对根 SW：
 // 壳走 ./<app>/index.html，manifest 走 ./<app>/<name>-manifest.webmanifest，
-// 图标清单由四台构建各自注入带目录前缀的路径（见 vite.*.config.js）。
+// 图标清单由各台构建各自注入带目录前缀的路径（见 vite.*.config.js）。
 // v3.16.2：根路径新增纯静态应用导航页（pwa/portal.html → dist/index.html，仅跳板不属于
-// 任何 PWA scope），一并预缓存——离线打开 / 也能看到四台入口而非白屏兜底。
-const CORE_ASSETS = ['./index.html', './workbench/index.html', './auto/index.html', './perf/index.html', './marknote/index.html', './workbench/manifest.webmanifest', './workbench/manifest-pc.webmanifest', './auto/auto-manifest.webmanifest', './perf/perf-manifest.webmanifest', './marknote/marknote-manifest.webmanifest']
-const ASSETS = CORE_ASSETS.concat(ICON_FILES, AUTO_ICON_FILES, PERF_ICON_FILES, MARKNOTE_ICON_FILES)
+// 任何 PWA scope），一并预缓存——离线打开 / 也能看到五台入口而非白屏兜底。
+const CORE_ASSETS = ['./index.html', './workbench/index.html', './auto/index.html', './perf/index.html', './marknote/index.html', './focus/index.html', './workbench/manifest.webmanifest', './workbench/manifest-pc.webmanifest', './auto/auto-manifest.webmanifest', './perf/perf-manifest.webmanifest', './marknote/marknote-manifest.webmanifest', './focus/focus-manifest.webmanifest', './focus/focus-manifest-en.webmanifest']
+const ASSETS = CORE_ASSETS.concat(ICON_FILES, AUTO_ICON_FILES, PERF_ICON_FILES, MARKNOTE_ICON_FILES, FOCUS_ICON_FILES)
 
 self.addEventListener('install', (e) => {
   e.waitUntil((async () => {
@@ -50,7 +52,7 @@ self.addEventListener('install', (e) => {
     // 预缓存同样 no-cache：HTTP/CDN 缓存的旧 HTML 不许进新版本缓存（否则离线兜底的是旧壳）。
     await cache.addAll(CORE_ASSETS.map((u) => new Request(u, { cache: 'no-cache' })))
     // 图标逐个缓存：单个失败（404/MIME）不再致命，避免 addAll 原子失败导致整个 SW 永不激活 → 离线直接白屏。
-    await Promise.allSettled(ICON_FILES.concat(AUTO_ICON_FILES, PERF_ICON_FILES, MARKNOTE_ICON_FILES).map((f) => cache.add(f)))
+    await Promise.allSettled(ICON_FILES.concat(AUTO_ICON_FILES, PERF_ICON_FILES, MARKNOTE_ICON_FILES, FOCUS_ICON_FILES).map((f) => cache.add(f)))
     // 新版本缓存就绪 → 立即跳过 waiting 激活（自动更新）；activate 清旧缓存后广播 SW_UPDATED。
     await self.skipWaiting()
   })())
@@ -108,8 +110,8 @@ self.addEventListener('activate', (e) => {
 
 // 导航兜底：优先缓存里的壳，都没有时给一段最小可渲染 HTML，
 // 保证「任何情况下不白屏」的最终防线（正常路径永远到不了这里）。
-// 批次 139/140/145：auto.html / perf.html / marknote.html 的导航兜底各自回独立壳，
-// 绝不互相回退、也不回退成主应用壳（四套应用彻底独立）。
+// 批次 139/140/145 + Focus：auto / perf / marknote / focus 的导航兜底各自回独立壳，
+// 绝不互相回退、也不回退成主应用壳（各套应用彻底独立）。
 async function shellFallback(req) {
   const cache = await caches.open(CACHE)
   // 目录 URL（/auto/、/perf/ 等）与显式 index.html 都归位到各自壳。
@@ -140,8 +142,16 @@ async function shellFallback(req) {
         { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
       )
   }
+  const wantsFocus = /^\/focus\/(?:index\.html)?$/.test(pagePath)
+  if (wantsFocus) {
+    return (await cache.match('./focus/index.html'))
+      || new Response(
+        '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Focus · 四象限任务台</title><p style="font-family:system-ui;padding:2rem">正在同步资源，请联网后刷新重试。</p>',
+        { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+      )
+  }
   // v3.16.2：根路径导航（/ 或 /index.html）兜底到应用导航页，绝不回退成任何应用壳。
-  // 注意判定放在四台目录判断之后：/<app>/index.html 已在上面各自拦截，不会走到这里。
+  // 注意判定放在各台目录判断之后：/<app>/index.html 已在上面各自拦截，不会走到这里。
   const wantsPortal = pagePath === '/' || pagePath === '/index.html'
   if (wantsPortal) {
     return (await cache.match('./index.html'))

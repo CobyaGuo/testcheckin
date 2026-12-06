@@ -1,4 +1,4 @@
-// shared/backend/syncPolicy.js — auto/perf 行级同步的表、键与 KV 白名单
+// shared/backend/syncPolicy.js — auto/perf/focus 行级同步的表、键与 KV 白名单
 // 浏览器与 Node server 共用；纯函数，零平台 API。
 // 真源：docs/auto-perf-realtime-sync-design.md §5.2 / §7.1。新增键必须先改设计。
 
@@ -6,7 +6,7 @@ export const SYNC_SCHEMA_VER = 1
 export const MAX_BATCH_OPS = 500
 export const KEEP_DAYS = 7
 export const KEEP_CHANGES = 100000
-export const SYNC_APPS = Object.freeze(['auto', 'perf'])
+export const SYNC_APPS = Object.freeze(['auto', 'perf', 'focus'])
 
 const UPSERT = 'upsert'
 const APPEND = 'append-only'
@@ -38,6 +38,11 @@ export const SYNC_TABLES = Object.freeze({
     perf_record: { keys: ['uid'], mode: UPSERT },
     perf_point: { keys: ['uid', 'api', 'metric'], mode: UPSERT },
     perf_kv: { keys: ['k'], mode: UPSERT, kv: true }
+  }),
+  // Focus 独立台：整份产品状态以单行 after-image 同步（focus_state 唯一业务表），
+  // 语义与 auto/perf 的 upsert 完全一致：keys/opId/schemaVer + 完整行，server 事务写穿。
+  focus: Object.freeze({
+    focus_state: { keys: ['k'], mode: UPSERT }
   })
 })
 
@@ -74,7 +79,7 @@ function containsBlobMarker(v) {
 }
 
 export function isSyncApp(app) {
-  return app === 'auto' || app === 'perf'
+  return app === 'auto' || app === 'perf' || app === 'focus'
 }
 
 export function tableSpec(app, table) {

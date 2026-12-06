@@ -44,7 +44,7 @@ const SQLITE_MAGIC = 'SQLite format 3\0'
 // 测试可缩短心跳以快速验证「存活 SSE 的账号过期回收」；生产固定 15s。
 const HEARTBEAT_MS = Math.max(1000, Number(process.env.CHECKIN_SSE_HEARTBEAT_MS) || 15000)
 
-const APPS = Object.freeze({ auto: 'auto.db', perf: 'perf.db' })
+const APPS = Object.freeze({ auto: 'auto.db', perf: 'perf.db', focus: 'focus.db' })
 const NO_AUTH = process.env.CHECKIN_NO_AUTH === '1'
 let AUTH
 try {
@@ -413,7 +413,8 @@ function handleSse(req, res, url, user) {
 }
 
 function healthLite() {
-  return { ok: true, service: 'checkin-node-data-layer', schemaVer: SYNC_SCHEMA_VER }
+  // 仅暴露布尔状态：内置 admin 是否仍为默认密码（登录页据此显示「管理员登录」），不含密码本体。
+  return { ok: true, service: 'checkin-node-data-layer', schemaVer: SYNC_SCHEMA_VER, adminDefaultPassword: AUTH.hasDefaultAdmin() }
 }
 
 async function healthInfo(scope = 'full') {
@@ -444,7 +445,8 @@ async function healthInfo(scope = 'full') {
   const info = {
     ok: true, service: 'checkin-node-data-layer', mode: 'nodejs', engine: 'node:sqlite',
     sseClients: sseClients.size, auditSeq,
-    schemaVer: SYNC_SCHEMA_VER, apps: apps, at: nowIso()
+    schemaVer: SYNC_SCHEMA_VER, apps: apps, at: nowIso(),
+    adminDefaultPassword: AUTH.hasDefaultAdmin()
   }
   if (scope === 'full') {
     info.host = HOST
@@ -775,6 +777,15 @@ function serveStatic(req, res, url) {
 
 async function handleAuthApi(req, res, url, parts, user, token) {
   const action = parts[2] || ''
+  // 一次性引导：仅当内置 admin 仍为默认密码时直接签会话；改密后永久关闭。
+  if (action === 'admin-login' && req.method === 'POST') {
+    const r = AUTH.adminDefaultLogin()
+    if (!r.ok) return sendJson(res, r.status, { ok: false, error: r.code, message: r.message })
+    const maxAge = 43200
+    res.setHeader('Set-Cookie', 'ckbk_session=' + r.token + cookieAttrs(req) + '; Max-Age=' + maxAge)
+    logAudit({ type: 'admin-login', user: r.user.name, role: r.user.role, apps: r.user.apps })
+    return sendJson(res, 200, { ok: true, token: r.token, user: r.user, expiresAt: r.expiresAt })
+  }
   if (action === 'login' && req.method === 'POST') {
     const body = await readBody(req, true, MAX_BODY_SMALL)
     const name = body.name || body.user || body.username || ''
@@ -870,7 +881,7 @@ async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').filter(Boolean)
   const group = parts[1] || ''
   const token = tokenFrom(req)
-  const isLogin = group === 'auth' && parts[2] === 'login' && req.method === 'POST'
+  const isLogin = group === 'auth' && req.method === 'POST' && (parts[2] === 'login' || parts[2] === 'admin-login')
   const isHealthLite = group === 'health' && parts.length === 2 && req.method === 'GET'
   let user = NO_AUTH ? AUTH.activeUser('noauth') : (token ? AUTH.resolve(token) : null)
 

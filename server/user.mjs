@@ -1,6 +1,8 @@
-// dist/server/user.mjs — users.json 离线 bootstrap / 运维兜底 CLI
+// dist/server/user.mjs — users.json 离线运维 CLI（禁止创建/提升管理员）
 //
-// 双写者约束（设计 rev4-⑮）：server 运行期用户管理一律走 UI/API；本 CLI 仅供离线 bootstrap。
+// 双写者约束（设计 rev4-⑮）：server 运行期用户管理一律走 UI/API；本 CLI 仅供离线运维。
+// 管理员红线：内置 admin 由 server 空库首次启动自动创建，本 CLI 不得新增 L3 或把账号提升为 L3；
+// 首次改密与日常授权一律走登录页「用户权限管理」。
 // 启动先探测 GET /api/health 精简版：可达则拒绝写操作（--list 只读放行，但标注文件态）。
 
 import fsp from 'node:fs/promises'
@@ -15,15 +17,17 @@ const USAGE = `用法：node user.mjs <命令> [参数]
 
 命令：
   --list                     列出用户（文件态；server 运行中以 API 为准）
-  --add <name>               新增用户，需配 --role / --apps / --passwd
+  --add <name>               新增普通用户（L1/L2），需配 --role / --apps / --passwd
   --del <name>               删除用户
-  --role <L1|L2|L3>          角色（--add 必填；配合 --name 可改角色）
-  --apps <auto,perf>         应用访问（--add 必填）
+  --role <L1|L2>             角色（禁止 L3：管理员只能由内置 admin 在界面授权）
+  --apps <auto,perf,focus>   应用访问（--add 必填，可只给 focus）
   --passwd <password>        密码（--add 必填，至少 8 位）
   --data-dir <path>          覆盖 users.json 所在数据目录
 
 示例：
-  node user.mjs --add admin01 --role L3 --apps auto,perf --passwd 'StrongPass1'
+  node user.mjs --add editor01 --role L2 --apps auto,focus --passwd 'EditorPass1'
+
+管理员：系统自带 admin（默认密码 admin123）；登录页「管理员登录」→ 修改密码 → 用户权限管理。
 `
 
 function arg(name) {
@@ -72,6 +76,11 @@ async function saveUsers(users) {
 
 function fail(reason) { console.error('失败：' + reason); process.exit(1) }
 
+// 禁止命令行创建/提升管理员：内置 admin + 界面授权是唯一路径。
+function denyCliAdmin(role) {
+  if (role === 'L3') fail('禁止用命令添加或提升管理员（L3）；系统自带 admin，请登录后在用户权限管理中操作')
+}
+
 if (has('list')) {
   const users = await loadUsers()
   console.log(JSON.stringify(users.map((u) => ({ name: u.name, role: u.role, apps: u.apps, createdAt: u.createdAt })), null, 2))
@@ -91,7 +100,8 @@ if (has('add')) {
   const passwd = arg('passwd')
   if (!validateUserName(name)) fail('账号需匹配 ^[a-z0-9_-]{3,32}$')
   if (!validateRole(role)) fail('角色必须为 L1/L2/L3')
-  if (!validateApps(apps)) fail('apps 必须为非空子集（auto,perf）')
+  denyCliAdmin(role)
+  if (!validateApps(apps)) fail('apps 必须为非空子集（auto,perf,focus）')
   if (!validatePassword(passwd)) fail('密码至少 8 位')
   const check = checkUserMutation(users, actor, 'add', name, { role, apps, password: passwd })
   if (!check.ok) fail(check.reason)
@@ -115,7 +125,7 @@ if (has('del')) {
 const name = arg('name')
 if (name && (has('role') || has('apps') || has('passwd'))) {
   const patch = {}
-  if (has('role')) patch.role = arg('role')
+  if (has('role')) { patch.role = arg('role'); denyCliAdmin(patch.role) }
   if (has('apps')) patch.apps = arg('apps').split(',').map((s) => s.trim()).filter(Boolean)
   if (has('passwd')) patch.password = arg('passwd')
   const check = checkUserMutation(users, actor, 'edit', name, patch)

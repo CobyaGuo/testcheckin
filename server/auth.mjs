@@ -1,4 +1,4 @@
-// server/auth.mjs — auto/perf server 账号壳：scrypt 用户、实时身份会话、用户管理、SSE ticket
+// server/auth.mjs — auto/perf/focus server 账号壳：scrypt 用户、实时身份会话、用户管理、SSE ticket
 //
 // 真源：docs/auto-perf-auth-design.md rev5 §4 / §4.1 / §4.2
 // 红线：
@@ -12,7 +12,11 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 
 export const ROLES = Object.freeze(['L1', 'L2', 'L3'])
-export const APPS = Object.freeze(['auto', 'perf'])
+export const APPS = Object.freeze(['auto', 'perf', 'focus'])
+// 内置管理员：空库首次启动自动创建，默认密码只用于一次性引导；改密后「管理员登录」自动失效。
+// 命令不允许创建/提升 L3（见 scripts/server-user.mjs、scripts/bootstrap-admin.mjs）。
+export const DEFAULT_ADMIN_NAME = 'admin'
+export const DEFAULT_ADMIN_PASSWORD = 'admin123'
 
 // 与 shared/backend/capabilities.js 的能力口径一致（server 独立一份，避免浏览器模块反向依赖）。
 const ROLE_CAPS = Object.freeze({
@@ -99,12 +103,19 @@ export function checkUserMutation(users, actor, action, targetName, patch = {}) 
   const actorName = actor && typeof actor === 'object' ? actor.name : actor
   const target = list.find((u) => u.name === targetName)
   if (action !== 'add' && !target) return { ok: false, status: 404, code: 'user-not-found', reason: '用户不存在' }
+  // 内置 admin 不可删除、不可降级：系统必须始终保留一个可用的引导入口。
+  if (target && target.builtin) {
+    if (action === 'del') return { ok: false, status: 400, code: 'builtin-admin', reason: '内置管理员账号不可删除' }
+    if (action === 'edit' && patch.role !== undefined && patch.role !== 'L3') {
+      return { ok: false, status: 400, code: 'builtin-admin', reason: '内置管理员账号不可降级' }
+    }
+  }
 
   if (action === 'add') {
     if (!validateUserName(targetName)) return { ok: false, status: 400, code: 'bad-user', reason: '账号需匹配 ^[a-z0-9_-]{3,32}$' }
     if (list.some((u) => u.name === targetName)) return { ok: false, status: 409, code: 'user-exists', reason: '账号已存在' }
     if (!validateRole(patch.role)) return { ok: false, status: 400, code: 'bad-role', reason: '角色必须为 L1/L2/L3' }
-    if (!validateApps(patch.apps)) return { ok: false, status: 400, code: 'bad-apps', reason: 'apps 必须为非空的子集（auto/perf）' }
+    if (!validateApps(patch.apps)) return { ok: false, status: 400, code: 'bad-apps', reason: 'apps 必须为非空的子集（auto/perf/focus）' }
     if (!validatePassword(patch.password)) return { ok: false, status: 400, code: 'bad-password', reason: '密码需 8–128 位' }
     const next = list.concat([{ name: targetName, role: patch.role, apps: [...patch.apps] }])
     if (!next.some((u) => u.role === 'L3')) return { ok: false, status: 400, code: 'last-admin', reason: '系统内必须至少保留一个 L3 账号' }
@@ -122,13 +133,16 @@ export function checkUserMutation(users, actor, action, targetName, patch = {}) 
     const nextRole = patch.role === undefined ? target.role : patch.role
     const nextApps = patch.apps === undefined ? [...target.apps] : patch.apps
     if (!validateRole(nextRole)) return { ok: false, status: 400, code: 'bad-role', reason: '角色必须为 L1/L2/L3' }
-    if (!validateApps(nextApps)) return { ok: false, status: 400, code: 'bad-apps', reason: 'apps 必须为非空的子集（auto/perf）' }
+    if (!validateApps(nextApps)) return { ok: false, status: 400, code: 'bad-apps', reason: 'apps 必须为非空的子集（auto/perf/focus）' }
     if (patch.password !== undefined && !validatePassword(patch.password)) {
       return { ok: false, status: 400, code: 'bad-password', reason: '密码需 8–128 位' }
     }
     if (actorName && actorName === targetName) {
       if (nextRole !== 'L3') return { ok: false, status: 400, code: 'self-denied', reason: '不能降级自己' }
-      if (!nextApps.includes('auto') || !nextApps.includes('perf')) {
+      // 只禁止「缩减」现有应用：存量 L3（auto+perf）必须能给自己补上 focus，
+      // 否则新增应用后唯一管理员永远无法 self-service 授权自己。
+      const currentApps = Array.isArray(target.apps) ? target.apps : []
+      if (currentApps.some((a) => !nextApps.includes(a))) {
         return { ok: false, status: 400, code: 'self-denied', reason: '不能缩减自己的应用访问权' }
       }
     }
@@ -152,6 +166,14 @@ export async function createAuth({ dataDir, config = null, noAuth = false } = {}
 
   let users = []
   let noAuthUser = null
+
+  async function saveUsers() {
+    if (noAuth) return
+    const tmp = userFile + '.tmp-' + process.pid
+    await fsp.writeFile(tmp, JSON.stringify({ users }, null, 2) + '\n', { mode: 0o600 })
+    await fsp.rename(tmp, userFile)
+  }
+
   if (noAuth) {
     noAuthUser = { name: 'noauth', role: 'L3', apps: [...APPS], createdAt: nowIso(), salt: '', hash: '' }
     users = [noAuthUser]
@@ -163,20 +185,23 @@ export async function createAuth({ dataDir, config = null, noAuth = false } = {}
       if (e && e.code !== 'ENOENT') throw e
       users = []
     }
-    if (!users.length) {
-      throw new Error('users.json 不存在或没有任何用户：请先用 `node scripts/server-user.mjs --add admin01 --role L3 --apps auto,perf --passwd <密码>` 创建首个 L3 管理员（不允许 API 自助注册）')
+    if (!users.some((u) => u && u.name === DEFAULT_ADMIN_NAME)) {
+      // 内置 admin 永远存在：空库首次启动或存量库缺少 admin 时补建，默认密码强制一次性改密。
+      // 不再依赖命令行建管理员；已有 admin 账号不会被覆盖（含已改密的存量账号）。
+      const { salt, hash } = hashPassword(DEFAULT_ADMIN_PASSWORD)
+      users.push({
+        name: DEFAULT_ADMIN_NAME, role: 'L3', apps: [...APPS], salt, hash,
+        createdAt: nowIso(), builtin: true, defaultPassword: true
+      })
+      await saveUsers()
     }
   }
 
-  async function saveUsers() {
-    if (noAuth) return
-    const tmp = userFile + '.tmp-' + process.pid
-    await fsp.writeFile(tmp, JSON.stringify({ users }, null, 2) + '\n', { mode: 0o600 })
-    await fsp.rename(tmp, userFile)
-  }
-
   function publicUser(u) {
-    return u && { name: u.name, role: u.role, apps: [...(u.apps || [])], createdAt: u.createdAt }
+    return u && {
+      name: u.name, role: u.role, apps: [...(u.apps || [])], createdAt: u.createdAt,
+      defaultPassword: !!u.defaultPassword
+    }
   }
 
   function findUser(name) { return users.find((u) => u.name === name) || null }
@@ -244,6 +269,16 @@ export async function createAuth({ dataDir, config = null, noAuth = false } = {}
     return false
   }
 
+  function issueSession(u, remember = false) {
+    const token = crypto.randomBytes(32).toString('hex')
+    const expiresAt = now() + (remember ? SESSION_MS : SESSION_MS_TEMP)
+    sessions.set(token, {
+      userName: u.name, issuedAt: now(),
+      expiresAt, absExpiresAt: now() + SESSION_ABS_MS, sliding: remember
+    })
+    return { ok: true, token, user: publicUser(u), expiresAt }
+  }
+
   function login(name, password, opts = {}) {
     if (noAuth) return { ok: true, token: 'noauth', user: publicUser(noAuthUser) }
     const ip = String(opts.ip || 'unknown')
@@ -262,14 +297,23 @@ export async function createAuth({ dataDir, config = null, noAuth = false } = {}
     }
     loginFails.delete(pairKey(ip, u.name))
     loginFails.delete(acctKey(u.name))
-    const token = crypto.randomBytes(32).toString('hex')
-    const remember = !!opts.remember
-    const expiresAt = now() + (remember ? SESSION_MS : SESSION_MS_TEMP)
-    sessions.set(token, {
-      userName: u.name, issuedAt: now(),
-      expiresAt, absExpiresAt: now() + SESSION_ABS_MS, sliding: remember
-    })
-    return { ok: true, token, user: publicUser(u), expiresAt }
+    return issueSession(u, !!opts.remember)
+  }
+
+  function isDefaultAdmin(u) {
+    return !!u && u.name === DEFAULT_ADMIN_NAME && u.defaultPassword === true
+  }
+
+  function hasDefaultAdmin() {
+    return isDefaultAdmin(findUser(DEFAULT_ADMIN_NAME))
+  }
+
+  /** 登录页「管理员登录」：仅内置 admin 仍为默认密码时放行，改密后立即失效。 */
+  function adminDefaultLogin() {
+    if (noAuth) return { ok: false, status: 403, code: 'admin-password-changed', message: '内置管理员已改密' }
+    const u = findUser(DEFAULT_ADMIN_NAME)
+    if (!isDefaultAdmin(u)) return { ok: false, status: 403, code: 'admin-password-changed', message: '内置管理员已改密，请使用账号登录' }
+    return issueSession(u, false)
   }
 
   function logout(token) {
@@ -288,6 +332,7 @@ export async function createAuth({ dataDir, config = null, noAuth = false } = {}
     u.salt = salt
     u.hash = hash
     u.passwordChangedAt = now()
+    u.defaultPassword = false // 改密即撤销「管理员登录」一次性入口
     return saveUsers().then(() => {
       dropSessions(u.name) // 改密后包括自己在内的旧会话全部失效，重新登录
       return { ok: true }
@@ -331,6 +376,7 @@ export async function createAuth({ dataDir, config = null, noAuth = false } = {}
       u.salt = salt
       u.hash = hash
       u.passwordChangedAt = now()
+      u.defaultPassword = false // 用户管理里重置 admin 密码同样关闭「管理员登录」
       dropSessions(u.name)
     }
     return saveUsers().then(() => ({ ok: true, user: publicUser(u) }))
@@ -347,7 +393,8 @@ export async function createAuth({ dataDir, config = null, noAuth = false } = {}
   return {
     noAuth, userFile, isNoAuth: () => noAuth,
     resolve, activeUser: (name) => publicUser(findUser(String(name || ''))),
-    login, logout, changePassword, issueTicket, consumeTicket,
+    login, adminDefaultLogin, hasDefaultAdmin, isDefaultAdmin: (u) => isDefaultAdmin(u),
+    logout, changePassword, issueTicket, consumeTicket,
     listUsers, addUser, updateUser, deleteUser, dropSessions, reap,
     // 供 CLI / e2e 离线使用，不开放 HTTP
     _rawUsers: () => users

@@ -1,7 +1,7 @@
 <!doctype html>
 <!-- mn-portal -->
 <!-- 应用导航页（纯静态单文件，不参与 vite 构建，dirify 末步拷贝为 dist/index.html）。
-     四台 PWA 各自 scope 在 /<app>/ 目录内，本页在根路径、不属于任何 PWA，仅作跳板；
+     各台 PWA 各自 scope 在 /<app>/ 目录内，本页在根路径、不属于任何 PWA，仅作跳板；
      标记注释 `mn-portal` 是 dirify 幂等判据，勿删。 -->
 <html lang="zh-CN">
 <head>
@@ -54,6 +54,7 @@
       background: var(--accent); color: #fff;
     }
     .badge svg { width: 24px; height: 24px; fill: currentColor; }
+    .badge img { width: 100%; height: 100%; border-radius: inherit; object-fit: cover; }
     .meta { min-width: 0; }
     .meta .name { font-size: 16px; font-weight: 600; }
     .meta .desc { color: var(--muted); font-size: 12px; margin-top: 4px; line-height: 1.5; }
@@ -98,7 +99,7 @@
 <body>
   <header>
     <h1>应用导航</h1>
-    <p>四个独立工作台，可分别安装为 PWA</p>
+    <p>五个独立工作台，可分别安装为 PWA</p>
   </header>
   <nav class="grid" aria-label="应用入口">
     <a class="card" href="./workbench/" style="--accent:#2563eb">
@@ -137,6 +138,15 @@
         <span class="desc">个人笔记本 · 笔记与知识库</span>
       </span>
     </a>
+    <a class="card" href="./focus/" style="--accent:#6e79e8">
+      <span class="badge" aria-hidden="true">
+        <img src="./focus/focus-icon.png" alt="" />
+      </span>
+      <span class="meta">
+        <span class="name">Focus</span>
+        <span class="desc">工作台，任务管理</span>
+      </span>
+    </a>
     <a class="card" id="card-users" href="./login/index.html?view=users" style="--accent:#b45309" hidden>
       <span class="badge" aria-hidden="true">
         <svg viewBox="0 0 24 24"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-4 0-7 2-7 5v1h14v-1c0-3-3-5-7-5zm7-9v2h2v2h-2v2h-2V9h-2V7h2V5h2z"/></svg>
@@ -163,28 +173,40 @@
   </button>
   <script>
     // 有登录会话时按实时身份过滤 auto/perf 卡片，并给 L3 显示用户管理入口。
+    // Focus 与 MarkNote 为本地数据产品，不参与账号应用过滤。
     // 无会话保持全显示（本机沙箱可用；进入 Node 模式的应用会自行踢登录）。
     (function () {
       var session = null
       try { session = JSON.parse(localStorage.getItem('checkin-auth-session') || 'null') } catch (e) {}
-      if (!session) return
-      fetch('./api/auth/whoami', { credentials: 'same-origin', cache: 'no-store' })
-        .then(function (r) { return r.ok ? r.json() : null })
-        .then(function (body) {
-          var user = body && body.user
-          if (!user) return
-          ;['auto', 'perf'].forEach(function (app) {
-            var card = document.querySelector('a.card[href="./' + app + '/"]')
-            if (card && (!user.apps || user.apps.indexOf(app) < 0)) card.hidden = true
+      if (session) {
+        fetch('./api/auth/whoami', { credentials: 'same-origin', cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.json() : null })
+          .then(function (body) {
+            var user = body && body.user
+            if (!user) return
+            // 内置 admin 仍是默认密码：只开放用户权限管理卡片，强制先改密。
+            if (user.defaultPassword && user.name === 'admin') {
+              document.querySelectorAll('nav.grid a.card').forEach(function (card) {
+                card.hidden = card.id !== 'card-users'
+              })
+              var setupCard = document.getElementById('card-users')
+              if (setupCard) setupCard.hidden = false
+              return
+            }
+            ;['auto', 'perf'].forEach(function (app) {
+              var card = document.querySelector('a.card[href="./' + app + '/"]')
+              if (card && (!user.apps || user.apps.indexOf(app) < 0)) card.hidden = true
+            })
+            if (user.role === 'L3') {
+              var usersCard = document.getElementById('card-users')
+              if (usersCard) usersCard.hidden = false
+            }
           })
-          if (user.role === 'L3') {
-            var usersCard = document.getElementById('card-users')
-            if (usersCard) usersCard.hidden = false
-          }
-        })
-        .catch(function () {})
+          .catch(function () {})
+      }
 
-      // 注册根 SW：导航页随之离线可用（SW 在根 scope，四台共用，重复注册会被浏览器去重）
+      // 注册根 SW：导航页随之离线可用（SW 在根 scope，各台共用，重复注册会被浏览器去重）。
+      // 与账号会话无关——未登录时也必须离线可导航，不能因 early return 丢掉注册。
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => { navigator.serviceWorker.register('./sw.js').catch(() => {}) })
       }
