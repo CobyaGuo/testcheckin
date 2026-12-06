@@ -13,6 +13,8 @@ import { bestClusterMatch, decodeVec, AUTO_ASSIGN_THRESHOLD } from './shared/ai/
 // rev7.5：server 旧库（rev7.3 之前恢复出来的备份）缺 ke_* 业务表 → ke op 写穿全部
 // 400 'table-not-allowed' 毒丸，知识库永不跨端同步。openDb 时按白名单幂等补建。
 import { ensureBusinessTables, ensureBusinessColumns } from './shared/backend/businessSchema.js'
+// Focus 旧库整份快照 → 行表：server 启动时一次性拆分，并把每行作为正常同步事件广播。
+import { focusRowOpsFromState, parseLegacyFocusState } from './shared/backend/focusRows.js'
 
 export class SyncRequestError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -58,6 +60,26 @@ function isConstraintConflict(e) {
   return /SQLITE_CONSTRAINT/.test(code) || /UNIQUE constraint failed|PRIMARY KEY constraint failed/.test(msg)
 }
 
+/**
+ * 旧版 focus_state 整份 JSON 快照一次性拆成四张行表。
+ * 拆出的每一行都走 applyBatch：有 appRev、有 sync_changes、有 SSE 广播，
+ * 新端按 rev 补包即可拿到，不需要 L3 整库恢复。新表已有数据时不回退覆盖。
+ */
+function migrateLegacyFocusSnapshot(db) {
+  const legacy = db.prepare("SELECT v FROM focus_state WHERE k='app_state'").get()
+  if (!legacy || typeof legacy.v !== 'string') return 0
+  const state = parseLegacyFocusState(legacy.v)
+  if (!state) return 0
+  const hasRows = ['focus_task', 'focus_inbox', 'focus_file', 'focus_kv']
+    .some((table) => !!db.prepare('SELECT 1 AS hit FROM ' + q(table) + ' LIMIT 1').get())
+  if (hasRows) return 0
+  const ops = focusRowOpsFromState(state).map((op, i) => ({ ...op, opId: 'focus-migrate-' + Date.now() + '-' + i }))
+  if (!ops.length) return 0
+  const result = applyBatch(db, 'focus', ops, 'server-migration', SYNC_SCHEMA_VER, { canOp: () => false })
+  db.prepare("DELETE FROM focus_state WHERE k='app_state'").run()
+  return result.applied
+}
+
 export function initSyncSchema(db, app) {
   db.exec(SYNC_SCHEMA)
   // rev7.5：业务表补建（ke_* 等）必须早于任何 batch 校验——旧库缺表时
@@ -68,6 +90,7 @@ export function initSyncSchema(db, app) {
   // SQLite 报 "no column named X" → batch 500。幂等补列，口径与客户端迁移一致。
   ensureBusinessColumns(db, app)
   db.prepare('INSERT OR IGNORE INTO sync_state(app, appRev, minAppRev) VALUES(?, 0, 1)').run(app)
+  if (app === 'focus') migrateLegacyFocusSnapshot(db)
   return readSyncState(db, app)
 }
 
@@ -215,15 +238,22 @@ function autoAssignClusters(db, app, hashes, state, events, at) {
   }
 }
 
-function prune(db, app, state) {  const cutoff = new Date(Date.now() - KEEP_DAYS * 86400000).toISOString()
+/**
+ * 清理过期/超量的同步日志并推进 minAppRev；供主动 VACUUM 复用。
+ * 调用方负责事务（applyBatch 在事务内调用；维护入口自行 BEGIN/COMMIT）。
+ * 返回删除行数，便于维护入口审计「先清日志再压缩」的实际效果。
+ */
+export function prune(db, app, state) {
+  const cutoff = new Date(Date.now() - KEEP_DAYS * 86400000).toISOString()
   const row = db.prepare('SELECT MIN(appRev) AS oldest, COUNT(*) AS n FROM sync_changes WHERE app=? AND at>=?')
     .get(app, cutoff)
   const oldestByTime = Number(row && row.oldest) || (state.appRev + 1)
   const oldestByCount = Math.max(1, state.appRev - KEEP_CHANGES + 1)
   state.minAppRev = Math.max(oldestByTime, oldestByCount)
-  db.prepare('DELETE FROM sync_changes WHERE app=? AND appRev<?').run(app, state.minAppRev)
-  db.prepare('DELETE FROM sync_applied WHERE app=? AND appRev<?').run(app, state.minAppRev)
+  const changes = db.prepare('DELETE FROM sync_changes WHERE app=? AND appRev<?').run(app, state.minAppRev)
+  const applied = db.prepare('DELETE FROM sync_applied WHERE app=? AND appRev<?').run(app, state.minAppRev)
   writeSyncState(db, app, state)
+  return { deleted: Number(changes && changes.changes) + Number(applied && applied.changes), minAppRev: state.minAppRev }
 }
 
 /**

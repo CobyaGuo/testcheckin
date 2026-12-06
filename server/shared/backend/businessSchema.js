@@ -48,8 +48,12 @@ export const AUTO_CASE_ARCHIVE_DDL = `CREATE TABLE IF NOT EXISTS auto_case_archi
   PRIMARY KEY (scope, case_key)
 ) WITHOUT ROWID`
 
-/** Focus 唯一业务表：整份产品状态单行快照；客户端 focusDb.js 建表必须逐字一致。 */
+/** Focus 旧版整份状态快照表；仅用于兼容旧库与旧客户端，新代码不再写入。 */
 export const FOCUS_STATE_DDL = `CREATE TABLE IF NOT EXISTS focus_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)`
+export const FOCUS_TASK_DDL = `CREATE TABLE IF NOT EXISTS focus_task (id TEXT PRIMARY KEY, v TEXT NOT NULL)`
+export const FOCUS_INBOX_DDL = `CREATE TABLE IF NOT EXISTS focus_inbox (id TEXT PRIMARY KEY, v TEXT NOT NULL)`
+export const FOCUS_FILE_DDL = `CREATE TABLE IF NOT EXISTS focus_file (id TEXT PRIMARY KEY, v TEXT NOT NULL)`
+export const FOCUS_KV_DDL = `CREATE TABLE IF NOT EXISTS focus_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)`
 
 /** 按 app 组织的补建 DDL；键 = 表名，仅列「旧 server 库可能缺失」的表。 */
 export const ENSURE_TABLE_DDL = Object.freeze({
@@ -61,7 +65,13 @@ export const ENSURE_TABLE_DDL = Object.freeze({
   }),
   perf: Object.freeze({}),
   // focus.db 首次启动时没有任何业务表：这里建出同步白名单表，无需先做整库备份引导。
-  focus: Object.freeze({ focus_state: FOCUS_STATE_DDL })
+  focus: Object.freeze({
+    focus_task: FOCUS_TASK_DDL,
+    focus_inbox: FOCUS_INBOX_DDL,
+    focus_file: FOCUS_FILE_DDL,
+    focus_kv: FOCUS_KV_DDL,
+    focus_state: FOCUS_STATE_DDL
+  })
 })
 
 /**

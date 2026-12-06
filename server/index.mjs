@@ -14,11 +14,11 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { assertIdent, buildWhere, q } from './shared/backend/rowSql.js'
-import { SYNC_SCHEMA_VER, SYNC_TABLES, isSyncApp } from './shared/backend/syncPolicy.js'
+import { SYNC_SCHEMA_VER, SYNC_TABLES, isSyncApp, KEEP_DAYS } from './shared/backend/syncPolicy.js'
 import { createAuth, can, canAccess } from './auth.mjs'
 import { getPrefsStore } from './prefsStore.mjs'
 import {
-  SyncRequestError, applyBatch, initSyncSchema, markBackupRestored, queryChanges, readSyncState
+  SyncRequestError, applyBatch, initSyncSchema, markBackupRestored, queryChanges, readSyncState, prune
 } from './syncStore.js'
 import { loadServerConfig, publicConfig, writeServerConfig, diffRestart } from './config.mjs'
 
@@ -43,6 +43,9 @@ const MAX_RESTORE_BODY = 256 * 1024 * 1024
 const SQLITE_MAGIC = 'SQLite format 3\0'
 // 测试可缩短心跳以快速验证「存活 SSE 的账号过期回收」；生产固定 15s。
 const HEARTBEAT_MS = Math.max(1000, Number(process.env.CHECKIN_SSE_HEARTBEAT_MS) || 15000)
+// 定时维护间隔（小时）：0 = 关闭；默认 24h。仅对有可回收空间（过期日志或高空闲页）的库动手。
+const VACUUM_INTERVAL_HOURS = Math.max(0, Number(process.env.CHECKIN_VACUUM_INTERVAL_HOURS ?? 24))
+const VACUUM_FREE_RATIO = 0.1
 
 const APPS = Object.freeze({ auto: 'auto.db', perf: 'perf.db', focus: 'focus.db' })
 const NO_AUTH = process.env.CHECKIN_NO_AUTH === '1'
@@ -580,6 +583,75 @@ async function handleDataApi(req, res, url, parts, user = null) {
 }
 
 /**
+ * 主动维护：清过期同步日志 + WAL checkpoint + VACUUM，真正归还磁盘给 OS。
+ * 必须走每库 withDb 串行队列（与 batch / 备份恢复互斥）；VACUUM 在 WAL 模式下
+ * 要求没有其他连接持有读事务，checkpoint(TRUNCATE) 先把 WAL 并入主库并截断。
+ * 只读库大小用 stat（不导出整库字节），避免维护动作自身造成内存峰值。
+ */
+function vacuumApp(app, opts = {}) {
+  return withDb(app, (s) => {
+    const db = ensureDb(s)
+    const file = s.file || dbPath(app)
+    const sizeOf = () => fs.existsSync(file) ? fs.statSync(file).size : 0
+    const walOf = () => fs.existsSync(file + '-wal') ? fs.statSync(file + '-wal').size : 0
+    const before = sizeOf(), walBefore = walOf()
+    const pageCount = Number(db.prepare('PRAGMA page_count').get()?.page_count) || 0
+    const freelist = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count) || 0
+    const expired = Number(db.prepare('SELECT COUNT(*) AS n FROM sync_changes WHERE app=? AND at < ?').get(
+      app, new Date(Date.now() - KEEP_DAYS * 86400000).toISOString()
+    )?.n) || 0
+    // 定时维护跳过无收益的库（API 主动调用传 force 绕过）。
+    if (opts.scheduled && !expired && pageCount > 0 && freelist / pageCount < VACUUM_FREE_RATIO) {
+      return { app, skipped: true, before, after: before, pruned: 0, reason: 'nothing-to-reclaim', at: nowIso() }
+    }
+
+    let pruned = 0
+    if (opts.prune !== false) {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        pruned = prune(db, app, readSyncState(db, app)).deleted
+        db.exec('COMMIT')
+      } catch (e) {
+        try { db.exec('ROLLBACK') } catch (e2) {}
+        throw e
+      }
+    }
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch (e) {}
+    db.exec('VACUUM')
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch (e) {}
+
+    const integrity = String(db.prepare('PRAGMA integrity_check').get()?.integrity_check || '')
+    return {
+      app, before, after: sizeOf(), walBefore, walAfter: walOf(), pruned,
+      pageCount, freelist, integrity, at: nowIso()
+    }
+  })
+}
+
+/** 维护端点：按 app 列表（缺省为全部有权限的库）逐一压缩，结果逐库返回。 */
+async function handleMaintenanceApi(req, res, parts, user) {
+  const op = parts[2] || ''
+  if (op !== 'vacuum') return sendJson(res, 404, { ok: false, error: 'not found', path: '/api/maintenance/' + op })
+  if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+
+  const body = await readBody(req, true, MAX_BODY_SMALL)
+  const requested = Array.isArray(body.apps) ? body.apps : Object.keys(APPS)
+  const apps = []
+  for (const app of requested) {
+    if (!isSyncApp(app)) return sendJson(res, 400, { ok: false, error: 'invalid app', app })
+    if (!canAccess(user, app)) continue // 按 app 过滤，与 SSE / data 入口同口径
+    const denied = deny(res, user, app, 'config'); if (denied) return denied
+    if (!apps.includes(app)) apps.push(app)
+  }
+  if (!apps.length) return sendJson(res, 403, { ok: false, error: 'app-denied', code: 'app-denied' })
+
+  const results = []
+  for (const app of apps) results.push(await vacuumApp(app, { prune: body.prune !== false }))
+  logAudit({ type: 'db-vacuum', user: user && user.name, apps, results })
+  return sendJson(res, 200, { ok: true, results })
+}
+
+/**
  * 生成可被浏览器 wa-sqlite 直接打开的备份字节：
  * server 自身跑 WAL，直接发主库文件会让浏览器 VFS 因缺少 WAL/SHM 报 unable to open
  * database file。先 checkpoint，再复制到临时文件转为 DELETE journal 后发出。
@@ -912,6 +984,10 @@ async function handleApi(req, res, url) {
     const denied = deny(res, user, null, 'config'); if (denied) return denied
     return sendJson(res, 200, await healthInfo())  // eslint-disable-line no-await-in-loop -- 完整信息仅 L3
   }
+  if (group === 'maintenance') {
+    const denied = deny(res, user, null, 'config'); if (denied) return denied
+    return handleMaintenanceApi(req, res, parts, user)
+  }
   if (group === 'prefs') {
     const app = parts[2] || ''
     if (!isSyncApp(app)) return sendJson(res, 400, { ok: false, error: 'invalid app', app })
@@ -1064,6 +1140,20 @@ server.listen(PORT, HOST, () => {
   if (NO_AUTH) console.warn('[checkin-node-data] 警告：--no-auth 下所有请求被视为 L3 全权账号，禁止用于生产')
 })
 setInterval(() => { try { AUTH.reap() } catch (e) {} }, 60000).unref()
+
+if (VACUUM_INTERVAL_HOURS > 0) {
+  const timer = setInterval(() => {
+    for (const app of Object.keys(APPS)) {
+      vacuumApp(app, { scheduled: true }).then((r) => {
+        if (r.skipped || r.after >= r.before) return
+        console.log('[server] scheduled vacuum ' + app + ': ' + r.before + ' → ' + r.after +
+          ' bytes, pruned ' + r.pruned)
+        logAudit({ type: 'db-vacuum-scheduled', app, before: r.before, after: r.after, pruned: r.pruned })
+      }).catch((e) => console.warn('[server] scheduled vacuum failed ' + app + ': ' + (e && e.message || e)))
+    }
+  }, VACUUM_INTERVAL_HOURS * 3600 * 1000)
+  timer.unref()
+}
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {

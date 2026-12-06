@@ -15,9 +15,9 @@
   "theme_color": "#6366f1",
   "categories": ["developer", "productivity", "utilities"],
   "icons": [
-    { "src": "./auto-icon-192.20261206-195958-971.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "./auto-icon-512.20261206-195958-971.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "./auto-maskable-512.20261206-195958-971.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
-    { "src": "./auto-icon.20261206-195958-971.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+    { "src": "./auto-icon-192.20261206-234126-125.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./auto-icon-512.20261206-234126-125.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./auto-maskable-512.20261206-234126-125.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "./auto-icon.20261206-234126-125.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
   ]
 }

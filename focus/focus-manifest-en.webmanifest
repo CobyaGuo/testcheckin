@@ -1,5 +1,5 @@
 {
-  "name": "Focus · Quadrant Task Board",
+  "name": "Focus",
   "short_name": "Focus",
   "description": "Priority quadrants, kanban and progress notes, stored in a local focus.db.",
   "lang": "en",
@@ -11,9 +11,9 @@
   "theme_color": "#1e2120",
   "launch_handler": { "client_mode": "navigate-new" },
   "icons": [
-    { "src": "./focus-icon-192.20261206-200008-150.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "./focus-icon-512.20261206-200008-150.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "./focus-maskable-512.20261206-200008-150.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
-    { "src": "./focus-icon.20261206-200008-150.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+    { "src": "./focus-icon-192.20261206-234135-081.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./focus-icon-512.20261206-234135-081.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./focus-maskable-512.20261206-234135-081.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "./focus-icon.20261206-234135-081.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
   ]
 }

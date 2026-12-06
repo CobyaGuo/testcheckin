@@ -39,9 +39,14 @@ export const SYNC_TABLES = Object.freeze({
     perf_point: { keys: ['uid', 'api', 'metric'], mode: UPSERT },
     perf_kv: { keys: ['k'], mode: UPSERT, kv: true }
   }),
-  // Focus 独立台：整份产品状态以单行 after-image 同步（focus_state 唯一业务表），
-  // 语义与 auto/perf 的 upsert 完全一致：keys/opId/schemaVer + 完整行，server 事务写穿。
+  // Focus 独立台：任务 / 收件箱 / 文件 / 偏好各自成行，写穿只发变化的实体行。
+  // focus_state 仅为旧版本整份快照的兼容入口保留：新代码不再写它，server 启动时会
+  // 把它一次性拆进新表；保留白名单让尚未升级的客户端仍能把旧快照写穿上来。
   focus: Object.freeze({
+    focus_task: { keys: ['id'], mode: UPSERT },
+    focus_inbox: { keys: ['id'], mode: UPSERT },
+    focus_file: { keys: ['id'], mode: UPSERT },
+    focus_kv: { keys: ['k'], mode: UPSERT },
     focus_state: { keys: ['k'], mode: UPSERT }
   })
 })
