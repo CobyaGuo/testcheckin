@@ -19,6 +19,11 @@ _APP_ID_ROOT = r"Software\Classes\AppUserModelId"
 # SHCNE_ASSOCCHANGED / SHCNF_IDLIST：通知 Explorer 关联已变化，避免必须注销
 _SHCNE_ASSOCCHANGED = 0x08000000
 _SHCNF_IDLIST = 0x0000
+# SHCNF_FLUSH：让 SHChangeNotify 阻塞到关联变更被 Explorer 处理完再返回。
+# 不带它时通知是异步的：任务栏按钮在窗口 show 那一刻按 AppID 查图标，Explorer
+# 若还没处理完刚写的 IconUri，就把按钮固化成 pythonw 通用图标，关掉重开才命中
+# 缓存；缓存重建时又回退。同步刷新 + 窗口显示后补刷才能稳定拿到产品图标。
+_SHCNF_FLUSH = 0x1000
 
 
 def app_id_key_path(app_id):
@@ -50,17 +55,49 @@ def register_app_id(app_id, icon_path=None, display_name=None):
         return False
 
 
-def notify_shell_association_changed():
-    """通知 Explorer 刷新关联；失败静默，不影响启动流程。"""
+def notify_shell_association_changed(flush=False):
+    """通知 Explorer 刷新关联；失败静默，不影响启动流程。
+
+    flush=True 时带 SHCNF_FLUSH，阻塞到 Explorer 处理完再返回——窗口显示后
+    补刷图标必须用同步模式，否则任务栏按钮先于通知处理创建，仍会固化通用图标。
+    入口早期保持默认异步，避免拖慢启动。
+    """
     if os.name != "nt":
         return False
     try:
         import ctypes
+        flags = _SHCNF_IDLIST | (_SHCNF_FLUSH if flush else 0)
         ctypes.windll.shell32.SHChangeNotify(
-            _SHCNE_ASSOCCHANGED, _SHCNF_IDLIST, None, None)
+            _SHCNE_ASSOCCHANGED, flags, None, None)
         return True
     except Exception:
         return False
+
+
+def rebind_taskbar_icon(app_id, icon_path, display_name=None):
+    """窗口显示后补刷任务栏图标：同步重写注册表并通知 Explorer。
+
+    任务栏按钮在窗口 show 那一刻按 AppID 查图标；注册表 IconUri 虽已写好，但
+    早期 SHChangeNotify 是异步的，Explorer 可能尚未处理，按钮就固化成 pythonw
+    通用图标（关掉重开才命中缓存，缓存重建时又回退）。窗口显示后重写注册表并
+    用 SHCNF_FLUSH 同步通知，促使 Explorer 重新解析该 AppID 的图标。
+    窗口自身的 HICON 由调用方在事件循环下一轮重设 setWindowIcon 完成。
+    任何一步失败都静默，绝不影响程序运行。返回是否全部完成。
+    """
+    if os.name != "nt":
+        return False
+    ok = True
+    try:
+        if not register_app_id(app_id, icon_path, display_name):
+            ok = False
+    except Exception:
+        ok = False
+    try:
+        if not notify_shell_association_changed(flush=True):
+            ok = False
+    except Exception:
+        ok = False
+    return ok
 
 
 class _Guid(ctypes.Structure):

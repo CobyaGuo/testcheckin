@@ -25,6 +25,10 @@ from .dialogs import (
     BatchDialog, CommandPalette, HostDialog, HostEditDialog,
     NameDescDialog, RiskDialog, SshCommandDialog, SmartDialog, TagManagerDialog,
 )
+try:
+    from ..winapp import rebind_taskbar_icon as _winapp_rebind_icon
+except ImportError:                       # 顶层 sshmap 导入路径
+    from winapp import rebind_taskbar_icon as _winapp_rebind_icon
 
 def _safe_set_enabled(edit, enabled):
     """确认期间开关输入入口；桩对象/无控件时静默跳过，不影响高危结算。"""
@@ -3660,4 +3664,20 @@ def main():
     apply_theme(app, saved_theme, saved_scale)  # 唯一一次全局样式设置
     window = SSHMap()
     window.show()
+    # 任务栏图标首次加载不出/过一会回退通用图标的根因是 Explorer 异步处理
+    # AppID 通知，任务栏按钮在窗口 show 时先固化成 pythonw 图标。显示后下一轮
+    # 事件里重设窗口 HICON + 同步重写并通知 AppID 图标，稳定拿到产品图标。
+    def _late_rebind_taskbar_icon():
+        try:
+            window.setWindowIcon(make_app_icon())
+        except Exception:
+            pass
+        try:
+            _ico = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "assets", "sshmap.ico")
+            _winapp_rebind_icon("cobyg.desktools.sshmap.v1", _ico, "SSHMap")
+        except Exception:
+            pass
+
+    QTimer.singleShot(0, _late_rebind_taskbar_icon)
     sys.exit(app.exec())

@@ -11,6 +11,10 @@ from pathlib import Path
 
 from PySide6.QtCore import (QByteArray, QProcess, QProcessEnvironment,
                             QSize, Qt, QTimer)
+try:
+    from ..winapp import rebind_taskbar_icon as _winapp_rebind_icon
+except ImportError:                       # 顶层 commandmap 导入路径
+    from winapp import rebind_taskbar_icon as _winapp_rebind_icon
 from PySide6.QtGui import (QColor, QKeySequence, QShortcut)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
@@ -3529,4 +3533,20 @@ def main():
     apply_theme(app, saved_theme, saved_scale)   # 唯一一次全局样式设置
     window = CommandPanel()
     window.show()
+    # 任务栏图标在窗口 show 那一刻按 AppID 查 Explorer 缓存：早期通知异步，
+    # 首次启动可能还没处理完就固化成 pythonw 通用图标。显示后下一轮事件里
+    # 重设窗口 HICON + 同步重写并通知 AppID 图标，规避首次加载不出/缓存回退。
+    def _late_rebind_taskbar_icon():
+        try:
+            window.setWindowIcon(make_app_icon())
+        except Exception:
+            pass
+        try:
+            _ico = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "assets", "commandmap.ico")
+            _winapp_rebind_icon("cobyg.desktools.commandmap", _ico, "CommandMap")
+        except Exception:
+            pass
+
+    QTimer.singleShot(0, _late_rebind_taskbar_icon)
     sys.exit(app.exec())

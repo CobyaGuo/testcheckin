@@ -35,6 +35,10 @@ try:
 except ImportError:                       # lib.filemap 顶层导入路径
     from common.fields import read_json_file
 from . import icons
+try:
+    from ..winapp import rebind_taskbar_icon as _winapp_rebind_icon
+except ImportError:                       # lib.filemap 顶层导入路径
+    from winapp import rebind_taskbar_icon as _winapp_rebind_icon
 
 from . import config
 from . import tags
@@ -3558,6 +3562,21 @@ def main():
     win = MainWindow()
     win.show()
     _register_window_handle(int(win.winId()))
+    # 任务栏图标首次加载不出/过一会回退通用图标的根因是 Explorer 异步处理
+    # AppID 通知，任务栏按钮在窗口 show 时先固化成 pythonw 图标。显示后下一轮
+    # 事件里重设窗口 HICON + 同步重写并通知 AppID 图标，稳定拿到产品图标。
+    def _late_rebind_taskbar_icon():
+        try:
+            win.setWindowIcon(make_app_icon())
+        except Exception:
+            pass
+        try:
+            _ico = os.path.join(_ASSETS, "filemap.ico")
+            _winapp_rebind_icon("cobyg.desktools.filemap.v1", _ico, "FileMap")
+        except Exception:
+            pass
+
+    QTimer.singleShot(0, _late_rebind_taskbar_icon)
     sys.exit(app.exec())
 
 
