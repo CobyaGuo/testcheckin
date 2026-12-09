@@ -9,6 +9,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>应用导航 · C打卡工作台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5NiA5NiIgd2lkdGg9Ijk2IiBoZWlnaHQ9Ijk2Ij4KICA8cmVjdCB4PSIzIiB5PSIzIiB3aWR0aD0iOTAiIGhlaWdodD0iOTAiIHJ4PSIyMiIgZmlsbD0iIzBkMWIyNCIvPgogIDxyZWN0IHg9IjQuNSIgeT0iNC41IiB3aWR0aD0iODciIGhlaWdodD0iODciIHJ4PSIyMC41IiBmaWxsPSJub25lIiBzdHJva2U9IiMyMjQ1NGYiIHN0cm9rZS13aWR0aD0iMyIvPgogIDxyZWN0IHg9IjE5IiB5PSIxOSIgd2lkdGg9IjI1IiBoZWlnaHQ9IjI1IiByeD0iNyIgZmlsbD0iIzJmZDZhNiIvPgogIDxyZWN0IHg9IjUyIiB5PSIxOSIgd2lkdGg9IjI1IiBoZWlnaHQ9IjI1IiByeD0iNyIgZmlsbD0iIzFjNmI1ZSIvPgogIDxyZWN0IHg9IjE5IiB5PSI1MiIgd2lkdGg9IjI1IiBoZWlnaHQ9IjI1IiByeD0iNyIgZmlsbD0iIzFjNmI1ZSIvPgogIDxyZWN0IHg9IjUyIiB5PSI1MiIgd2lkdGg9IjI1IiBoZWlnaHQ9IjI1IiByeD0iNyIgZmlsbD0iIzJmZDZhNiIvPgogIDxwYXRoIGQ9Ik02MCA2MCBMNzIgNzIgTTYzIDcyIEg3MiBWNjMiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2VhZmZmOCIgc3Ryb2tlLXdpZHRoPSI0IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KPC9zdmc+Cg==" />
   <script>
     /* rev7.7：终端控制台皮肤为默认（避免首屏闪烁）；显式「退出终端皮肤」后持久化为 default。 */
     try { if (localStorage.getItem('portal-theme-mode') !== 'default') document.documentElement.dataset.mode = 'console' } catch (e) { document.documentElement.dataset.mode = 'console' }
@@ -102,7 +103,7 @@
     <p>五个独立工作台，可分别安装为 PWA</p>
   </header>
   <nav class="grid" aria-label="应用入口">
-    <a class="card" href="./workbench/" style="--accent:#2563eb">
+    <a class="card" href="./mobile/" style="--accent:#2563eb">
       <span class="badge" aria-hidden="true">
         <svg viewBox="0 0 24 24"><path d="M9 2h6a1 1 0 0 1 1 1v1h3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h3V3a1 1 0 0 1 1-1zm1 3h4V4h-4v1zM6 10v2h2v-2H6zm5 0v2h2v-2h-2zm5 0v2h2v-2h-2zM6 14v2h2v-2H6zm5 0v2h2v-2h-2zm5 0v2h2v-2h-2z"/></svg>
       </span>

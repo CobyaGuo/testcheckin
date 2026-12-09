@@ -806,10 +806,10 @@ function serveStatic(req, res, url) {
       if (!fs.existsSync(DIST_DIR)) return sendText(res, 404, 'dist/ 不存在：请先执行 npm run build')
       return sendText(res, 404, 'not found: ' + rel)
     }
-    // 目录 URL（/login/、/perf/、/auto/、/marknote/、/workbench/）：
+    // 目录 URL（/login/、/perf/、/auto/、/marknote/、/mobile/）：
     // · 带尾斜杠 → 直接 200 返回目录内 index.html。不能再 302：navigate 请求的
     //   Request.redirect 是 manual，SW fetch 拿到 opaqueredirect（ok=false）后进兜底，
-    //   /auto/ 不被识别就错退成 workbench 壳（点 auto 出工作台）。
+    //   /auto/ 不被识别就错退成 mobile 壳（点 auto 出工作台）。
     // · 无尾斜杠 → 302 加斜杠规范化，保证页面内相对资源路径基准正确。
     // 页面级鉴权按 /<app>/index.html 判定，让登录 ?next= 白名单拿到规范路径。
     if (st.isDirectory()) {

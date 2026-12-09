@@ -11,9 +11,9 @@
   "theme_color": "#1e2120",
   "launch_handler": { "client_mode": "navigate-new" },
   "icons": [
-    { "src": "./focus-icon-192.20261209-171644-765.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "./focus-icon-512.20261209-171644-765.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "./focus-maskable-512.20261209-171644-765.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
-    { "src": "./focus-icon.20261209-171644-765.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+    { "src": "./focus-icon-192.20261210-010823-436.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./focus-icon-512.20261210-010823-436.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./focus-maskable-512.20261210-010823-436.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "./focus-icon.20261210-010823-436.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
   ]
 }
