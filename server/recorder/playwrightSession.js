@@ -15,6 +15,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { cleanTraceVisibility } from './traceClean.js'
+import { explainUserDataDirError } from './profileDir.js'
 
 // 项目是 ESM（type:module），但 playwright/cli.js 是 CommonJS；用 createRequire 解析其路径。
 const require = createRequire(import.meta.url)
@@ -96,7 +97,19 @@ export class PlaywrightSession {
     if (this.persistent) {
       // 持久化模式的 context 选项需与 launch 选项一起传给 launchPersistentContext。
       const persistentOpts = Object.assign({}, launchOpts, contextOpts)
-      this.context = await chromium.launchPersistentContext(this.opts.userDataDir, persistentOpts)
+      try {
+        this.context = await chromium.launchPersistentContext(this.opts.userDataDir, persistentOpts)
+      } catch (e) {
+        // 原始错误是一大段命令行 + pid 日志，用户看不出「目录被占用 / 通道不匹配」。
+        // 换成可执行中文提示，并把原始错误保留在 cause 便于排查。
+        const hint = explainUserDataDirError(e && e.message, this.opts.channel, this.opts.userDataDir)
+        if (hint) {
+          const err = new Error(hint)
+          err.cause = e
+          throw err
+        }
+        throw e
+      }
     } else {
       this.browser = await chromium.launch(launchOpts)
       if (this.stealth && this.opts.headless === true) {
@@ -192,7 +205,11 @@ export class PlaywrightSession {
           const page = source && source.page
           if (!page) return
           const selector = info && info.selector
-          if (selector) await page.locator(selector).first().click({ trial: true, timeout: 1500, force: true })
+          // 绝不能带 force:true：实测 force 会让 trial click 真的派发点击事件，
+          // 而打点监听在捕获阶段，于是「真人点一次 → binding 再点一次 → 又触发打点」
+          // 形成无限循环，点 <a> 时表现为页面不断跳转。纯 trial 只做可操作性检查，
+          // 不派发 click，且仍能在 trace 里产生语义 action + before/action/after 快照。
+          if (selector) await page.locator(selector).first().click({ trial: true, timeout: 1500 })
           else await page.evaluate(() => 0)
         } catch (e) { /* 打点失败不影响录制 */ }
       })
