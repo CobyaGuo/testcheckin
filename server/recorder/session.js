@@ -52,13 +52,17 @@ const INJECT_SCRIPT = `
         added: m.addedNodes && m.addedNodes.length, removed: m.removedNodes && m.removedNodes.length }
     })
     send('dom', { changes: changes, t: Date.now() - t0 })
-    scheduleSnapshot()
+    // 内容变化后立即尝试采集；captureSnapshot 内部按 HTML 比对去重。
+    // 不再用定时防抖：定时采样会漏掉「操作后立刻停止录制」的帧，
+    // 也会因防抖窗口内的多次变化刷出重复帧。
+    captureSnapshot('auto')
   })
   mo.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true, characterData: true })
 
   // DOM 快照：序列化当前文档结构（非位图截图），清理 script / 事件属性 / 危险标签，
-  // 让回放端在只读容器里还原结构。节流 + 去重控制单文件体积。
-  var snapTimer = null, lastHtml = ''
+  // 让回放端在只读容器里还原结构。改为「变化驱动 + 内容比对」：只在内容真正变化时
+  // 才新增一帧；内容一致的时刻回放时间轴会复用同一帧，不再按固定间隔刷重复帧。
+  var lastHtml = ''
   // 保留 STYLE（回放端只读容器里样式安全且必要）；iframe/object 跨域内容无法序列化，显式剔除。
   var STRIP = { SCRIPT:1, NOSCRIPT:1, TEMPLATE:1 }
   var UNSUPPORTED = { IFRAME:1, OBJECT:1, EMBED:1 }
@@ -112,7 +116,10 @@ const INJECT_SCRIPT = `
     var kids = Array.prototype.slice.call(node.children || [])
     for (var j = 0; j < kids.length; j++) cleanNode(kids[j])
   }
-  function captureSnapshot(kind, force) {
+  // 所有帧统一按内容比对：与上一帧完全一致就不新增，回放时间轴复用同一帧。
+  // 输入类操作靠 syncFormValues 把 value property 写回克隆节点，值变了 HTML 就变了，
+  // 因此不再需要 force 绕过去重（绕过去重正是重复帧和「点击无变化也存帧」的来源）。
+  function captureSnapshot(kind) {
     try {
       var root = document.documentElement
       if (!root) return
@@ -121,35 +128,21 @@ const INJECT_SCRIPT = `
       syncFormValues(root, clone)
       cleanNode(clone)
       var html = '<!DOCTYPE html>' + clone.outerHTML
-      // 常规快照靠去重控制单文件体积；action 快照必须保留，否则输入类操作
-      // （只改 input.value property、outerHTML 不变）会完全没有后置帧，
-      // 回放的 Before/After 退化成同一帧。
-      if (html === lastHtml && !force) return
+      if (html === lastHtml) return
       lastHtml = html
       send('snapshot', { html: html, url: location.href, kind: kind || 'auto', stats: snapStats })
     } catch (e) {}
   }
-  function scheduleSnapshot() {
-    if (snapTimer) clearTimeout(snapTimer)
-    snapTimer = setTimeout(function () { snapTimer = null; captureSnapshot('auto') }, 300)
-  }
-  // 用户操作后强制采一帧，保证每个 action 都有对应后置快照。
-  // 连续输入（2 / 22 / 220 / 22066）合并成一次延迟采样，避免刷出一堆重复帧。
-  var actionSnapTimer = null
-  ;['click', 'change', 'submit'].forEach(function (evt) {
-    document.addEventListener(evt, function () {
-      setTimeout(function () { captureSnapshot(evt, true) }, 60)
-    }, false)
+  // 事件驱动即时采集，彻底去掉定时采样：
+  //  - 定时防抖会让「操作后立刻停止录制」时定时器还没触发 → 该操作的后置帧丢失（需求3）；
+  //  - 事件发生时 DOM 已完成同步更新（bubble 阶段），此时采集即准确又不会漏。
+  ;['click', 'input', 'change', 'submit'].forEach(function (evt) {
+    document.addEventListener(evt, function () { captureSnapshot(evt) }, false)
   })
-  document.addEventListener('input', function () {
-    if (actionSnapTimer) clearTimeout(actionSnapTimer)
-    actionSnapTimer = setTimeout(function () {
-      actionSnapTimer = null
-      captureSnapshot('input', true)
-    }, 300)
-  }, false)
-  window.addEventListener('load', function () { setTimeout(function () { captureSnapshot('load') }, 120) })
-  if (document.readyState === 'complete') setTimeout(function () { captureSnapshot('init', true) }, 120)
+  window.addEventListener('load', function () { captureSnapshot('load') })
+  if (document.readyState === 'complete') captureSnapshot('init')
+  // 暴露给录制端：停止前补采一帧，兜住「最后一个操作后立刻停止」漏帧。
+  window.__ckRecorderSnap = captureSnapshot
   // console 由 CDP 的 Runtime.consoleAPICalled / exceptionThrown / Log.entryAdded 统一捕获，
   // 不在注入脚本里重复包装，避免同一条日志出现两次。
   window.__ckRecorderReady = true
@@ -178,7 +171,11 @@ export async function startSession(options) {
     status: 'running', startedAt,
     actions: [], domChanges: [], snapshots: [], console: [], requests: new Map(),
     rawRequestIds: [], pageUrl: normalizeTargetUrl(opts.url), navigations: [],
-    targets: new Map(), primaryTargetId: ''
+    targets: new Map(), primaryTargetId: '',
+    // 最近一个「可能触发页面导航」的 action：点击后等 loadEventFired 回填真实耗时。
+    pendingNavAction: null,
+    // 每个 target 最近一次 load 完成时刻（相对 recordStart），供 action 耗时兜底。
+    lastLoadT: new Map()
   }
   let primaryClient = null
   let browserEvents = null
@@ -199,6 +196,22 @@ export async function startSession(options) {
     state.navigations.push({ url, targetId, tabUrl: url, t: now })
   }
 
+  /**
+   * 结算 pendingNavAction 的耗时：优先用「点击之后第一次 load 完成」的时刻，
+   * 与 playwright 的 action 耗时（点击 → 页面加载完成）语义一致。
+   * endT 不传时用最后 load 时刻兜底。无导航的点击 endT 来自下一个 action 时刻。
+   */
+  function settlePendingNav(endT) {
+    const action = state.pendingNavAction
+    if (!action || action.durationMs > 0) return
+    const loadT = state.lastLoadT.get(action.targetId)
+    const finishT = loadT != null && loadT > action.firstT ? loadT : endT
+    if (finishT != null && finishT > action.firstT) {
+      action.durationMs = Math.max(0, Math.round(finishT - action.firstT))
+    }
+    state.pendingNavAction = null
+  }
+
   /** 给每个页面 target 挂同一套事件，所有标签页合并进一条时间轴。 */
   function wirePageClient(client, targetId) {
     const meta = { client, targetId }
@@ -213,7 +226,9 @@ export async function startSession(options) {
         item.tabUrl = tabUrl(targetId)
         if (msg.type === 'action') {
           // t 是「时刻」（距录制开始），durationMs 才是「本次操作耗时」。
-          // 点击/选择是瞬时动作记 0；连续 input 合并后按首末时间算真实持续时间。
+          // 与 playwright 对齐：点击类操作的耗时 = 从点击发起，到该次操作引发的页面加载完成（load）。
+          // 先把点击挂到 pendingNavAction，load 到达时回填 durationMs；无导航的点击在下一个
+          // action / stop 时用「最后 load 时刻」或下一个操作时刻兜底结算，绝不长期挂起。
           item.firstT = item.t
           item.durationMs = 0
           // 真人逐字符输入会触发多次 input（2 / 22 / 220 / 2206 / 22066）。
@@ -232,6 +247,11 @@ export async function startSession(options) {
                        String(prev.value) === String(item.value) && item.t - prev.t <= 1500)) {
             // change 紧随 input 且同值：input 已代表最终值，不再重复记一条。
             state.actions.push(item)
+            if (item.kind === 'click' || item.kind === 'submit' || item.kind === 'change') {
+              // 新操作到来时先结算上一个仍未完成的导航点击，避免耗时串到别的操作上。
+              settlePendingNav(item.t)
+              state.pendingNavAction = item
+            }
           } else {
             // 被合并掉的 change 仍应计入输入耗时，否则输入时长被少算。
             prev.durationMs = Math.max(prev.durationMs || 0, item.t - (prev.firstT != null ? prev.firstT : prev.t))
@@ -278,6 +298,17 @@ export async function startSession(options) {
       const e = p && p.entry
       if (!e) return
       logConsole(e.level || 'log', e.text || '')
+    })
+
+    // 页面加载完成：记录时刻供 action 耗时回填（点击 → load 完成）。
+    // 注入脚本的 load 快照走 binding 到达时间与这里一致，同一条时间轴。
+    client.on('Page.loadEventFired', () => {
+      const t = Date.now() - recordStart
+      state.lastLoadT.set(targetId, t)
+      if (state.pendingNavAction && state.pendingNavAction.targetId === targetId) {
+        state.pendingNavAction.durationMs = Math.max(0, Math.round(t - state.pendingNavAction.firstT))
+        state.pendingNavAction = null
+      }
     })
 
     client.on('Page.frameNavigated', (p) => {
@@ -591,6 +622,19 @@ export async function startSession(options) {
     async stop() {
       if (state.status !== 'running') return null
       state.status = 'stopping'
+      // 收尾前结算仍未完成的导航点击，避免耗时挂起记成 0。
+      settlePendingNav(Date.now() - recordStart)
+      // 停录前主动补采一帧：兜住「最后一个操作后立刻停止」——事件采集虽即时，
+      // 但用户操作与停止可能落在同一批事件里。补采与上一帧一致时 captureSnapshot 内部去重。
+      for (const rec of state.targets.values()) {
+        try {
+          await rec.client.send('Runtime.evaluate', {
+            expression: 'window.__ckRecorderSnap && window.__ckRecorderSnap("final")'
+          })
+        } catch (e) { /* 页面可能已关闭，忽略 */ }
+      }
+      // 等 binding 回传到达（通常几毫秒，留足窗口；不是定时采样，只是一次收尾等待）。
+      await new Promise((r) => setTimeout(r, 120))
       const data = await buildExport()
       state.status = 'stopped'
       closeAll()
