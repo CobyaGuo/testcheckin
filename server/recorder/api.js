@@ -146,12 +146,21 @@ export async function handleRecorderApi(req, res, url) {
         ok: true, service: 'recorder', engine: configStore.engine, engines: ENGINES,
         browsers: Object.assign({}, pw, browserStatus()), cdp: true,
         // UI 据此预填 user data dir 输入框（默认系统 profile 路径，按当前 channel）。
-        defaultUserDataDir: systemDefaultUserDataDir(configStore.channel || 'msedge')
+        defaultUserDataDir: systemDefaultUserDataDir(configStore.channel || 'msedge'),
+        // 双引擎都要用：前端切换 Edge/Chrome 时按当前通道重算预填值。
+        userDataDirs: {
+          msedge: systemDefaultUserDataDir('msedge'),
+          chrome: systemDefaultUserDataDir('chrome')
+        }
       })
     }
     if (rel === 'config' && method === 'GET') return json(res, 200, {
       ok: true, config: configStore,
-      defaultUserDataDir: systemDefaultUserDataDir(configStore.channel || 'msedge')
+      defaultUserDataDir: systemDefaultUserDataDir(configStore.channel || 'msedge'),
+      userDataDirs: {
+        msedge: systemDefaultUserDataDir('msedge'),
+        chrome: systemDefaultUserDataDir('chrome')
+      }
     })
     if (rel === 'config' && method === 'POST') {
       const body = await readJson(req)

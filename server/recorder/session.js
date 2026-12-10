@@ -63,6 +63,31 @@ const INJECT_SCRIPT = `
   var UNSUPPORTED = { IFRAME:1, OBJECT:1, EMBED:1 }
   var ON_ATTR = /^on/i
   var snapStats = { scripts: 0, unsupported: 0, images: 0 }
+  // 用户键入的是 value property，cloneNode 只复制属性 → 输入前后 outerHTML 一样。
+  // 从原节点读当前值写回克隆节点，Before/After 才能真的看到输入差异；密码框跳过，避免泄露。
+  function syncFormValues(src, dst) {
+    var a = src.querySelectorAll('input,textarea,select')
+    var b = dst.querySelectorAll('input,textarea,select')
+    for (var i = 0; i < a.length && i < b.length; i++) {
+      var o = a[i], c = b[i]
+      var tag = o.tagName.toUpperCase()
+      if (tag === 'TEXTAREA') { c.textContent = o.value; continue }
+      if (tag === 'SELECT') {
+        var os = o.options, cs = c.options
+        for (var j = 0; j < os.length && j < cs.length; j++) {
+          if (os[j].selected) cs[j].setAttribute('selected', '')
+          else cs[j].removeAttribute('selected')
+        }
+        continue
+      }
+      if (String(o.type || '').toLowerCase() === 'password') continue
+      c.setAttribute('value', o.value == null ? '' : String(o.value))
+      if (o.type === 'checkbox' || o.type === 'radio') {
+        if (o.checked) c.setAttribute('checked', '')
+        else c.removeAttribute('checked')
+      }
+    }
+  }
   function cleanNode(node) {
     if (!node || node.nodeType !== 1) return
     var tag = node.tagName.toUpperCase()
@@ -86,15 +111,19 @@ const INJECT_SCRIPT = `
     var kids = Array.prototype.slice.call(node.children || [])
     for (var j = 0; j < kids.length; j++) cleanNode(kids[j])
   }
-  function captureSnapshot(kind) {
+  function captureSnapshot(kind, force) {
     try {
       var root = document.documentElement
       if (!root) return
       snapStats = { scripts: 0, unsupported: 0, images: 0 }
       var clone = root.cloneNode(true)
+      syncFormValues(root, clone)
       cleanNode(clone)
       var html = '<!DOCTYPE html>' + clone.outerHTML
-      if (html === lastHtml) return
+      // 常规快照靠去重控制单文件体积；action 快照必须保留，否则输入类操作
+      // （只改 input.value property、outerHTML 不变）会完全没有后置帧，
+      // 回放的 Before/After 退化成同一帧。
+      if (html === lastHtml && !force) return
       lastHtml = html
       send('snapshot', { html: html, url: location.href, kind: kind || 'auto', stats: snapStats })
     } catch (e) {}
@@ -103,14 +132,23 @@ const INJECT_SCRIPT = `
     if (snapTimer) clearTimeout(snapTimer)
     snapTimer = setTimeout(function () { snapTimer = null; captureSnapshot('auto') }, 300)
   }
-  // 用户操作后强制采一帧，保证每个 action 都有对应快照
-  ;['click', 'input', 'change', 'submit'].forEach(function (evt) {
+  // 用户操作后强制采一帧，保证每个 action 都有对应后置快照。
+  // 连续输入（2 / 22 / 220 / 22066）合并成一次延迟采样，避免刷出一堆重复帧。
+  var actionSnapTimer = null
+  ;['click', 'change', 'submit'].forEach(function (evt) {
     document.addEventListener(evt, function () {
-      setTimeout(function () { captureSnapshot(evt) }, 60)
+      setTimeout(function () { captureSnapshot(evt, true) }, 60)
     }, false)
   })
+  document.addEventListener('input', function () {
+    if (actionSnapTimer) clearTimeout(actionSnapTimer)
+    actionSnapTimer = setTimeout(function () {
+      actionSnapTimer = null
+      captureSnapshot('input', true)
+    }, 300)
+  }, false)
   window.addEventListener('load', function () { setTimeout(function () { captureSnapshot('load') }, 120) })
-  if (document.readyState === 'complete') setTimeout(function () { captureSnapshot('init') }, 120)
+  if (document.readyState === 'complete') setTimeout(function () { captureSnapshot('init', true) }, 120)
   // console 由 CDP 的 Runtime.consoleAPICalled / exceptionThrown / Log.entryAdded 统一捕获，
   // 不在注入脚本里重复包装，避免同一条日志出现两次。
   window.__ckRecorderReady = true

@@ -467,7 +467,9 @@ function highlightAction(){document.querySelectorAll('.act').forEach(function(x)
 // 瞬时帧，旧实现会把它渲染成中间空白页。跳过无效帧后游标仍随时间单调前进。
 function frameIndexAt(t){var idx=-1;for(var i=0;i<snaps.length;i++){var st=Number(snaps[i].t)||0;if(st>t)break;if(validSnap(snaps[i]))idx=i}return idx}
 function closestFrameIndex(t){if(!snaps.length)return -1;var best=0,bestD=Math.abs((snaps[0].t||0)-t);for(var i=1;i<snaps.length;i++){var d=Math.abs((snaps[i].t||0)-t);if(d<bestD){bestD=d;best=i}}return best}
-function validSnap(s){return !!(s&&s.html&&s.html.length>200&&!/^about:blank/i.test(s.url||''))}
+// 短页面（几十字节的完整 DOM）也是有效帧；旧阈值 >200 会把它们全判无效，
+// 导致 actionBeforeAfter 找不到 before/after。只要含 body 且不是空白页即可。
+function validSnap(s){return !!(s&&s.html&&s.html.length>40&&/<body\\b/i.test(s.html)&&!/^about:blank/i.test(s.url||''))}
 function closestValidFrame(t){
 if(!snaps.length)return -1
 var best=-1,bestD=Infinity
@@ -616,6 +618,9 @@ if(!skipBottom)renderBottom()
 }
 function selectAction(i){
 var a=acts[i];if(!a)return
+// 选中 action 就是看渲染前后对比；若停在文本/HTML/资源视图，先切回渲染视图，
+// 否则 Before/After 面板永远不会出现。
+if(viewMode!=='render'){viewMode='render';lastRenderedHtml=''}
 selectedAction=i;setCursor(a.t||0);curFrame=closestValidFrame(a.t||0)
 if(curFrame<0)curFrame=initialFrameIndex()
 timeMode='upto';$('timeMode').value='upto'
@@ -628,14 +633,20 @@ renderStage();highlightAction();highlightFilm();renderBottom()
 // after 取动作后第一个有效快照；没有后置帧时退化为同一帧。
 function actionBeforeAfter(i){
 var a=acts[i];if(!a)return null
-var t=Number(a.t)||0,before=-1,after=-1
+var t=Number(a.t)||0,before=-1,after=-1,afterKind=-1
 for(var k=0;k<snaps.length;k++){
 var st=Number(snaps[k].t)||0
 if(!validSnap(snaps[k]))continue
 if(st<=t)before=k
-else if(after<0)after=k
+else{
+if(after<0)after=k
+// action 强制帧带 kind（click/input/change/submit），优先用它当 after，
+// 避免被其后的无关自动帧抢走，导致看起来「没有变化」。
+if(afterKind<0&&snaps[k].kind===a.kind)afterKind=k
+}
 }
 if(before<0)before=initialFrameIndex()
+if(afterKind>=0)after=afterKind
 if(after<0)after=before
 return {before:before,after:after}
 }
