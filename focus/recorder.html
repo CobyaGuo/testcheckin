@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<link rel="icon" href="./focus-icon.png" />
+<title>页面录制 · 我的工具</title>
+<style>
+:root{--bg:#111827;--panel:#1f2937;--panel2:#374151;--fg:#e5e7eb;--muted:#9ca3af;--line:#374151;--accent:#60a5fa;--ok:#34d399;--warn:#fbbf24;--err:#f87171}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:24px 16px 60px}
+h1{font-size:18px;font-weight:600;margin:0 0 4px}.sub{color:var(--muted);font-size:12px;margin-bottom:20px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:14px}
+.card h2{font-size:14px;font-weight:600;margin:0 0 12px}
+label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
+input[type=text],textarea{width:100%;background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;font:13px monospace}
+textarea{resize:vertical;min-height:52px}
+.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px}
+.row.grow input[type=text]{flex:1;min-width:220px}
+button{font:inherit;font-size:13px;padding:7px 14px;border-radius:7px;border:1px solid var(--line);background:var(--panel2);color:var(--fg);cursor:pointer}
+button.primary{background:var(--accent);color:#0b1220;border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:not-allowed}
+.switch{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}
+.switch input{accent-color:var(--accent);width:16px;height:16px}
+.hint{color:var(--muted);font-size:11px;margin-top:6px}
+.status{padding:10px 12px;border-radius:7px;background:var(--panel2);font-size:12px;margin-top:12px}
+.status.running{border-left:3px solid var(--warn)}.status.stopped{border-left:3px solid var(--ok)}.status.error{border-left:3px solid var(--err)}
+a{color:var(--accent)}
+.log{font:11px/1.6 monospace;color:var(--muted);max-height:140px;overflow:auto;background:#0b1220;border-radius:6px;padding:8px;margin-top:10px;white-space:pre-wrap}
+code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:11px}
+</style>
+  <script type="module" crossorigin>(function(){const n=document.createElement("link").relList;if(n&&n.supports&&n.supports("modulepreload"))return;for(const s of document.querySelectorAll('link[rel="modulepreload"]'))a(s);new MutationObserver(s=>{for(const c of s)if(c.type==="childList")for(const u of c.addedNodes)u.tagName==="LINK"&&u.rel==="modulepreload"&&a(u)}).observe(document,{childList:!0,subtree:!0});function o(s){const c={};return s.integrity&&(c.integrity=s.integrity),s.referrerPolicy&&(c.referrerPolicy=s.referrerPolicy),s.crossOrigin==="use-credentials"?c.credentials="include":s.crossOrigin==="anonymous"?c.credentials="omit":c.credentials="same-origin",c}function a(s){if(s.ep)return;s.ep=!0;const c=o(s);fetch(s.href,c)}})();const t=e=>document.getElementById(e),r={sessionId:null,timer:null,apiBase:""};try{const e=new URLSearchParams(location.search).get("api"),n=localStorage.getItem("ck-recorder-api");r.apiBase=(e||n||"").replace(/\/+$/,"")}catch{}function p(e){return r.apiBase+"/recorder/"+e}function l(e){const n=t("log");n.textContent+="["+new Date().toLocaleTimeString()+"] "+e+`
+`,n.scrollTop=n.scrollHeight}function i(e,n){const o=t("status");o.textContent=e,o.className="status"+(n?" "+n:"")}function f(e,n){return e.status===404?"本地服务是旧版本（没有录制接口）。请重启常驻服务：npm run server:start；或确认服务地址填写正确。":e.status===504?"请求被离线兜底（504）。若通过 PWA 打开，请刷新页面让新版 Service Worker 生效；或换用浏览器直连服务地址。":n+" 返回 "+e.status}async function d(e,n){const o=await fetch(p(e),n);if((o.headers.get("content-type")||"").includes("application/json")){const s=await o.json();return!o.ok&&!("ok"in s)&&(s.ok=!1),!o.ok&&!s.error&&(s.error=f(o,e)),s}if(!o.ok){const s=new Error(f(o,e));throw s.httpStatus=o.status,s}return o}async function h(){t("apiBase").value=r.apiBase;try{const e=await fetch(p("health"));if(!e.ok){t("health").textContent="服务状态异常："+f(e,"health"),t("health").style.color="var(--err)";return}const n=await e.json(),o=n.browsers||{};t("health").innerHTML=n.ok?"本地录制服务已连接 · Edge "+(o.edge?"✓":"未找到")+" · Chrome "+(o.chrome?"✓":"未找到"):"服务状态异常",t("health").style.color="";const a=await d("config");a.ok&&a.config&&(a.config.executablePath&&!t("exePath").value&&(t("exePath").value=a.config.executablePath),a.config.url&&!t("url").value&&(t("url").value=a.config.url),t("mask").checked=!!a.config.maskSensitive,t("inline").checked=a.config.inlineMedia!==!1,t("snapshotFull").checked=a.config.snapshotFull!==!1,t("headless").checked=a.config.headless===!0,a.config.excludePatterns&&(t("exclude").value=a.config.excludePatterns))}catch(e){t("health").textContent="无法连接本地服务：请先启动常驻 Node.js 服务（npm run server:start）"+(r.apiBase?"，或检查服务地址 "+r.apiBase:"")+"（"+e.message+"）",t("health").style.color="var(--err)",l("health failed: "+e.message)}}function m(){return{url:t("url").value.trim(),executablePath:t("exePath").value.trim(),headless:t("headless").checked,maskSensitive:t("mask").checked,inlineMedia:t("inline").checked,snapshotFull:t("snapshotFull").checked,excludePatterns:t("exclude").value}}async function y(){const e=m();t("start").disabled=!0,i("正在启动浏览器…","running"),l("start "+(e.url||"(空白页，稍后导航)"));try{await d("config",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({config:e})});const n=await d("start",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:e.url,options:e})});if(!n.ok)throw new Error(n.error||"启动失败");r.sessionId=n.id,t("stop").disabled=!1,t("abort").disabled=!1,t("nav").disabled=!1,t("navRow").style.display="flex",t("exportRow").style.display="none",i("录制中 · "+n.id+(e.url?"":" · 当前为空白页，在上方输入网址并点「打开」")+" · 完成后点停止","running"),r.timer=setInterval(v,1500)}catch(n){i("启动失败："+n.message,"error"),l("error: "+n.message),t("start").disabled=!1}}async function g(){const e=t("navUrl").value.trim();if(!r.sessionId){i("请先开始录制","error");return}if(!e){i("请先填写要打开的网址","error");return}t("nav").disabled=!0;try{const n=await d("navigate/"+encodeURIComponent(r.sessionId),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:e})});if(!n.ok)throw new Error(n.error||"导航失败");l("navigate -> "+n.url),i("已打开 "+n.url+" · 继续在浏览器里操作","running")}catch(n){i("导航失败："+n.message,"error"),l("navigate error: "+n.message)}finally{t("nav").disabled=!1}}async function v(){if(r.sessionId)try{const e=await d("status/"+encodeURIComponent(r.sessionId));if(e.ok){const n=e.snapshot||{};i("录制中 · 操作 "+(n.actions||0)+" · 请求 "+(n.requests||0)+" · 日志 "+(n.console||0),"running")}}catch{}}async function b(){if(r.sessionId){clearInterval(r.timer),t("stop").disabled=!0,i("正在生成回放文件…","running");try{const e=await d("stop/"+encodeURIComponent(r.sessionId),{method:"POST"});if(!e.ok)throw new Error(e.error||"停止失败");const n=e.data&&e.data.reconciliation,o=n&&n.missing&&n.missing.length;t("exportLink").href=p("export/"+encodeURIComponent(r.sessionId)),t("exportLink").download="recording-"+r.sessionId+".html",t("exportRow").style.display="block",i("已生成 · "+(e.data&&e.data.actions?e.data.actions.length:0)+" 个操作"+(o?" · 标注未捕获 "+o+" 项":" · 无遗漏"),"stopped"),l("export ready, missing="+(o||0)),t("navRow").style.display="none"}catch(e){i("生成失败："+e.message,"error"),l("error: "+e.message),t("stop").disabled=!1}}}async function k(){r.sessionId&&(clearInterval(r.timer),await d("abort/"+encodeURIComponent(r.sessionId),{method:"POST"}),r.sessionId=null,t("stop").disabled=!0,t("abort").disabled=!0,t("start").disabled=!1,t("navRow").style.display="none",i("已放弃本次录制","error"))}function w(){r.apiBase=t("apiBase").value.trim().replace(/\/+$/,"");try{localStorage.setItem("ck-recorder-api",r.apiBase)}catch{}l("api base -> "+(r.apiBase||"(同源)")),h()}t("start").onclick=y;t("stop").onclick=b;t("abort").onclick=k;t("nav").onclick=g;t("navUrl").addEventListener("keydown",e=>{e.key==="Enter"&&g()});t("apiBase").addEventListener("change",w);h();</script>
+</head>
+<body>
+<div class="wrap">
+<h1>页面录制</h1>
+<div class="sub">记录手动操作、DOM 变化、Network 与 Console，导出单文件 HTML 回放 · 不依赖 Playwright</div>
+
+<div class="card">
+<h2>1 · 连接本地服务</h2>
+<div id="health">检测中…</div>
+<label>服务地址（留空 = 与本页面同源；本机其它端口填完整地址）</label>
+<input type="text" id="apiBase" placeholder="http://127.0.0.1:8100" />
+<div class="hint" id="apiHint">通常无需填写。若提示「旧版本服务」，请重启常驻服务 <code>npm run server:start</code>；也可用网址参数 <code>?api=http://127.0.0.1:8100</code> 指定。</div>
+<label>浏览器可执行路径（留空则自动探测 Edge / Chrome）</label>
+<input type="text" id="exePath" placeholder="C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" />
+<div class="hint" id="browserHint">默认自动探测；找不到时手动指定完整路径，会自动记住。</div>
+</div>
+
+<div class="card">
+<h2>2 · 录制设置</h2>
+<label>目标网址（可留空）</label>
+<input type="text" id="url" placeholder="留空则先打开空白页，录制中在下方填网址" />
+<div class="hint">留空时先打开空白浏览器窗口，录制开始后随时在下方输入网址让浏览器导航过去。</div>
+<div class="row">
+<label class="switch"><input type="checkbox" id="headless" /> 无头模式（默认显示浏览器窗口供手动操作）</label>
+<label class="switch"><input type="checkbox" id="mask" /> 脱敏（默认关闭，debug / JMeter 需要看原始值）</label>
+<label class="switch"><input type="checkbox" id="inline" checked /> 内联图片媒体（默认开启）</label>
+<label class="switch"><input type="checkbox" id="snapshotFull" checked /> 完整快照，不截断（默认开启）</label>
+</div>
+<div class="hint">完整快照会保留大段内联 CSS 与隐藏文本，回放更接近原页面，但导出的单 HTML 可能变大；关闭后才启用 3MB 体积保护。</div>
+<label>公网稳定资源排除规则（每行一条正则，匹配到的资源只存 URL 不内联）</label>
+<textarea id="exclude" placeholder="cdn\.example\.com&#10;\.js(\?|$)"></textarea>
+<div class="hint">脱敏会掩码 Authorization / Cookie / token / password 等字段与常见证件号；图片内文字不在处理范围。</div>
+</div>
+
+<div class="card">
+<h2>3 · 开始与结束</h2>
+<div class="row">
+<button class="primary" id="start">打开浏览器并开始录制</button>
+<button id="stop" disabled>停止并生成回放</button>
+<button id="abort" disabled>放弃</button>
+</div>
+<div class="row grow" id="navRow" style="display:none">
+<input type="text" id="navUrl" placeholder="录入网址后点「打开」：https://example.com" />
+<button id="nav">打开网址</button>
+</div>
+<div class="status" id="status">尚未开始</div>
+<div class="log" id="log"></div>
+<div class="row" id="exportRow" style="display:none"><a id="exportLink" href="#">下载回放 HTML（单文件，双击可看）</a></div>
+</div>
+</div>
+</body>
+</html>

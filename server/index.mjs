@@ -21,6 +21,7 @@ import {
   SyncRequestError, applyBatch, initSyncSchema, markBackupRestored, queryChanges, readSyncState, prune
 } from './syncStore.js'
 import { loadServerConfig, publicConfig, writeServerConfig, diffRestart } from './config.mjs'
+import { handleRecorderApi, closeAllSessions } from './recorder/api.js'
 
 // 配置统一由 server/config.mjs 解析：env > dist/server/server.config.json > 默认；非 loopback 直接抛错退出。
 let CFG
@@ -85,6 +86,15 @@ const ALLOWED_ORIGINS = new Set(
 
 function applyCors(req, res) {
   const origin = String(req.headers.origin || '')
+  // 录制桥是本机工具：允许从 file:// 或任意本地页面以自定义地址连接，
+  // 但服务本身只绑 loopback，不扩大网络暴露面。
+  if (String(req.url || '').startsWith('/recorder/')) {
+    res.setHeader('Access-Control-Allow-Origin', origin || '*')
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,OPTIONS')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return true }
+    return false
+  }
   if (ALLOWED_ORIGINS.has(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin)
     res.setHeader('Vary', 'Origin')
@@ -1078,6 +1088,15 @@ server.requestTimeout = 300 * 1000
 function dispatch(req, res) {
   if (applyCors(req, res)) return
   const url = new URL(req.url || '/', 'http://' + (req.headers.host || 'localhost'))
+  // 录制桥：本机工具接口，只绑 loopback；在 /api/ 鉴权之前处理（Focus 免登录）。
+  if (url.pathname.startsWith('/recorder/')) {
+    handleRecorderApi(req, res, url).catch((e) => {
+      console.error('[recorder] api error', req.method, url.pathname, String(e && e.message || e))
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'recorder internal error' })
+      else res.end()
+    })
+    return
+  }
   if (url.pathname.startsWith('/api/')) {
     handleApi(req, res, url).catch((e) => {
       const msg = String(e && e.message || e)
@@ -1157,6 +1176,7 @@ if (VACUUM_INTERVAL_HOURS > 0) {
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
+    closeAllSessions()
     server.close(() => { for (const app of states.keys()) closeDb(app); process.exit(0) })
     setTimeout(() => process.exit(0), 3000).unref()
   })

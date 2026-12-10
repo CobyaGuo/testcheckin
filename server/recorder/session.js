@@ -1,0 +1,508 @@
+// server/recorder/session.js — 一次录制会话的完整生命周期
+//
+// 负责：启动浏览器 → 连 CDP → 订阅事件 → 注入采集脚本 → 汇总数据 → 关闭清理。
+// 采集脚本通过 Runtime binding 回传用户操作 / DOM 变化 / console 对象展开。
+
+import { CdpClient, NetworkTracker, launchBrowser, requestKey } from './cdp.js'
+import {
+  absolutizeHtmlUrls, absolutizeUrl, decodeResponseBody, guardHtmlSize, inlineResourceUrls,
+  inlineStylesheets, isInlineableResource, maskBody, maskConsoleText, maskHeaders,
+  networkType, normalizeTargetUrl, planResources, reconcileEvents, SNAPSHOT_MAX_BYTES,
+  SNAPSHOT_FALLBACK_MAX_BYTES, slimResponseBody, toDataUri, unreachableRecord
+} from './transform.js'
+
+/** 单场录制最多保留的 DOM 快照帧数；超出后丢最早的，避免单文件 HTML 膨胀。 */
+const MAX_SNAPSHOTS = 120
+
+/** 注入页面的采集脚本：操作、DOM 变化、console 对象展开。 */
+const INJECT_SCRIPT = `
+(function () {
+  if (window.__ckRecorderInjected) return
+  window.__ckRecorderInjected = true
+  var send = function (type, data) {
+    try { window.__ckRecorderPush(JSON.stringify({ type: type, data: data, t: Date.now() })) } catch (e) {}
+  }
+  var t0 = Date.now()
+  var describe = function (el) {
+    if (!el || el.nodeType !== 1) return ''
+    var s = el.tagName.toLowerCase()
+    if (el.id) s += '#' + el.id
+    if (el.className && typeof el.className === 'string') s += '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+    return s
+  }
+  var pathOf = function (el) {
+    var parts = []
+    while (el && el.nodeType === 1 && parts.length < 6) { parts.unshift(describe(el)); el = el.parentElement }
+    return parts.join(' > ')
+  }
+  ;['click', 'input', 'change', 'submit'].forEach(function (evt) {
+    document.addEventListener(evt, function (e) {
+      var el = e.target
+      send('action', {
+        kind: evt, path: pathOf(el), tag: el && el.tagName,
+        value: (evt === 'input' || evt === 'change') ? String(el.value || '').slice(0, 200) : undefined,
+        href: el && el.getAttribute && el.getAttribute('href') || ''
+      })
+    }, true)
+  })
+  var mo = new MutationObserver(function (muts) {
+    var changes = muts.slice(0, 30).map(function (m) {
+      return { type: m.type, target: pathOf(m.target),
+        added: m.addedNodes && m.addedNodes.length, removed: m.removedNodes && m.removedNodes.length }
+    })
+    send('dom', { changes: changes, t: Date.now() - t0 })
+    scheduleSnapshot()
+  })
+  mo.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true, characterData: true })
+
+  // DOM 快照：序列化当前文档结构（非位图截图），清理 script / 事件属性 / 危险标签，
+  // 让回放端在只读容器里还原结构。节流 + 去重控制单文件体积。
+  var snapTimer = null, lastHtml = ''
+  // 保留 STYLE（回放端只读容器里样式安全且必要）；iframe/object 跨域内容无法序列化，显式剔除。
+  var STRIP = { SCRIPT:1, NOSCRIPT:1, TEMPLATE:1 }
+  var UNSUPPORTED = { IFRAME:1, OBJECT:1, EMBED:1 }
+  var ON_ATTR = /^on/i
+  var snapStats = { scripts: 0, unsupported: 0, images: 0 }
+  function cleanNode(node) {
+    if (!node || node.nodeType !== 1) return
+    var tag = node.tagName.toUpperCase()
+    if (tag === 'SCRIPT') snapStats.scripts++
+    if (tag === 'IMG') snapStats.images++
+    if (UNSUPPORTED[tag]) {
+      snapStats.unsupported++
+      var src = node.getAttribute && (node.getAttribute('src') || node.getAttribute('data')) || ''
+      var mark = document.createElement('div')
+      mark.setAttribute('data-ck-unsupported', '')
+      mark.textContent = '[未捕获] ' + tag.toLowerCase() + (src ? ' · ' + src : '')
+      node.parentNode && node.parentNode.replaceChild(mark, node)
+      return
+    }
+    if (STRIP[tag]) { node.parentNode && node.parentNode.removeChild(node); return }
+    var attrs = node.attributes || []
+    for (var i = attrs.length - 1; i >= 0; i--) {
+      var n = attrs[i].name
+      if (ON_ATTR.test(n) || n === 'srcdoc') node.removeAttribute(n)
+    }
+    var kids = Array.prototype.slice.call(node.children || [])
+    for (var j = 0; j < kids.length; j++) cleanNode(kids[j])
+  }
+  function captureSnapshot(kind) {
+    try {
+      var root = document.documentElement
+      if (!root) return
+      snapStats = { scripts: 0, unsupported: 0, images: 0 }
+      var clone = root.cloneNode(true)
+      cleanNode(clone)
+      var html = '<!DOCTYPE html>' + clone.outerHTML
+      if (html === lastHtml) return
+      lastHtml = html
+      send('snapshot', { html: html, url: location.href, kind: kind || 'auto', stats: snapStats })
+    } catch (e) {}
+  }
+  function scheduleSnapshot() {
+    if (snapTimer) clearTimeout(snapTimer)
+    snapTimer = setTimeout(function () { snapTimer = null; captureSnapshot('auto') }, 300)
+  }
+  // 用户操作后强制采一帧，保证每个 action 都有对应快照
+  ;['click', 'input', 'change', 'submit'].forEach(function (evt) {
+    document.addEventListener(evt, function () {
+      setTimeout(function () { captureSnapshot(evt) }, 60)
+    }, false)
+  })
+  window.addEventListener('load', function () { setTimeout(function () { captureSnapshot('load') }, 120) })
+  if (document.readyState === 'complete') setTimeout(function () { captureSnapshot('init') }, 120)
+  // console 由 CDP 的 Runtime.consoleAPICalled / exceptionThrown / Log.entryAdded 统一捕获，
+  // 不在注入脚本里重复包装，避免同一条日志出现两次。
+  window.__ckRecorderReady = true
+})()
+`
+
+/**
+ * 创建并开始一次录制会话。
+ * options: { url, executablePath, headless, maskSensitive, inlineMedia, snapshotFull,
+ *            excludePatterns, maxBytes, viewport, debugPort, onEvent }
+ * 返回 session 对象：{ id, status, stop(), snapshot() }。
+ */
+export async function startSession(options) {
+  const opts = options || {}
+  const startedAt = Date.now()
+  const browser = await launchBrowser({ executablePath: opts.executablePath, headless: opts.headless })
+  const tracker = new NetworkTracker()
+
+  const state = {
+    id: 'rec-' + startedAt.toString(36) + '-' + Math.random().toString(36).slice(2, 7),
+    status: 'running', startedAt,
+    actions: [], domChanges: [], snapshots: [], console: [], requests: new Map(),
+    rawRequestIds: [], pageUrl: normalizeTargetUrl(opts.url), navigations: [],
+    targets: new Map(), primaryTargetId: ''
+  }
+  let primaryClient = null
+  let browserEvents = null
+  let targetTimer = null
+  const tabUrl = (targetId) => {
+    const t = state.targets.get(targetId)
+    return t ? t.url : ''
+  }
+  function recordNavigation(targetId, url) {
+    if (!url || url === 'about:blank') return
+    // Target 事件与 Page.frameNavigated 可能报同一导航，短窗内去重。
+    const now = Date.now() - startedAt
+    if (state.navigations.some((n) => n.targetId === targetId && n.url === url && now - n.t < 1200)) return
+    state.navigations.push({ url, targetId, tabUrl: url, t: now })
+  }
+
+  /** 给每个页面 target 挂同一套事件，所有标签页合并进一条时间轴。 */
+  function wirePageClient(client, targetId) {
+    const meta = { client, targetId }
+    client.on('Runtime.bindingCalled', (p) => {
+      if (p.name !== '__ckRecorderPush') return
+      try {
+        const msg = JSON.parse(p.payload)
+        const item = Object.assign({
+          t: Date.now() - startedAt, targetId, tabUrl: tabUrl(targetId)
+        }, msg.data)
+        item.targetId = targetId
+        item.tabUrl = tabUrl(targetId)
+        if (msg.type === 'action') state.actions.push(item)
+        else if (msg.type === 'dom') state.domChanges.push(item)
+        else if (msg.type === 'console') state.console.push(item)
+        else if (msg.type === 'snapshot') {
+          // item.t 用到达时间覆盖，保证与操作/网络/console 同一时间轴
+          item.t = Date.now() - startedAt
+          state.snapshots.push(item)
+          if (state.snapshots.length > MAX_SNAPSHOTS) state.snapshots.shift()
+        }
+        if (opts.onEvent) opts.onEvent(msg.type, item)
+      } catch (e) { /* 坏 payload 忽略，不吞没有效事件 */ }
+    })
+
+    client.on('Network.requestWillBeSent', (p) => {
+      tracker.onRequestWillBeSent(p, meta)
+      state.rawRequestIds.push(requestKey(targetId, p && p.requestId))
+    })
+    client.on('Network.requestWillBeSentExtraInfo', (p) => tracker.onExtraInfo(p, meta))
+    client.on('Network.responseReceivedExtraInfo', (p) => tracker.onExtraInfo(p, meta))
+    client.on('Network.responseReceived', (p) => tracker.onResponseReceived(p, meta))
+    client.on('Network.loadingFinished', (p) => tracker.onLoadingFinished(p, meta))
+    client.on('Network.loadingFailed', (p) => tracker.onLoadingFailed(p, meta))
+
+    // console：Runtime 与 Log 双通道，避免漏网络错误 / 安全警告；按开关脱敏
+    const logConsole = (level, text) => {
+      state.console.push({
+        t: Date.now() - startedAt, level,
+        text: maskConsoleText(text, !!opts.maskSensitive), targetId, tabUrl: tabUrl(targetId)
+      })
+    }
+    client.on('Runtime.consoleAPICalled', (p) => {
+      if (!p) return
+      const text = (p.args || []).map((a) => a.value !== undefined ? String(a.value) : (a.description || a.type)).join(' ')
+      logConsole(p.type || 'log', text)
+    })
+    client.on('Runtime.exceptionThrown', (p) => {
+      logConsole('error', (p && p.exceptionDetails && p.exceptionDetails.text) || 'exception')
+    })
+    client.on('Log.entryAdded', (p) => {
+      const e = p && p.entry
+      if (!e) return
+      logConsole(e.level || 'log', e.text || '')
+    })
+
+    client.on('Page.frameNavigated', (p) => {
+      if (p && p.frame && p.frame.parentId) return // 只注主框架，子框架显式不承诺
+      const url = (p && p.frame && p.frame.url) || ''
+      if (url && url !== 'about:blank') {
+        const rec = state.targets.get(targetId)
+        if (rec) rec.url = url
+        // 主标签地址作为导出 base；新标签页地址进 navigations / 每条事件的 tabUrl。
+        if (targetId === state.primaryTargetId) state.pageUrl = url
+        recordNavigation(targetId, url)
+      }
+      inject(client).catch(() => {})
+    })
+  }
+
+  async function enableDomains(client) {
+    await client.send('Page.enable')
+    await client.send('Runtime.enable')
+    await client.send('Network.enable')
+    await client.send('Log.enable')
+    await client.send('Runtime.addBinding', { name: '__ckRecorderPush' })
+  }
+
+  async function inject(client) {
+    await client.send('Page.addScriptToEvaluateOnNewDocument', { source: INJECT_SCRIPT })
+    await client.send('Runtime.evaluate', { expression: INJECT_SCRIPT, includeCommandLineAPI: false })
+  }
+
+  function isRecordableTarget(target) {
+    const url = String((target && target.url) || '')
+    // 浏览器自身页面与扩展页不属于用户操作对象，不接入时间轴。
+    return !/^(?:edge|chrome|devtools):/i.test(url) && !/^chrome-extension:/i.test(url)
+  }
+
+  async function attachTarget(target) {
+    if (!target || !target.webSocketDebuggerUrl || state.targets.has(target.id)) return
+    const client = new CdpClient(target.webSocketDebuggerUrl)
+    state.targets.set(target.id, { client, url: target.url || '', primary: false })
+    try {
+      await client.connect()
+      wirePageClient(client, target.id)
+      await enableDomains(client)
+      await inject(client)
+      if (target.webSocketDebuggerUrl === browser.wsUrl) {
+        primaryClient = client
+        state.primaryTargetId = target.id
+        state.targets.get(target.id).primary = true
+        if (target.url && target.url !== 'about:blank') state.pageUrl = target.url
+      } else if (target.url && target.url !== 'about:blank') {
+        // 新标签页打开时即登记导航；后续该页内导航由 Page.frameNavigated 继续追加。
+        recordNavigation(target.id, target.url)
+      }
+    } catch (e) {
+      state.targets.delete(target.id)
+      client.close()
+      throw e
+    }
+  }
+
+  /** 发现 target=_blank / window.open 打开的新标签页；定时轮询是浏览器事件之外的兜底。 */
+  async function discoverTargets() {
+    try {
+      const res = await fetch('http://127.0.0.1:' + browser.port + '/json/list')
+      if (!res.ok) return
+      const list = await res.json()
+      const pages = list.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl && isRecordableTarget(t))
+      const seen = new Set()
+      for (const t of pages) {
+        seen.add(t.id)
+        const known = state.targets.get(t.id)
+        if (!known) await attachTarget(t)
+        else if (t.url && t.url !== known.url) {
+          known.url = t.url
+          recordNavigation(t.id, t.url)
+        }
+      }
+      for (const [id, rec] of [...state.targets]) {
+        if (id !== state.primaryTargetId && !seen.has(id)) {
+          try { rec.client.close() } catch (e) {}
+          state.targets.delete(id)
+        }
+      }
+    } catch (e) { /* 发现失败不影响已附着标签页继续录制 */ }
+  }
+
+  async function watchTargets() {
+    if (!browser.browserWsUrl) return
+    browserEvents = new CdpClient(browser.browserWsUrl)
+    await browserEvents.connect()
+    await browserEvents.send('Target.setDiscoverTargets', { discover: true })
+    browserEvents.on('Target.targetCreated', (p) => {
+      if (p && p.targetInfo && p.targetInfo.type === 'page' && isRecordableTarget(p.targetInfo)) {
+        discoverTargets().catch(() => {})
+      }
+    })
+    browserEvents.on('Target.targetDestroyed', (p) => {
+      const rec = p && state.targets.get(p.targetId)
+      if (!rec || rec.primary) return
+      try { rec.client.close() } catch (e) {}
+      state.targets.delete(p.targetId)
+    })
+    browserEvents.on('Target.targetInfoChanged', (p) => {
+      const info = p && p.targetInfo
+      if (!info) return
+      const rec = state.targets.get(info.targetId)
+      if (rec && info.url) {
+        rec.url = info.url
+        recordNavigation(info.targetId, info.url)
+      } else if (info.type === 'page' && isRecordableTarget(info)) {
+        discoverTargets().catch(() => {})
+      }
+    })
+  }
+
+  function closeAll() {
+    if (targetTimer) { clearInterval(targetTimer); targetTimer = null }
+    for (const rec of state.targets.values()) {
+      try { rec.client.close() } catch (e) {}
+    }
+    state.targets.clear()
+    try { browserEvents && browserEvents.close() } catch (e) {}
+    try { browser.close() } catch (e) {}
+  }
+
+  try {
+    await watchTargets()
+    await discoverTargets()
+    if (!primaryClient) throw new Error('浏览器已启动但无法附着主标签页')
+    targetTimer = setInterval(() => { discoverTargets().catch(() => {}) }, 150)
+    if (state.pageUrl !== 'about:blank') {
+      await primaryClient.send('Page.navigate', { url: state.pageUrl })
+    }
+  } catch (e) {
+    closeAll()
+    throw e
+  }
+
+  /** 生成最终导出数据（含对账标注、内联资源映射 _resourcesContent）。 */
+  async function buildExport() {
+    const base = state.pageUrl && state.pageUrl !== 'about:blank' ? state.pageUrl : 'http://localhost/'
+    const mask = !!opts.maskSensitive
+    const inlineOn = opts.inlineMedia !== false
+    // 完整快照默认开启：不按体积截断 DOM；关闭时保留旧的 3MB 保护。
+    const snapshotFull = opts.snapshotFull !== false
+    const snapshotMaxBytes = snapshotFull ? SNAPSHOT_MAX_BYTES : SNAPSHOT_FALLBACK_MAX_BYTES
+    const maxBytes = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : 2 * 1024 * 1024
+    const records = tracker.snapshot()
+    const requests = []
+    const resourceList = []
+    // 每条请求只取一次 body：文本（JSON 展示）+ 原始 CDP 结果（base64 内联）共用。
+    const rawByRequest = new Map()
+
+    for (const rec of records) {
+      let rawResult = null
+      let body = ''
+      if (rec.finished && !rec.failed) {
+        try {
+          // requestId 只在单个 target 内唯一；必须回到发起请求的标签页连接取 body。
+          const owner = rec.client || primaryClient
+          const requestId = rec.rawRequestId || rec.requestId
+          rawResult = await owner.send('Network.getResponseBody', { requestId })
+          rawByRequest.set(rec.requestId, rawResult)
+          body = decodeResponseBody(rawResult)
+        } catch (e) {
+          rec.unreachable = true
+          rec.reason = 'body 获取失败：' + (e.message || 'unknown')
+        }
+      }
+      const url = absolutizeUrl(rec.url, base)
+      // 回放不执行脚本/不解码图片，超大文本与二进制响应体只留预览，避免单 HTML 膨胀；
+      // 内联资源仍从 rawByRequest 取完整 base64，快照渲染保真不受影响。
+      const slim = slimResponseBody(maskBody(body, mask), rec.mimeType)
+      requests.push({
+        requestId: rec.requestId,
+        targetId: rec.targetId || 'main', tabUrl: tabUrl(rec.targetId) || rec.documentURL || '',
+        t: rec.t ? rec.t - startedAt : 0,
+        url, method: rec.method, status: rec.status,
+        mimeType: rec.mimeType,
+        requestHeaders: maskHeaders(Object.assign({}, rec.headers, rec.extra && rec.extra.headers), mask),
+        responseHeaders: maskHeaders(rec.responseHeaders || {}, mask),
+        requestBody: maskBody(rec.postData || '', mask),
+        responseBody: slim.body,
+        bodyTruncated: slim.bodyTruncated,
+        bodyNote: slim.bodyNote || (body ? '' : '响应体为空或录制时未捕获'),
+        redirects: rec.redirects || [],
+        timing: rec.timing || null,
+        encodedDataLength: rec.encodedDataLength || 0,
+        initiator: rec.initiator || null,
+        documentURL: rec.documentURL || '',
+        fromCache: !!(rec.fromDiskCache || rec.fromPrefetchCache),
+        unreachable: !!rec.unreachable,
+        reason: rec.reason || ''
+      })
+      if (isInlineableResource(url, rec.mimeType) || /css|stylesheet/i.test(rec.mimeType || '') ||
+          /\.(png|jpe?g|gif|webp|svg|woff2?|ttf|otf|css)(\?|$)/i.test(url)) {
+        const rawSize = rawResult && rawResult.body ? String(rawResult.body).length : 0
+        resourceList.push({ url, size: rawSize, mimeType: rec.mimeType || '', requestId: rec.requestId })
+      }
+    }
+
+    const plan = planResources(resourceList, {
+      inline: inlineOn, exclude: opts.excludePatterns || [], maxBytes
+    })
+    for (const skip of plan.skipped) {
+      requests.push(unreachableRecord('res-' + skip.url, skip.url, skip.reason))
+    }
+
+    // 构建内联映射。CSS 始终内联（DOM 渲染保真需要），图片/字体/媒体按 plan.inline 决定。
+    const inlineSet = new Set(plan.inline)
+    const resourceMap = {} // url -> data URI（给 img src 替换）
+    const cssMap = {}       // url -> CSS 文本（给 <link> 转 <style>）
+    const excludedSet = new Set(plan.external)
+    for (const r of resourceList) {
+      const isCss = /css/i.test(r.mimeType) || /\.css(\?|$)/i.test(r.url)
+      // CSS 不受 inline 开关影响；其它资源必须在内联名单里。
+      if (!isCss && !inlineSet.has(r.url)) continue
+      if (excludedSet.has(r.url) && !isCss) continue
+      const rawResult = rawByRequest.get(r.requestId)
+      if (!rawResult) continue
+      if (isCss) cssMap[r.url] = decodeResponseBody(rawResult)
+      else {
+        const uri = toDataUri(rawResult, r.mimeType)
+        if (uri) resourceMap[r.url] = uri
+      }
+    }
+
+    // 快照后处理：绝对化 URL → 注入内联 CSS → 图片换 data URI → 体积保护。
+    const snapshots = state.snapshots.map((s) => {
+      let html = absolutizeHtmlUrls(s.html || '', s.url || base)
+      html = inlineStylesheets(html, cssMap)
+      if (inlineOn) html = inlineResourceUrls(html, resourceMap)
+      const guarded = guardHtmlSize(html, snapshotMaxBytes)
+      return {
+        t: s.t, url: s.url || '', targetId: s.targetId || 'main', tabUrl: s.tabUrl || s.url || '',
+        kind: s.kind || 'auto', html: guarded.html,
+        truncated: guarded.truncated, stylesDropped: guarded.stylesDropped || 0,
+        hiddenBlocksDropped: guarded.hiddenBlocksDropped || 0
+      }
+    })
+
+    const reconciliation = reconcileEvents(state.rawRequestIds, requests)
+    const data = {
+      version: 1,
+      meta: {
+        id: state.id, url: state.pageUrl, startedAt,
+        durationMs: Date.now() - startedAt,
+        masked: mask, inlineMedia: inlineOn, snapshotFull,
+        pages: [...new Set(state.navigations.map((n) => n.url).filter((u) => u && u !== 'about:blank'))]
+      },
+      actions: state.actions,
+      domChanges: state.domChanges,
+      snapshots,
+      navigations: state.navigations,
+      console: state.console,
+      network: requests.map((r) => Object.assign({}, r, {
+        type: networkType(r),
+        durationMs: r.timing && r.timing.sendEnd != null && r.timing.receiveHeadersEnd != null
+          ? Math.max(0, Math.round((r.timing.receiveHeadersEnd - r.timing.sendEnd) * 1000)) : 0,
+        size: r.encodedDataLength || 0
+      })),
+      reconciliation,
+      resources: { inline: plan.inline, external: plan.external, skipped: plan.skipped },
+      _resourcesContent: resourceMap
+    }
+    return data
+  }
+
+  return {
+    id: state.id,
+    get status() { return state.status },
+    snapshot: () => ({
+      id: state.id, status: state.status,
+      actions: state.actions.length, console: state.console.length,
+      requests: state.rawRequestIds.length, tabs: state.targets.size, browserPort: browser.port
+    }),
+    buildExport,
+    /**
+     * 录制中导航到新网址（免网址启动后使用）。主框架外的子框架导航不处理。
+     */
+    async navigate(url) {
+      if (state.status !== 'running') throw new Error('会话未在录制中')
+      const target = normalizeTargetUrl(url)
+      await primaryClient.send('Page.navigate', { url: target })
+      // 导航记录统一由 Page.frameNavigated 事件写入，此处不重复 push。
+      return { url: target, navigations: state.navigations.length }
+    },
+    async stop() {
+      if (state.status !== 'running') return null
+      state.status = 'stopping'
+      const data = await buildExport()
+      state.status = 'stopped'
+      closeAll()
+      return data
+    },
+    async abort() {
+      state.status = 'aborted'
+      closeAll()
+    }
+  }
+}
