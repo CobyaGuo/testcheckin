@@ -8,7 +8,7 @@
 // 这里在 tracing.stop() 封口后重写 trace.zip：只改 frame-snapshot 的 body
 // 内联 style，其余条目（screencast / resources / network / stacks）原样保留。
 import fs from 'node:fs'
-import { unzipSync, zipSync, strFromU8, strToU8 } from 'fflate'
+import { unzipSync, zipSync, strFromU8, strToU8 } from '../vendor/fflate.mjs'
 
 const VIS_HIDDEN = /(?:^|;)\s*visibility\s*:\s*(?:hidden|collapse)\s*(?:!important)?\s*(?=;|$)/gi
 

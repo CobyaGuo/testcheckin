@@ -84,23 +84,35 @@ export class PlaywrightSession {
       delete launchOpts.channel
       launchOpts.executablePath = this.opts.executablePath
     }
-    this.browser = await chromium.launch(launchOpts)
 
+    // 持久化 user data dir：用 launchPersistentContext 复用用户自己的 profile（登录态 / Cookie）。
+    // 关键差异：它【直接返回 context】，且该 context 关闭即关闭浏览器；不存在独立 browser 引用。
+    // 绝不删除这个目录——它是用户数据，本程序只在临时 trace 目录上做清理。
+    this.persistent = this.opts.useUserDataDir === true && !!this.opts.userDataDir
     const contextOpts = {}
     // 最大化窗口需要 viewport:null（跟随系统窗口尺寸），否则 Playwright 会强制固定视口。
     if (this.maximized) contextOpts.viewport = null
-    if (this.stealth && this.opts.headless === true) {
-      // 无头 UA 含 HeadlessChrome，换成普通 Chrome（探测在 tracing.start 之前，不进 trace）。
-      try {
-        const probe = await this.browser.newContext()
+
+    if (this.persistent) {
+      // 持久化模式的 context 选项需与 launch 选项一起传给 launchPersistentContext。
+      const persistentOpts = Object.assign({}, launchOpts, contextOpts)
+      this.context = await chromium.launchPersistentContext(this.opts.userDataDir, persistentOpts)
+    } else {
+      this.browser = await chromium.launch(launchOpts)
+      if (this.stealth && this.opts.headless === true) {
+        // 无头 UA 含 HeadlessChrome，换成普通 Chrome（探测在 tracing.start 之前，不进 trace）。
+        // 仅临时 context 模式探测：持久模式没有独立 browser.newContext()，跳过即可。
         try {
-          const probePage = await probe.newPage()
-          const ua = await probePage.evaluate(() => navigator.userAgent)
-          if (/HeadlessChrome\//.test(ua)) contextOpts.userAgent = ua.replace('HeadlessChrome/', 'Chrome/')
-        } finally { await probe.close() }
-      } catch (e) { /* UA 探测失败不影响录制，保留原样即可 */ }
+          const probe = await this.browser.newContext()
+          try {
+            const probePage = await probe.newPage()
+            const ua = await probePage.evaluate(() => navigator.userAgent)
+            if (/HeadlessChrome\//.test(ua)) contextOpts.userAgent = ua.replace('HeadlessChrome/', 'Chrome/')
+          } finally { await probe.close() }
+        } catch (e) { /* UA 探测失败不影响录制，保留原样即可 */ }
+      }
+      this.context = await this.browser.newContext(contextOpts)
     }
-    this.context = await this.browser.newContext(contextOpts)
     // 页面操作与导航统一用 UI 设置的超时，避免慢站点 30s 默认超时误判失败。
     this.context.setDefaultTimeout(this.timeoutMs)
     this.context.setDefaultNavigationTimeout(this.timeoutMs)
@@ -230,6 +242,8 @@ export class PlaywrightSession {
       browser: this.opts.channel || (this.opts.executablePath ? 'custom' : 'chromium'),
       stealth: this.stealth === true,
       maximized: this.maximized === true,
+      persistent: this.persistent === true,
+      userDataDir: this.persistent ? String(this.opts.userDataDir || '') : '',
       timeoutMs: this.timeoutMs,
       recorderPanel: this.recorderPanel === true,
       actionProbe: this.actionProbe === true,
@@ -262,7 +276,8 @@ export class PlaywrightSession {
       throw new Error('trace 封口失败：' + (e && e.message || e))
     }
     try { await this.context.close() } catch (e) {}
-    try { await this.browser.close() } catch (e) {}
+    // 持久模式下 launchPersistentContext 直接返回 context、无独立 browser 引用；关闭 context 即关闭浏览器。
+    if (this.browser) { try { await this.browser.close() } catch (e) {} }
     if (!fs.existsSync(this.traceFile)) throw new Error('封口完成但未生成 trace.zip')
     // 导航瞬间的快照可能带着页面尚未解除的 body visibility:hidden，
     // Trace Viewer 默认选中首个 action 就会整片空白。封口后原地清理，
@@ -289,6 +304,7 @@ export class PlaywrightSession {
     try { if (this.context) await this.context.close() } catch (e) {}
     try { if (this.browser) await this.browser.close() } catch (e) {}
     this.state = 'aborted'
+    // 只删本程序的临时 trace 目录；持久 userDataDir 是用户数据，绝不触碰。
     safeRm(this.tmpDir)
   }
 

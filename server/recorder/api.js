@@ -15,6 +15,7 @@ import { createSession, detectChannels, openTraceViewer } from './playwrightSess
 import { startSession } from './session.js'
 import { DEFAULT_BROWSER_PATHS } from './cdp.js'
 import { buildReplayHtml } from './exportHtml.js'
+import { systemDefaultUserDataDir } from './profileDir.js'
 
 const ENGINES = ['playwright-trace', 'cdp-html']
 const DEFAULT_ENGINE = 'playwright-trace'
@@ -83,6 +84,9 @@ let configStore = {
   engine: DEFAULT_ENGINE,
   executablePath: '', channel: 'msedge', headless: false, url: '', stealth: true,
   maximized: true, timeoutMs: 30000,
+  // 持久化 user data dir：默认关闭（每次临时隔离、结束即删）。
+  // 开启时用 userDataDir 指定的用户目录复用登录态，结束【绝不删除】。
+  useUserDataDir: false, userDataDir: '',
   maskSensitive: false, inlineMedia: true, snapshotFull: true,
   excludePatterns: '', maxBytes: 2 * 1024 * 1024
 }
@@ -140,10 +144,15 @@ export async function handleRecorderApi(req, res, url) {
       const pw = detectChannels()
       return json(res, 200, {
         ok: true, service: 'recorder', engine: configStore.engine, engines: ENGINES,
-        browsers: Object.assign({}, pw, browserStatus()), cdp: true
+        browsers: Object.assign({}, pw, browserStatus()), cdp: true,
+        // UI 据此预填 user data dir 输入框（默认系统 profile 路径，按当前 channel）。
+        defaultUserDataDir: systemDefaultUserDataDir(configStore.channel || 'msedge')
       })
     }
-    if (rel === 'config' && method === 'GET') return json(res, 200, { ok: true, config: configStore })
+    if (rel === 'config' && method === 'GET') return json(res, 200, {
+      ok: true, config: configStore,
+      defaultUserDataDir: systemDefaultUserDataDir(configStore.channel || 'msedge')
+    })
     if (rel === 'config' && method === 'POST') {
       const body = await readJson(req)
       configStore = Object.assign({}, configStore, body.config || {})
@@ -153,6 +162,11 @@ export async function handleRecorderApi(req, res, url) {
       const body = await readJson(req)
       const cfg = Object.assign({}, configStore, body.options || {})
       const engine = engineOf(cfg.engine)
+      // 持久化 user dir：开启但路径为空时回退到系统默认 profile。
+      const useUserDataDir = cfg.useUserDataDir === true
+      const userDataDir = useUserDataDir
+        ? String(cfg.userDataDir || '').trim() || systemDefaultUserDataDir(cfg.channel || 'msedge')
+        : ''
       let session
       if (engine === 'cdp-html') {
         // 老方案：原生 CDP 连本机 Edge/Chrome，停止时汇总 DOM 快照 / 网络 / console 导出单 HTML。
@@ -160,6 +174,8 @@ export async function handleRecorderApi(req, res, url) {
           url: body.url || cfg.url || 'about:blank',
           executablePath: cfg.executablePath || browserPathFor(cfg.channel),
           headless: cfg.headless === true,
+          // 传空则 cdp.js 走临时隔离目录；传路径则用该目录且结束不删除。
+          userDataDir,
           maskSensitive: !!cfg.maskSensitive,
           inlineMedia: cfg.inlineMedia !== false,
           snapshotFull: cfg.snapshotFull !== false,
@@ -175,7 +191,10 @@ export async function handleRecorderApi(req, res, url) {
           headless: cfg.headless === true,
           stealth: cfg.stealth !== false,
           maximized: cfg.maximized !== false,
-          timeoutMs: cfg.timeoutMs
+          timeoutMs: cfg.timeoutMs,
+          // 持久化模式下 Playwright 改用 launchPersistentContext 复用该目录。
+          useUserDataDir,
+          userDataDir
         })
         await session.start()
       }

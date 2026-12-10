@@ -66,15 +66,22 @@ export function findFreePort(start) {
 }
 
 /**
- * 启动浏览器：--remote-debugging-port + 临时 user-data-dir（隔离）。
- * 返回 { child, port, wsUrl, userDataDir, close() }。
+ * 启动浏览器：--remote-debugging-port + user-data-dir。
+ * 默认用临时隔离目录（结束即删）；opts.userDataDir 指定时用该目录并【绝不删除】
+ * ——用于复用登录态 / Cookie 的持久化录制。
+ * 返回 { child, port, wsUrl, userDataDir, ownsUserDataDir, close() }。
  */
 export async function launchBrowser(options) {
   const opts = options || {}
   const executablePath = detectBrowser(opts.executablePath)
   if (!executablePath) throw new Error('未找到 Edge/Chrome，请在录制器界面手动指定路径')
   const port = await findFreePort(opts.debugPort || 9222)
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ck-recorder-'))
+  // own=true 仅当目录由本程序创建——只有此时 close()/失败分支才允许删除。
+  // 用户指定的持久化目录 own=false，任何路径都不走进 fs.rmSync。
+  const ownUserDataDir = !opts.userDataDir
+  const userDataDir = ownUserDataDir
+    ? fs.mkdtempSync(path.join(os.tmpdir(), 'ck-recorder-'))
+    : String(opts.userDataDir)
   const args = [
     '--remote-debugging-port=' + port,
     '--user-data-dir=' + userDataDir,
@@ -127,16 +134,17 @@ export async function launchBrowser(options) {
   }
   if (!pageWs) {
     try { child.kill() } catch (e) {}
-    fs.rmSync(userDataDir, { recursive: true, force: true })
+    if (ownUserDataDir) { try { fs.rmSync(userDataDir, { recursive: true, force: true }) } catch (e) {} }
     throw new Error('浏览器已启动但无法获取页面调试端点')
   }
   const wsUrl = pageWs
 
   return {
-    child, port, wsUrl, browserWsUrl: browserWs, userDataDir,
+    child, port, wsUrl, browserWsUrl: browserWs, userDataDir, ownsUserDataDir: ownUserDataDir,
     close() {
       try { child.kill() } catch (e) {}
-      try { fs.rmSync(userDataDir, { recursive: true, force: true }) } catch (e) {}
+      // 持久化目录（用户自己的 profile）绝不删除；只清理本程序自建的临时目录。
+      if (ownUserDataDir) { try { fs.rmSync(userDataDir, { recursive: true, force: true }) } catch (e) {} }
     }
   }
 }

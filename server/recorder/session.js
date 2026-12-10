@@ -126,7 +126,12 @@ const INJECT_SCRIPT = `
 export async function startSession(options) {
   const opts = options || {}
   const startedAt = Date.now()
-  const browser = await launchBrowser({ executablePath: opts.executablePath, headless: opts.headless })
+  const browser = await launchBrowser({
+    executablePath: opts.executablePath,
+    headless: opts.headless,
+    // 持久化 user dir：传值时用它并结束不删除；空则临时隔离目录。
+    userDataDir: opts.userDataDir || ''
+  })
   const tracker = new NetworkTracker()
 
   const state = {
@@ -521,7 +526,9 @@ export async function startSession(options) {
       id: state.id, status: state.status,
       actions: state.actions.length, console: state.console.length,
       snapshots: state.snapshots.length,
-      requests: state.rawRequestIds.length, tabs: state.targets.size, browserPort: browser.port
+      requests: state.rawRequestIds.length, tabs: state.targets.size, browserPort: browser.port,
+      persistent: browser.ownsUserDataDir === false,
+      userDataDir: browser.ownsUserDataDir === false ? String(browser.userDataDir || '') : ''
     }),
     buildExport,
     /**
