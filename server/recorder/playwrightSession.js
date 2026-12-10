@@ -1,0 +1,211 @@
+// server/recorder/playwrightSession.js — 边操作边生成 trace 的录制会话
+//
+// 直接在当前进程启动 Playwright browser + context：
+//   - start() 时 openPage 之前就 context.tracing.start()，操作过程实时写盘；
+//   - context._showRecorder() 显示官方录制面板并产出脚本（保留脚本便于查看操作序列）；
+//   - stop() 只调用 tracing.stop({ path }) 封口，毫秒级完成，不再从头重放脚本。
+// 这样停止等待与录制时长无关，也不用担心长脚本重放失败。
+// 本模块只依赖 playwright（devDependency，本机方案随 Node 服务一起安装）。
+
+import { chromium } from 'playwright'
+import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+// 项目是 ESM（type:module），但 playwright/cli.js 是 CommonJS；用 createRequire 解析其路径。
+const require = createRequire(import.meta.url)
+
+/** 生成会话 ID，沿用旧格式便于前端复用。 */
+function newId() {
+  return 'rec-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+}
+
+/** 干净删除临时目录（仅本模块在 os.tmpdir 下自建的目录）。 */
+function safeRm(dir) {
+  try { if (dir && dir.startsWith(os.tmpdir())) fs.rmSync(dir, { recursive: true, force: true }) } catch (e) {}
+}
+
+/**
+ * 录制会话：持有 browser/context，tracing 从 start 起持续写盘，stop 只封口。
+ * 显式区分状态，任何关键步骤失败都抛错，不静默产出残缺 trace。
+ */
+export class PlaywrightSession {
+  constructor(id, opts) {
+    this.id = id
+    this.opts = opts || {}
+    this.tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ck-pwtrace-'))
+    this.traceDir = path.join(this.tmpDir, 'traces')
+    this.scriptFile = path.join(this.tmpDir, 'recorded.js')
+    this.traceFile = path.join(this.tmpDir, 'trace.zip')
+    this.browser = null
+    this.context = null
+    this.state = 'starting'
+    this.result = null
+    this.startedAt = Date.now()
+  }
+
+  async start() {
+    fs.mkdirSync(this.traceDir, { recursive: true })
+    // 反自动化检测（默认开启）：很多站点会拦截 navigator.webdriver=true 的浏览器。
+    // 实测单靠去掉 --enable-automation 无效（CDP 连接本身就会设 webdriver），
+    // 必须用 --disable-blink-features=AutomationControlled 关掉底层标志，
+    // 再删掉 Navigator.prototype.webdriver，让 'webdriver' in navigator 也为 false。
+    this.stealth = this.opts.stealth !== false
+    const launchOpts = {
+      channel: this.opts.channel || undefined,
+      headless: this.opts.headless === true,
+      tracesDir: this.traceDir
+    }
+    if (this.stealth) {
+      // 去掉窗口顶部「正受到自动测试软件控制」提示条；真正的隐藏靠下面的 blink 参数。
+      launchOpts.ignoreDefaultArgs = ['--enable-automation']
+      launchOpts.args = ['--disable-blink-features=AutomationControlled']
+    }
+    // 手动指定可执行路径时优先用它，且不传 channel（两者互斥）。
+    if (this.opts.executablePath) {
+      delete launchOpts.channel
+      launchOpts.executablePath = this.opts.executablePath
+    }
+    this.browser = await chromium.launch(launchOpts)
+
+    const contextOpts = {}
+    if (this.stealth && this.opts.headless === true) {
+      // 无头 UA 含 HeadlessChrome，换成普通 Chrome（探测在 tracing.start 之前，不进 trace）。
+      try {
+        const probe = await this.browser.newContext()
+        try {
+          const probePage = await probe.newPage()
+          const ua = await probePage.evaluate(() => navigator.userAgent)
+          if (/HeadlessChrome\//.test(ua)) contextOpts.userAgent = ua.replace('HeadlessChrome/', 'Chrome/')
+        } finally { await probe.close() }
+      } catch (e) { /* UA 探测失败不影响录制，保留原样即可 */ }
+    }
+    this.context = await this.browser.newContext(contextOpts)
+    if (this.stealth) {
+      // 真人浏览器根本没有 navigator.webdriver 属性；delete 比 defineProperty 更彻底。
+      await this.context.addInitScript(() => {
+        try { delete Navigator.prototype.webdriver } catch (e) {}
+      })
+    }
+
+    // 关键：先开 tracing，再显示 recorder 面板与初始页面，保证首个动作也进 trace。
+    await this.context.tracing.start({
+      screenshots: true,
+      snapshots: true,
+      screencast: true,
+      sources: true,
+      title: '页面录制'
+    })
+    await this.context._showRecorder({
+      language: 'javascript',
+      mode: 'recording',
+      outputFile: this.scriptFile,
+      handleSIGINT: false
+    })
+
+    // 打开起始页：recorder 面板可能已占用 pages[0]，取最后一个空白页或新开一页。
+    const pages = this.context.pages()
+    const page = pages[pages.length - 1] || await this.context.newPage()
+    if (this.opts.url && /^https?:\/\//i.test(this.opts.url)) {
+      await page.goto(this.opts.url)
+    }
+    this.state = 'recording'
+    return this.snapshot()
+  }
+
+  snapshot() {
+    return {
+      id: this.id,
+      state: this.state,
+      url: this.opts.url || '',
+      browser: this.opts.channel || (this.opts.executablePath ? 'custom' : 'chromium'),
+      stealth: this.stealth === true,
+      startedAt: this.startedAt,
+      scriptBytes: fs.existsSync(this.scriptFile) ? fs.statSync(this.scriptFile).size : 0,
+      result: this.result
+    }
+  }
+
+  /** 导航：有 context 后可直接导航到最后一页；无有效 URL 时显式报错。 */
+  async navigate(url) {
+    if (this.state !== 'recording' || !this.context) throw new Error('会话未在录制中')
+    if (!/^https?:\/\//i.test(String(url || ''))) throw new Error('无效网址，需以 http:// 或 https:// 开头')
+    const pages = this.context.pages()
+    const page = pages[pages.length - 1] || await this.context.newPage()
+    await page.goto(url)
+    return { url, note: '已在录制窗口导航到该网址' }
+  }
+
+  /** 停止：只封口 trace 并关闭浏览器，不再重放脚本。 */
+  async stop() {
+    if (this.state !== 'recording') throw new Error('会话未在录制中')
+    this.state = 'finalizing'
+    const t0 = Date.now()
+    try {
+      await this.context.tracing.stop({ path: this.traceFile })
+    } catch (e) {
+      this.state = 'recording'
+      throw new Error('trace 封口失败：' + (e && e.message || e))
+    }
+    try { await this.context.close() } catch (e) {}
+    try { await this.browser.close() } catch (e) {}
+    if (!fs.existsSync(this.traceFile)) throw new Error('封口完成但未生成 trace.zip')
+    const bytes = fs.statSync(this.traceFile).size
+    if (bytes < 500) throw new Error('trace.zip 异常过小（' + bytes + 'B），可能没有录到内容')
+    const script = fs.existsSync(this.scriptFile) ? fs.readFileSync(this.scriptFile, 'utf8') : ''
+    this.state = 'done'
+    this.result = {
+      traceBytes: bytes,
+      scriptBytes: Buffer.byteLength(script, 'utf8'),
+      script: script,
+      stopMs: Date.now() - t0,
+      durationMs: Date.now() - this.startedAt
+    }
+    return this.snapshot()
+  }
+
+  tracePath() { return this.traceFile }
+
+  async abort() {
+    try { if (this.context) await this.context.close() } catch (e) {}
+    try { if (this.browser) await this.browser.close() } catch (e) {}
+    this.state = 'aborted'
+    safeRm(this.tmpDir)
+  }
+
+  dispose() {
+    if (this.state !== 'done') safeRm(this.tmpDir)
+  }
+}
+
+export function createSession(opts) {
+  return new PlaywrightSession(newId(), opts)
+}
+
+/** 健康检查：确认 playwright 与浏览器通道可用。 */
+export function detectChannels() {
+  const exe = {
+    edge: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    chrome: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
+  }
+  return {
+    edge: fs.existsSync(exe.edge),
+    chrome: fs.existsSync(exe.chrome),
+    playwright: true
+  }
+}
+
+/** 启动官方 trace viewer（带 --port 会在浏览器打开），返回端口便于前端跳转。 */
+export function openTraceViewer(tracePath, port) {
+  const cli = path.join(path.dirname(require.resolve('playwright')), 'cli.js')
+  const child = spawn(process.execPath, [cli, 'show-trace', '--port=' + (port || 0), tracePath], {
+    cwd: process.cwd(),
+    env: { ...process.env },
+    stdio: 'ignore',
+    detached: false
+  })
+  child.unref()
+  return child
+}
