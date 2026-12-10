@@ -168,6 +168,10 @@ export async function startSession(options) {
         item.targetId = targetId
         item.tabUrl = tabUrl(targetId)
         if (msg.type === 'action') {
+          // t 是「时刻」（距录制开始），durationMs 才是「本次操作耗时」。
+          // 点击/选择是瞬时动作记 0；连续 input 合并后按首末时间算真实持续时间。
+          item.firstT = item.t
+          item.durationMs = 0
           // 真人逐字符输入会触发多次 input（2 / 22 / 220 / 2206 / 22066）。
           // 连续同一 target + 同一 path 的 input 合并为一条，value 取最终值；
           // 相邻 1500ms 内才合并，避免把两次独立输入并到一起。
@@ -176,6 +180,7 @@ export async function startSession(options) {
               prev.path === item.path && prev.targetId === item.targetId &&
               item.t - prev.t <= 1500) {
             prev.value = item.value
+            prev.durationMs = Math.max(0, item.t - (prev.firstT != null ? prev.firstT : prev.t))
             prev.t = item.t          // 用最后一次输入时刻，贴合 DOM 快照
             prev.inputs = (prev.inputs || 1) + 1
           } else if (!(item.kind === 'change' && prev && prev.kind === 'input' &&
@@ -183,6 +188,9 @@ export async function startSession(options) {
                        String(prev.value) === String(item.value) && item.t - prev.t <= 1500)) {
             // change 紧随 input 且同值：input 已代表最终值，不再重复记一条。
             state.actions.push(item)
+          } else {
+            // 被合并掉的 change 仍应计入输入耗时，否则输入时长被少算。
+            prev.durationMs = Math.max(prev.durationMs || 0, item.t - (prev.firstT != null ? prev.firstT : prev.t))
           }
         }
         else if (msg.type === 'dom') state.domChanges.push(item)
@@ -483,12 +491,22 @@ export async function startSession(options) {
       snapshots,
       navigations: state.navigations,
       console: state.console,
-      network: requests.map((r) => Object.assign({}, r, {
-        type: networkType(r),
-        durationMs: r.timing && r.timing.sendEnd != null && r.timing.receiveHeadersEnd != null
-          ? Math.max(0, Math.round((r.timing.receiveHeadersEnd - r.timing.sendEnd) * 1000)) : 0,
-        size: r.encodedDataLength || 0
-      })),
+      // CDP 的 wallTime 是 epoch 毫秒，必须换成相对录制开始的时刻，
+      // 否则时间轴/「截至当前」过滤会把所有网络事件判到时间轴之外。
+      // durationMs 取 requestWillBeSent → loadingFinished/Failed 的真实单次耗时，
+      // 拿不到结束事件时才退回响应头区间（CDP timing 单位为秒）。
+      network: requests.map((r) => {
+        const rawT = Number(r.t) || 0
+        const relT = rawT > 1e12 ? Math.max(0, Math.round(rawT - recordStart)) : Math.max(0, Math.round(rawT))
+        const endAt = r.finishedAt != null ? r.finishedAt : (r.failedAt != null ? r.failedAt : null)
+        const durationMs = endAt != null && rawT > 1e12
+          ? Math.max(0, Math.round(endAt - rawT))
+          : (r.timing && r.timing.sendEnd != null && r.timing.receiveHeadersEnd != null
+            ? Math.max(0, Math.round((r.timing.receiveHeadersEnd - r.timing.sendEnd) * 1000)) : 0)
+        return Object.assign({}, r, {
+          t: relT, type: networkType(r), durationMs, size: r.encodedDataLength || 0
+        })
+      }),
       reconciliation,
       resources: { inline: plan.inline, external: plan.external, skipped: plan.skipped },
       _resourcesContent: resourceMap

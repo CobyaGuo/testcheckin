@@ -496,3 +496,31 @@ export function filterNetworkRecords(records, options) {
     return true
   })
 }
+
+/**
+ * 回放时隐藏「未捕获内容」的样式：采集端把 iframe/object/embed 替换为
+ * [data-ck-unsupported] 占位块，旧快照里也可能残留这些原始标签。
+ * 重复属性选择器是为了提高优先级，盖过 prepareSnapshotForReplay 的显示兜底样式。
+ */
+export function hideUncapturedStyle() {
+  return '<style data-ck-hide-uncaptured="1">' +
+    '[data-ck-unsupported][data-ck-unsupported],iframe,object,embed,frame{display:none!important}' +
+    '</style>'
+}
+
+/**
+ * 毫秒转人类可读时刻/时长：<1s 直接 ms，否则 mm:ss.mmm（超过一小时补 h:）。
+ * 回放器与单测共用这一份实现，避免两处口径不一致。
+ */
+export function formatDuration(ms) {
+  const n = Number(ms)
+  if (!isFinite(n)) return '—'
+  const v = Math.max(0, Math.round(n))
+  if (v < 1000) return v + 'ms'
+  const m = Math.floor(v / 60000)
+  const s = Math.floor((v % 60000) / 1000)
+  const r = v % 1000
+  const tail = String(s).padStart(2, '0') + '.' + String(r).padStart(3, '0')
+  if (m >= 60) return Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0') + ':' + tail
+  return m + ':' + tail
+}

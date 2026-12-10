@@ -14,6 +14,7 @@ import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { cleanTraceVisibility } from './traceClean.js'
 
 // 项目是 ESM（type:module），但 playwright/cli.js 是 CommonJS；用 createRequire 解析其路径。
 const require = createRequire(import.meta.url)
@@ -263,12 +264,17 @@ export class PlaywrightSession {
     try { await this.context.close() } catch (e) {}
     try { await this.browser.close() } catch (e) {}
     if (!fs.existsSync(this.traceFile)) throw new Error('封口完成但未生成 trace.zip')
+    // 导航瞬间的快照可能带着页面尚未解除的 body visibility:hidden，
+    // Trace Viewer 默认选中首个 action 就会整片空白。封口后原地清理，
+    // 失败只告警，不影响录制结果。
+    const visibilityClean = cleanTraceVisibility(this.traceFile)
     const bytes = fs.statSync(this.traceFile).size
     if (bytes < 500) throw new Error('trace.zip 异常过小（' + bytes + 'B），可能没有录到内容')
     const script = fs.existsSync(this.scriptFile) ? fs.readFileSync(this.scriptFile, 'utf8') : ''
     this.state = 'done'
     this.result = {
       traceBytes: bytes,
+      visibilityClean,
       scriptBytes: Buffer.byteLength(script, 'utf8'),
       script: script,
       stopMs: Date.now() - t0,

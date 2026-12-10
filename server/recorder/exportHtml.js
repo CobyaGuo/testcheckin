@@ -10,8 +10,8 @@
 
 import { createHash } from 'node:crypto'
 import {
-  filterNetworkRecords, networkType, prepareSnapshotForReplay, stripStylesForReplay,
-  repairTruncatedSnapshot, slimResponseBody
+  filterNetworkRecords, formatDuration, hideUncapturedStyle, networkType, prepareSnapshotForReplay,
+  stripStylesForReplay, repairTruncatedSnapshot, slimResponseBody
 } from './transform.js'
 
 /** HTML 转义，防止录制数据里的脚本破坏单文件结构。 */
@@ -80,7 +80,7 @@ export function foldSimilarSnapshots(snapshots) {
 
 /** 把与 UI 共用的纯函数源码嵌入回放器，保证过滤逻辑与单测同源。 */
 function helperSource() {
-  return [networkType, filterNetworkRecords, stripStylesForReplay].map((fn) => fn.toString()).join('\n')
+  return [networkType, filterNetworkRecords, stripStylesForReplay, formatDuration, hideUncapturedStyle].map((fn) => fn.toString()).join('\n')
 }
 
 /**
@@ -200,7 +200,11 @@ a{color:var(--link)}
 .viewport{flex:1;min-height:0;overflow:auto;background:var(--bg);position:relative;padding:12px}
 .snap-scale{transform-origin:top left}
 /* 双缓冲：新帧在隐藏层先加载完，再淡入盖掉旧层，避免切帧时 iframe 重建的白屏闪烁（贴近官方 viewer 平滑过渡）。 */
-.snap-stack{position:relative}
+.snap-pair{display:flex;gap:12px;align-items:flex-start}
+.snap-pair>.snap-col{flex:1;min-width:0}
+.snap-tag{display:inline-block;margin:0 0 5px;padding:1px 8px;border-radius:9px;background:var(--panel2);color:var(--muted);font:11px/18px system-ui}
+.snap-tag.after{background:var(--sel);color:var(--selFg)}
+.snap-stack{position:relative;min-height:940px}
 .snap-stack>.snap-layer{position:absolute;top:0;left:0;opacity:1;transition:opacity .14s ease}
 .snap-stack>.snap-layer.hidden{opacity:0}
 .browser-frame{width:max-content;max-width:none;background:var(--frameBg);border:1px solid var(--line2);border-radius:6px;box-shadow:var(--shadow);overflow:hidden}
@@ -280,7 +284,7 @@ body.immersive .immersive-hint{display:block}</style></head><body>
 <div class="tl"><div class="tl-h"><b>时间轴</b><span id="tlRange"></span><button id="tlZoomOut" title="缩小时间轴">−</button><button id="tlZoomIn" title="放大时间轴">＋</button><button id="tlFit">全览</button><span class="tip">悬停时间轴看快照 · 滚轮缩放 · 拖动平移 · 点击空白定位 · 点击事件跳转</span></div><div class="filmstrip" id="filmstrip"></div><div class="ticks" id="ticksTop"></div><div class="lanes" id="lanes"></div><div class="ticks" id="ticksBottom"></div></div>
 <div class="grid">
 <aside class="acts"><div class="acts-h"><span class="at">Actions</span><span>Metadata</span><input id="actFilter" class="filter" type="search" placeholder="Filter actions"></div><div class="acts-list" id="acts"></div></aside>
-<section class="stage"><div class="stage-h"><span class="t" id="frameTitle"></span><span id="frameKind"></span><button data-v="render" class="on">渲染</button><button data-v="text">可读视图</button><button data-v="html">HTML</button><button data-v="resources">资源</button><button id="plainToggle" title="切换：去站点样式只保留正文，用于样式撑破布局时">纯文本兜底</button><button id="copySnap">复制 HTML</button><button id="zoomOut">−</button><button id="zoomFit">适应</button><button id="zoomIn">＋</button></div><div class="viewport" id="viewport"></div></section>
+<section class="stage"><div class="stage-h"><span class="t" id="frameTitle"></span><span id="frameKind"></span><button data-v="render" class="on">渲染</button><button data-v="text">可读视图</button><button data-v="html">HTML</button><button data-v="resources">资源</button><button id="plainToggle" title="切换：去站点样式只保留正文，用于样式撑破布局时">纯文本兜底</button><button id="hideUncaptured" title="隐藏未捕获内容：iframe / object / embed 占位及残留标签，再点恢复显示">隐藏未捕获</button><button id="copySnap">复制 HTML</button><button id="zoomOut">−</button><button id="zoomFit">适应</button><button id="zoomIn">＋</button></div><div class="viewport" id="viewport"></div></section>
 <div class="splitter" id="splitter" title="拖拽调整面板高度"></div>
 <section class="bottom"><div class="tabs"><button class="tab" data-p="console">Console <b id="consoleCount">0</b></button><button class="tab on" data-p="network">Network <b id="networkCount">0</b></button><button class="tab" data-p="dom">Call <b id="domCount">0</b></button><button class="tab" data-p="resources">Attachments <b id="resCount">0</b></button><button class="tab" data-p="audit">Errors <b id="auditCount">0</b></button></div>
 <div class="filters"><input id="q" type="search" placeholder="搜索 URL / 状态 / 文本 / Header / Body"><select id="timeMode" title="时间过滤"><option value="window">当前 ±1s</option><option value="upto">截至当前</option><option value="all">全部</option></select><select id="methodFilter" class="net-only" title="Method"><option value="">全部 Method</option></select><select id="statusFilter" class="net-only" title="Status"><option value="">全部状态</option><option value="2xx">2xx</option><option value="3xx">3xx</option><option value="4xx">4xx</option><option value="5xx">5xx</option><option value="0">未捕获/0</option></select><select id="typeFilter" class="net-only" title="Type"><option value="">全部类型</option></select><label class="net-only"><input id="unreachableOnly" type="checkbox"> 仅未捕获</label><select id="levelFilter" class="con-only" title="Level"><option value="">全部级别</option><option value="error">error</option><option value="warn">warn</option><option value="log">log</option><option value="info">info</option></select><button id="copyRows" title="复制当前过滤结果为 TSV">复制列表</button><span class="info" id="resultInfo"></span></div>
@@ -316,11 +320,11 @@ var meta=D.meta||{},maxT=Math.max(1,meta.durationMs||1)
 var KIND={click:'点击',input:'输入',change:'选择',submit:'提交'}
 var curFrame=-1,cursorT=0,selectedAction=-1,currentPane='network',viewMode='render'
 var timeMode='all',q='',methodFilter='',statusFilter='',typeFilter='',levelFilter='',unreachableOnly=false
-var selectedNet=null,detailTab='overview',zoom=1,playTimer=null,plainMode=false
+var selectedNet=null,detailTab='overview',zoom=1,playTimer=null,plainMode=false,hideUncaptured=false
 var lastRenderedHtml='',lastRenderedFrame=-1,previewIdx=-1
 ${helpers}
 
-$('url').textContent=(meta.url||'')+' · '+Math.round(meta.durationMs||0)+'ms'
+$('url').textContent=(meta.url||'')+' · '+formatDuration(meta.durationMs||0)
 $('maskBadge').textContent=meta.masked?'已脱敏':'原始'
 $('snapBadge').textContent=snaps.length+' 帧快照'+(meta.foldedSnapshots?'（'+meta.foldedSnapshots+' 帧近似共用）':'')
 $('consoleCount').textContent=cons.length
@@ -340,11 +344,11 @@ if(viewEnd>maxT){viewEnd=maxT;viewStart=Math.max(0,maxT-s)}
 if(viewEnd<=viewStart)viewEnd=Math.min(maxT,viewStart+1)
 }
 function pct(t){return Math.max(-2,Math.min(102,((t||0)-viewStart)/tspan()*100))}
-function fmtTick(t){return Math.round(t)+'ms'}
+function fmtTick(t){return formatDuration(t)}
 function renderTicks(){
 top.innerHTML='';bottom.innerHTML=''
 for(var i=0;i<=5;i++){var v=fmtTick(viewStart+tspan()*i/5);top.insertAdjacentHTML('beforeend','<span>'+v+'</span>');bottom.insertAdjacentHTML('beforeend','<span>'+v+'</span>')}
-$('tlRange').textContent=Math.round(viewStart)+'–'+Math.round(viewEnd)+'ms / '+Math.round(maxT)+'ms'
+$('tlRange').textContent=formatDuration(viewStart)+'–'+formatDuration(viewEnd)+' / '+formatDuration(maxT)
 }
 function densityBars(list,cls){
 var n=80,buckets=[];for(var i=0;i<n;i++)buckets.push(0)
@@ -446,9 +450,12 @@ var val=a.value==null?'':String(a.value)
 // 动作名后直接跟操作值：输入 value1 / 选择 value1 / 点击 submit 等，
 // 一眼看出做了什么；目标路径退到第二行，避免长 path 把值挤掉。
 var label=k+(val?' '+val.slice(0,40):'')
-var full=String(a.t||0)+'ms  '+label+'  '+(a.path||'')+(tab?'\\n标签页：'+(a.tabUrl||''):'')
+// 时刻与耗时分开：t 是从录制开始的累计时刻，durationMs 才是本次操作自身耗时。
+var when=formatDuration(a.t||0)
+var dur=a.durationMs?formatDuration(a.durationMs):'瞬时'
+var full=when+'  '+label+'  '+(a.path||'')+'\\n耗时 '+dur+(tab?'\\n标签页：'+(a.tabUrl||''):'')
 var target=shortPath(a.path)+(tab?'  · '+tab:'')
-return '<div class="act" data-i="'+x.i+'" title="'+esc(full)+'"><div class="a1"><span class="k">'+esc(label)+'</span><time>'+Math.round(a.t||0)+'ms</time></div><div class="a2">'+esc(target)+'</div></div>'
+return '<div class="act" data-i="'+x.i+'" title="'+esc(full)+'"><div class="a1"><span class="k">'+esc(label)+'</span><time>'+esc(dur)+'</time></div><div class="a2">'+esc(target)+'</div></div>'
 }).join('')||'<div class="hint" style="padding:8px">没有匹配的操作</div>'
 $('acts').querySelectorAll('.act').forEach(function(el){el.onclick=function(){selectAction(Number(el.getAttribute('data-i')))}})
 highlightAction()
@@ -456,7 +463,9 @@ highlightAction()
 renderActions()
 $('actFilter').addEventListener('input',renderActions)
 function highlightAction(){document.querySelectorAll('.act').forEach(function(x){x.classList.toggle('on',Number(x.getAttribute('data-i'))===selectedAction)})}
-function frameIndexAt(t){var idx=-1;for(var i=0;i<snaps.length;i++){if((snaps[i].t||0)<=t)idx=i;else break}return idx}
+// 播放取「截至 t 的最后一帧有效快照」：录制中会产生 about:blank / 只有骨架的
+// 瞬时帧，旧实现会把它渲染成中间空白页。跳过无效帧后游标仍随时间单调前进。
+function frameIndexAt(t){var idx=-1;for(var i=0;i<snaps.length;i++){var st=Number(snaps[i].t)||0;if(st>t)break;if(validSnap(snaps[i]))idx=i}return idx}
 function closestFrameIndex(t){if(!snaps.length)return -1;var best=0,bestD=Math.abs((snaps[0].t||0)-t);for(var i=1;i<snaps.length;i++){var d=Math.abs((snaps[i].t||0)-t);if(d<bestD){bestD=d;best=i}}return best}
 function validSnap(s){return !!(s&&s.html&&s.html.length>200&&!/^about:blank/i.test(s.url||''))}
 function closestValidFrame(t){
@@ -494,7 +503,7 @@ films.forEach(function(el){el.onclick=function(){selectFrame(Number(el.getAttrib
 // 渲染后的样子而非裸文本。体积/解码开销由「按需渲染 + 最多 MAX_FILMS 张」控制。
 // 缓存键带 plainMode：切换纯文本兜底时胶片跟随重绘，避免新旧样式混在一屏。
 function thumbHtml(s){
-var k=(plainMode?'plain':'rich')+'|'+(s.htmlRef||'')
+var k=(plainMode?'plain':'rich')+(hideUncaptured?'|hide':'')+'|'+(s.htmlRef||'')
 if(s._thumbKey===k)return s._thumb
 s._thumbKey=k;s._thumb=snapshotHtml(s)
 return s._thumb
@@ -569,18 +578,30 @@ seen[p]=1;out.push(p)
 })
 return out.slice(0,40)
 }
+// 隐藏未捕获内容：只在外显 HTML 的 head 里追加高优先级样式，不改原始快照和缓存。
+function withUncapturedHidden(html){
+if(!hideUncaptured||!html)return html
+var style=hideUncapturedStyle()
+if(/<\\/head\\s*>/i.test(html))return html.replace(/<\\/head\\s*>/i,style+'</head>')
+if(/<head\\b[^>]*>/i.test(html))return html.replace(/<head\\b[^>]*>/i,function(t){return t+style})
+if(/<html\\b[^>]*>/i.test(html))return html.replace(/<html\\b[^>]*>/i,function(t){return t+'<head>'+style+'</head>'})
+return style+html
+}
 function snapshotHtml(s){
 if(!s)return ''
-if(!plainMode||!s.truncated)return s.html||''
+var html=s.html||''
+if(plainMode&&s.truncated){
 if(!s._plain){
-var h=stripStylesForReplay(s.html||'')
+var h=stripStylesForReplay(html)
 var inject='<base href="'+esc(s.url||'')+'"><style data-ck-plain="1">html,body{height:auto!important;min-height:100%!important;overflow:visible!important;visibility:visible!important;opacity:1!important}body{background:#fff!important;color:#111!important;margin:12px!important}img,svg,video,canvas{max-width:100%!important;height:auto!important}[hidden]{display:block!important}textarea{display:none!important}</style>'
 if(/<head\b/i.test(h))h=h.replace(/<head\b[^>]*>/i,function(t){return t+inject})
 else if(/<html\b/i.test(h))h=h.replace(/<html\b[^>]*>/i,function(t){return t+'<head>'+inject+'</head>'})
 else h=inject+h
 s._plain=h
 }
-return s._plain
+html=s._plain
+}
+return withUncapturedHidden(html)
 }
 function setCursor(t){cursorT=t;updateTimelineCursor()}
 // skipBottom：播放/拖动时跳过底部表格重排（几百行 + 大 iframe 会逐帧卡住）；
@@ -602,6 +623,53 @@ renderStage();highlightAction();highlightFilm();renderBottom()
 }
 
 // ── 快照舞台 ───────────────────────────────────────────
+// 与 Playwright Trace Viewer 一样：选中 action 后给出 Before / After 两帧，
+// 而不是只显示「离动作时刻最近」的一帧。before 取动作前最后一个有效快照，
+// after 取动作后第一个有效快照；没有后置帧时退化为同一帧。
+function actionBeforeAfter(i){
+var a=acts[i];if(!a)return null
+var t=Number(a.t)||0,before=-1,after=-1
+for(var k=0;k<snaps.length;k++){
+var st=Number(snaps[k].t)||0
+if(!validSnap(snaps[k]))continue
+if(st<=t)before=k
+else if(after<0)after=k
+}
+if(before<0)before=initialFrameIndex()
+if(after<0)after=before
+return {before:before,after:after}
+}
+function makeSnapLayer(s){
+var layer=document.createElement('div');layer.className='snap-layer hidden'
+var frame=document.createElement('iframe')
+frame.setAttribute('sandbox','allow-same-origin allow-scripts');frame.setAttribute('srcdoc',snapshotHtml(s))
+frame.style.width='1280px';frame.style.height='900px'
+var browser=document.createElement('div');browser.className='browser-frame'
+browser.innerHTML='<div class="bf-h"><span class="dots"><i></i><i></i><i></i></span><span class="bf-url">'+esc(s.tabUrl||s.url||'')+'</span></div>'
+browser.appendChild(frame)
+var scale=document.createElement('div');scale.className='snap-scale';scale.appendChild(browser)
+layer.appendChild(scale)
+return {layer:layer,frame:frame}
+}
+// 双缓冲：新层先 hidden 挂载，load 后淡入，旧层淡出移除；切帧期间旧帧始终可见。
+function mountSnap(host,s){
+var made=makeSnapLayer(s),layer=made.layer,frame=made.frame
+host.appendChild(layer)
+var finalize=function(){
+if(!layer.parentNode)return
+var olds=[].slice.call(host.querySelectorAll('.snap-layer:not(.hidden)'))
+olds.forEach(function(o){if(o!==layer)o.classList.add('hidden')})
+layer.classList.remove('hidden')
+applyZoom()
+setTimeout(function(){olds.forEach(function(o){if(o.parentNode)o.parentNode.removeChild(o)})},180)
+}
+frame.addEventListener('load',finalize)
+setTimeout(function(){if(layer.parentNode&&layer.classList.contains('hidden'))finalize()},1200)
+}
+function snapHost(){
+var host=document.createElement('div');host.className='snap-stack'
+return host
+}
 function renderStage(){
 var title=$('frameTitle'),kind=$('frameKind'),vp=$('viewport')
 if(!snaps.length||curFrame<0){title.textContent='';kind.textContent='';vp.innerHTML='<div class="no-snap">没有 DOM 快照。可切换到 HTML / 资源查看已捕获内容。</div>';return}
@@ -613,7 +681,7 @@ if(!hasBody||(hiddenCss&&s.truncated))notes.push('旧版体积保护截断：只
 else if(s.truncated)notes.push('样式或后半段 DOM 未捕获')
 if(s.hiddenBlocksDropped)notes.push('隐藏 CSS 文本 '+s.hiddenBlocksDropped+' 段已省略')
 if(s.stylesDropped)notes.push(s.stylesDropped+' 段样式已省略')
-title.textContent='快照 '+(curFrame+1)+' / '+snaps.length+' · '+Math.round(s.t||0)+'ms'+(shortTab(s.tabUrl||s.url||'')?' · '+shortTab(s.tabUrl||s.url||''):'')+(s.foldedFrom?' · 近似帧共用正文':(s.htmlRef?' · 重复帧共用正文':''))+(s.truncated?' · 已截断'+(plainMode&&s.truncated?' · 纯文本兜底':''):'')
+title.textContent='快照 '+(curFrame+1)+' / '+snaps.length+' · '+formatDuration(s.t||0)+(shortTab(s.tabUrl||s.url||'')?' · '+shortTab(s.tabUrl||s.url||''):'')+(s.foldedFrom?' · 近似帧共用正文':(s.htmlRef?' · 重复帧共用正文':''))+(s.truncated?' · 已截断'+(plainMode&&s.truncated?' · 纯文本兜底':''):'')
 kind.textContent=(s.kind||'auto')+(s.stats&&s.stats.unsupported?' · 未捕获 ' + s.stats.unsupported:'')
 document.querySelectorAll('.stage-h [data-v]').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-v')===viewMode)})
 if(viewMode==='html'){
@@ -631,41 +699,41 @@ vp.innerHTML=banner+'<pre class="readview">'+esc(text)+'</pre>'
 return
 }
 // 重复帧不反复重建大 iframe，避免左侧列表连续点击时卡住。
-var key=viewMode+'|'+curFrame+'|'+plainMode+'|'+(s.htmlRef||'')
+var pair=selectedAction>=0?actionBeforeAfter(selectedAction):null
+var pairKey=pair?(pair.before+','+pair.after):''
+var key=viewMode+'|'+curFrame+'|'+pairKey+'|'+plainMode+'|'+(hideUncaptured?'hide':'show')+'|'+(s.htmlRef||'')
 if(key===lastRenderedHtml&&vp.querySelector('.snap-layer:not(.hidden) iframe')&&(hasBody||!banner)){applyZoom();return}
 lastRenderedHtml=key
+if(pair&&pair.before!==pair.after)title.textContent+=' · Before '+formatDuration(snaps[pair.before].t||0)+' / After '+formatDuration(snaps[pair.after].t||0)
 // banner 独立维护：切换帧不重建它，避免顶栏闪动。
 var bannerEl=vp.querySelector('.snap-banner')
 if(banner){if(!bannerEl){bannerEl=document.createElement('div');bannerEl.className='snap-banner';vp.insertBefore(bannerEl,vp.firstChild)}bannerEl.innerHTML=banner}
 else if(bannerEl)bannerEl.remove()
-var stack=vp.querySelector('.snap-stack')
-if(!stack){stack=document.createElement('div');stack.className='snap-stack';vp.appendChild(stack)}
-// 双缓冲：新层先 hidden 挂载，load 完成再淡入；旧层淡出移除。切帧期间旧帧始终可见 → 无白屏闪烁。
-var layer=document.createElement('div');layer.className='snap-layer hidden'
-var frame=document.createElement('iframe')
-frame.setAttribute('sandbox','allow-same-origin allow-scripts');frame.setAttribute('srcdoc',snapshotHtml(s))
-frame.style.width='1280px';frame.style.height='900px'
-var browser=document.createElement('div');browser.className='browser-frame'
-browser.innerHTML='<div class="bf-h"><span class="dots"><i></i><i></i><i></i></span><span class="bf-url">'+esc(s.tabUrl||s.url||'')+'</span></div>'
-browser.appendChild(frame)
-var scale=document.createElement('div');scale.className='snap-scale';scale.appendChild(browser);layer.appendChild(scale)
-var finalize=function(){
-  // 只保留最新可见层；若期间又切帧（本层已被移除），直接丢弃。
-  if(!layer.parentNode)return
-  var olds=[].slice.call(stack.querySelectorAll('.snap-layer:not(.hidden)'))
-  olds.forEach(function(o){if(o!==layer)o.classList.add('hidden')})
-  layer.classList.remove('hidden')
-  applyZoom()
-  setTimeout(function(){olds.forEach(function(o){if(o.parentNode)o.parentNode.removeChild(o)})},180)
+if(pair&&pair.before!==pair.after){
+var wrap=vp.querySelector('.snap-pair')
+if(!wrap){wrap=document.createElement('div');wrap.className='snap-pair';vp.appendChild(wrap)}
+wrap.innerHTML=''
+;[['Before',pair.before,false],['After',pair.after,true]].forEach(function(item){
+var col=document.createElement('div');col.className='snap-col'
+var tag=document.createElement('span');tag.className='snap-tag'+(item[2]?' after':'')
+tag.textContent=item[0]+' · '+formatDuration(snaps[item[1]].t||0)
+col.appendChild(tag)
+var host=snapHost();col.appendChild(host);wrap.appendChild(col)
+mountSnap(host,snaps[item[1]])
+})
+var single=vp.querySelector(':scope > .snap-stack')
+if(single)single.remove()
+}else{
+var wrapOld=vp.querySelector('.snap-pair')
+if(wrapOld)wrapOld.remove()
+var stack=vp.querySelector(':scope > .snap-stack')
+if(!stack){stack=snapHost();vp.appendChild(stack)}
+mountSnap(stack,s)
 }
-frame.addEventListener('load',finalize)
-stack.appendChild(layer)
-// 兜底：srcdoc 极端情况下 load 不触发时也要显示（短延时）。
-setTimeout(function(){if(layer.parentNode&&layer.classList.contains('hidden'))finalize()},1200)
 applyZoom()
 }
 function applyZoom(){[].forEach.call($('viewport').querySelectorAll('.snap-scale'),function(s){s.style.transform='scale('+zoom+')'})}
-function fitZoom(){var vp=$('viewport');zoom=Math.max(0.2,Math.min(1,(vp.clientWidth-24)/1280));applyZoom()}
+function fitZoom(){var vp=$('viewport');var cols=vp.querySelector('.snap-pair')?2:1;zoom=Math.max(0.2,Math.min(1,(vp.clientWidth-12*(cols+1))/1280/cols));applyZoom()}
 function renderResourceView(){
 var rows=[]
 function add(title,list,cls){rows.push('<div class="res-row"><b>'+esc(title)+'</b></div>');(list||[]).forEach(function(x){var url=typeof x==='string'?x:(x&&x.url)||'';var reason=typeof x==='string'?'':(x&&x.reason)||'';rows.push('<div class="res-row '+cls+'"><a href="'+esc(resMap[url]||url)+'" target="_blank" rel="noreferrer">'+esc(url)+'</a>'+(reason?' · '+esc(reason):'')+'</div>')})}
@@ -726,6 +794,12 @@ if(!snaps.length||curFrame<0)return
 copyText(snapshotHtml(snaps[curFrame])).then(function(){flash($('copySnap'),'已复制')})
 }
 $('plainToggle').onclick=function(){plainMode=!plainMode;lastRenderedHtml='';$('plainToggle').textContent=plainMode?'纯文本兜底':'原样式';$('plainToggle').classList.toggle('on',plainMode);renderStage()}
+// 未捕获内容（iframe/object/embed 占位块）可按查看需要显隐；重绘胶片与舞台，避免新旧样式混显。
+$('hideUncaptured').onclick=function(){
+hideUncaptured=!hideUncaptured
+this.classList.toggle('on',hideUncaptured)
+lastRenderedHtml='';hideSnapPreview();renderFilmstrip();renderStage()
+}
 $('prevFrame').onclick=function(){selectFrame(curFrame-1,'upto')}
 $('nextFrame').onclick=function(){selectFrame(curFrame+1,'upto')}
 // 播放按时间轴推进：只在跨到下一帧时渲染舞台，绝不逐帧重排底部表格；
@@ -737,6 +811,8 @@ $('play').onclick=function(){
 if(playing){stopPlay();return}
 if(!snaps.length)return
 playing=true;setPlayUI(true)
+// 播放回到「单个时间帧」视图，不再停留在选中 action 的 Before/After 对比。
+selectedAction=-1;highlightAction()
 timeMode='upto';$('timeMode').value='upto'
 // 播放游标必须单调：从当前位置起算，绝不能被帧时间戳拉回。
 // 旧实现每次跨帧都调 selectFrame → 内部 setCursor(snaps[idx].t)，
@@ -775,7 +851,7 @@ $('themeToggle').onclick=function(){document.documentElement.classList.toggle('d
 
 // ── 底部面板：真正按条件过滤行 ────────────────────────
 function inTime(x){var t=Number(x&&x.t)||0;if(timeMode==='all')return true;if(timeMode==='upto')return t<=cursorT;return Math.abs(t-cursorT)<=1000}
-function timeLabel(){return timeMode==='all'?'全部时间':(timeMode==='upto'?'截至 '+Math.round(cursorT)+'ms':'当前 ±1s（'+Math.round(cursorT)+'ms）')}
+function timeLabel(){return timeMode==='all'?'全部时间':(timeMode==='upto'?'截至 '+formatDuration(cursorT):'当前 ±1s（'+formatDuration(cursorT)+'）')}
 function matchQ(v){return !q||String(v==null?'':v).toLowerCase().indexOf(q)!==-1}
 function shortUrl(u){try{var x=new URL(u);var p=x.pathname||'/';var last=p.split('/').filter(Boolean).pop();return last||x.host}catch(e){return String(u||'')}}
 function sizeText(n){n=Number(n)||0;return n<1024?n+'B':(n<1024*1024?(n/1024).toFixed(1)+'KB':(n/1024/1024).toFixed(1)+'MB')}
@@ -810,12 +886,12 @@ var s=Number(r.status)||0
 var cls=s>=400?'bad':(s>=300||(r.unreachable&&s>=200)?'warn':(s===0?'bad':''))
 var st=s?String(s):(r.unreachable?'未捕获':'—')
 if(r.unreachable&&s>=200&&s<300)st=st+'*'
-return '<div class="row netrow click '+cls+'" data-id="'+esc(r.requestId)+'" title="'+esc(r.url)+(r.reason?' · '+esc(r.reason):'')+'"><span class="cell">'+esc(shortUrl(r.url))+'</span><span>'+esc(st)+'</span><span>'+esc(r.method||'—')+'</span><span>'+esc(networkType(r))+'</span><span>'+esc(sizeText(r.size||r.encodedDataLength))+'</span><span>'+esc(Math.round(r.t||0))+'ms</span></div>'}).join('')||'<div class="hint">没有符合条件的请求；可切换时间过滤为“全部”。</div>'
+return '<div class="row netrow click '+cls+'" data-id="'+esc(r.requestId)+'" title="'+esc(r.url)+(r.reason?' · '+esc(r.reason):'')+'"><span class="cell">'+esc(shortUrl(r.url))+'</span><span>'+esc(st)+'</span><span>'+esc(r.method||'—')+'</span><span>'+esc(networkType(r))+'</span><span>'+esc(sizeText(r.size||r.encodedDataLength))+'</span><span>'+esc(formatDuration(r.durationMs||0))+'</span></div>'}).join('')||'<div class="hint">没有符合条件的请求；可切换时间过滤为“全部”。</div>'
 box.querySelectorAll('.netrow').forEach(function(el){el.onclick=function(){showDetail(el.getAttribute('data-id'))}});return}
 if(currentPane==='console'){
-box.innerHTML=rows.map(function(c){var cls=c.level==='error'?'bad':(c.level==='warn'?'warn':'');return '<div class="row conrow '+cls+'"><span>'+esc(Math.round(c.t||0))+'ms '+esc(c.level)+'</span><span class="cell">'+esc(c.text)+'</span></div>'}).join('')||'<div class="hint">没有符合条件的 Console 记录</div>';return}
+box.innerHTML=rows.map(function(c){var cls=c.level==='error'?'bad':(c.level==='warn'?'warn':'');return '<div class="row conrow '+cls+'"><span>'+esc(formatDuration(c.t||0))+' '+esc(c.level)+'</span><span class="cell">'+esc(c.text)+'</span></div>'}).join('')||'<div class="hint">没有符合条件的 Console 记录</div>';return}
 if(currentPane==='dom'){
-box.innerHTML=rows.map(function(d){return '<div class="row domrow"><span>'+esc(Math.round(d.t||0))+'ms</span><span>'+esc(d.type)+'</span><span class="cell">'+esc(d.target)+'</span><span>+'+(d.added||0)+' -'+(d.removed||0)+'</span></div>'}).join('')||'<div class="hint">没有符合条件的 DOM 变化</div>';return}
+box.innerHTML=rows.map(function(d){return '<div class="row domrow"><span>'+esc(formatDuration(d.t||0))+'</span><span>'+esc(d.type)+'</span><span class="cell">'+esc(d.target)+'</span><span>+'+(d.added||0)+' -'+(d.removed||0)+'</span></div>'}).join('')||'<div class="hint">没有符合条件的 DOM 变化</div>';return}
 if(currentPane==='resources'){
 box.innerHTML=rows.map(function(x){var cls=x.state==='inline'?'good':(x.state==='skipped'?'bad':'warn');return '<div class="row auditrow '+cls+'"><span>'+esc(x.state)+'</span><span class="cell"><a href="'+esc(resMap[x.url]||x.url)+'" target="_blank" rel="noreferrer">'+esc(x.url)+'</a></span><span>'+esc(x.reason||'')+'</span></div>'}).join('')||'<div class="hint">没有资源记录</div>';return}
 box.innerHTML=rows.map(function(x){return '<div class="row auditrow bad"><span>'+esc(x.kind)+'</span><span class="cell">'+esc(x.target)+'</span><span>'+esc(x.reason||'未捕获')+'</span></div>'}).join('')||'<div class="hint">请求对账无缺口；所有未捕获项均已显式标注。</div>'
@@ -869,14 +945,14 @@ detailTab='overview';renderDetail()
 function kv(k,v){return '<div class="kv"><span class="k">'+esc(k)+'</span><span class="v">'+esc(v==null||v===''?'—':v)+'</span></div>'}
 function headersTable(obj){var entries=Object.entries(obj||{});return entries.length?'<table><tr><th>Name</th><th>Value</th></tr>'+entries.map(function(e){return '<tr><td>'+esc(e[0])+'</td><td>'+esc(e[1])+'</td></tr>'}).join('')+'</table>':'<div class="hint">无 Header 记录</div>'}
 function pretty(s,limit){var v=String(s==null?'':s);if(!v)return '';try{var o=JSON.parse(v);v=JSON.stringify(o,null,2)}catch(e){}return v.length>(limit||120000)?v.slice(0,limit||120000)+'\\n... 已省略':v}
-function ms(n){return typeof n==='number'&&isFinite(n)?(n*1000).toFixed(1)+'ms':'—'}
+function ms(n){return typeof n==='number'&&isFinite(n)?formatDuration(n*1000):'—'}
 function renderDetail(){
 var r=selectedNet;if(!r)return
 document.querySelectorAll('.dtab').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-d')===detailTab)})
 var h=''
 if(detailTab==='overview'){
 var timing=r.timing||{}
-h=kv('URL',r.url)+kv('Status',(r.status||'—')+(r.unreachable?'（响应体未捕获）':''))+kv('Method',r.method)+kv('Type',networkType(r))+kv('MIME',r.mimeType)+kv('Size',sizeText(r.size||r.encodedDataLength))+kv('Start',Math.round(r.t||0)+'ms')+kv('Duration',r.durationMs?r.durationMs+'ms':ms(timing.receiveHeadersEnd&&timing.sendEnd?timing.receiveHeadersEnd-timing.sendEnd:null))+kv('From cache',r.fromCache?'是':'否')+kv('Initiator',r.initiator&&r.initiator.type||'—')+kv('Document',r.documentURL)
+h=kv('URL',r.url)+kv('Status',(r.status||'—')+(r.unreachable?'（响应体未捕获）':''))+kv('Method',r.method)+kv('Type',networkType(r))+kv('MIME',r.mimeType)+kv('Size',sizeText(r.size||r.encodedDataLength))+kv('Start',formatDuration(r.t||0))+kv('Duration',r.durationMs?formatDuration(r.durationMs):ms(timing.receiveHeadersEnd&&timing.sendEnd?timing.receiveHeadersEnd-timing.sendEnd:null))+kv('From cache',r.fromCache?'是':'否')+kv('Initiator',r.initiator&&r.initiator.type||'—')+kv('Document',r.documentURL)
 if(r.redirects&&r.redirects.length)h+='<div class="hint">重定向链</div>'+r.redirects.map(function(x){return kv(x.status+'',x.url)}).join('')
 if(r.unreachable||r.reason)h+='<div class="hint '+(Number(r.status)>=400||!r.status?'bad':'warn')+'">'+(Number(r.status)>=200&&Number(r.status)<300?'响应体未捕获':'未捕获原因')+'：'+esc(r.reason||'未知')+'</div>'
 }
