@@ -199,6 +199,10 @@ a{color:var(--link)}
 .stage-h button{padding:2px 8px;font-size:11px;min-height:21px}
 .viewport{flex:1;min-height:0;overflow:auto;background:var(--bg);position:relative;padding:12px}
 .snap-scale{transform-origin:top left}
+/* 双缓冲：新帧在隐藏层先加载完，再淡入盖掉旧层，避免切帧时 iframe 重建的白屏闪烁（贴近官方 viewer 平滑过渡）。 */
+.snap-stack{position:relative}
+.snap-stack>.snap-layer{position:absolute;top:0;left:0;opacity:1;transition:opacity .14s ease}
+.snap-stack>.snap-layer.hidden{opacity:0}
 .browser-frame{width:max-content;max-width:none;background:var(--frameBg);border:1px solid var(--line2);border-radius:6px;box-shadow:var(--shadow);overflow:hidden}
 .browser-frame .bf-h{display:flex;align-items:center;gap:6px;height:30px;padding:0 9px;background:var(--frameBg);border-bottom:1px solid var(--line)}
 .browser-frame .dots{display:flex;gap:5px;flex:none}
@@ -628,19 +632,39 @@ return
 }
 // 重复帧不反复重建大 iframe，避免左侧列表连续点击时卡住。
 var key=viewMode+'|'+curFrame+'|'+plainMode+'|'+(s.htmlRef||'')
-if(key===lastRenderedHtml&&vp.querySelector('iframe')&&(hasBody||!banner)){applyZoom();return}
+if(key===lastRenderedHtml&&vp.querySelector('.snap-layer:not(.hidden) iframe')&&(hasBody||!banner)){applyZoom();return}
 lastRenderedHtml=key
-vp.innerHTML=banner
+// banner 独立维护：切换帧不重建它，避免顶栏闪动。
+var bannerEl=vp.querySelector('.snap-banner')
+if(banner){if(!bannerEl){bannerEl=document.createElement('div');bannerEl.className='snap-banner';vp.insertBefore(bannerEl,vp.firstChild)}bannerEl.innerHTML=banner}
+else if(bannerEl)bannerEl.remove()
+var stack=vp.querySelector('.snap-stack')
+if(!stack){stack=document.createElement('div');stack.className='snap-stack';vp.appendChild(stack)}
+// 双缓冲：新层先 hidden 挂载，load 完成再淡入；旧层淡出移除。切帧期间旧帧始终可见 → 无白屏闪烁。
+var layer=document.createElement('div');layer.className='snap-layer hidden'
 var frame=document.createElement('iframe')
 frame.setAttribute('sandbox','allow-same-origin allow-scripts');frame.setAttribute('srcdoc',snapshotHtml(s))
 frame.style.width='1280px';frame.style.height='900px'
 var browser=document.createElement('div');browser.className='browser-frame'
 browser.innerHTML='<div class="bf-h"><span class="dots"><i></i><i></i><i></i></span><span class="bf-url">'+esc(s.tabUrl||s.url||'')+'</span></div>'
 browser.appendChild(frame)
-var scale=document.createElement('div');scale.className='snap-scale';scale.appendChild(browser);vp.appendChild(scale)
+var scale=document.createElement('div');scale.className='snap-scale';scale.appendChild(browser);layer.appendChild(scale)
+var finalize=function(){
+  // 只保留最新可见层；若期间又切帧（本层已被移除），直接丢弃。
+  if(!layer.parentNode)return
+  var olds=[].slice.call(stack.querySelectorAll('.snap-layer:not(.hidden)'))
+  olds.forEach(function(o){if(o!==layer)o.classList.add('hidden')})
+  layer.classList.remove('hidden')
+  applyZoom()
+  setTimeout(function(){olds.forEach(function(o){if(o.parentNode)o.parentNode.removeChild(o)})},180)
+}
+frame.addEventListener('load',finalize)
+stack.appendChild(layer)
+// 兜底：srcdoc 极端情况下 load 不触发时也要显示（短延时）。
+setTimeout(function(){if(layer.parentNode&&layer.classList.contains('hidden'))finalize()},1200)
 applyZoom()
 }
-function applyZoom(){var s=$('viewport').querySelector('.snap-scale');if(s)s.style.transform='scale('+zoom+')'}
+function applyZoom(){[].forEach.call($('viewport').querySelectorAll('.snap-scale'),function(s){s.style.transform='scale('+zoom+')'})}
 function fitZoom(){var vp=$('viewport');zoom=Math.max(0.2,Math.min(1,(vp.clientWidth-24)/1280));applyZoom()}
 function renderResourceView(){
 var rows=[]

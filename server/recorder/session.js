@@ -139,6 +139,10 @@ export async function startSession(options) {
   let primaryClient = null
   let browserEvents = null
   let targetTimer = null
+  // 事件时间基准：浏览器启动/附着完成前的冷启动耗时不计入录制时间轴。
+  // 工作电脑上冷启动可达数十秒，若用 startedAt 会让所有 action 显示成 60s/70s/80s。
+  // 在 discoverTargets 成功后设为 Date.now()，未设置前暂用 startedAt。
+  let recordStart = startedAt
   const tabUrl = (targetId) => {
     const t = state.targets.get(targetId)
     return t ? t.url : ''
@@ -146,7 +150,7 @@ export async function startSession(options) {
   function recordNavigation(targetId, url) {
     if (!url || url === 'about:blank') return
     // Target 事件与 Page.frameNavigated 可能报同一导航，短窗内去重。
-    const now = Date.now() - startedAt
+    const now = Date.now() - recordStart
     if (state.navigations.some((n) => n.targetId === targetId && n.url === url && now - n.t < 1200)) return
     state.navigations.push({ url, targetId, tabUrl: url, t: now })
   }
@@ -159,16 +163,33 @@ export async function startSession(options) {
       try {
         const msg = JSON.parse(p.payload)
         const item = Object.assign({
-          t: Date.now() - startedAt, targetId, tabUrl: tabUrl(targetId)
+          t: Date.now() - recordStart, targetId, tabUrl: tabUrl(targetId)
         }, msg.data)
         item.targetId = targetId
         item.tabUrl = tabUrl(targetId)
-        if (msg.type === 'action') state.actions.push(item)
+        if (msg.type === 'action') {
+          // 真人逐字符输入会触发多次 input（2 / 22 / 220 / 2206 / 22066）。
+          // 连续同一 target + 同一 path 的 input 合并为一条，value 取最终值；
+          // 相邻 1500ms 内才合并，避免把两次独立输入并到一起。
+          const prev = state.actions[state.actions.length - 1]
+          if (item.kind === 'input' && prev && prev.kind === 'input' &&
+              prev.path === item.path && prev.targetId === item.targetId &&
+              item.t - prev.t <= 1500) {
+            prev.value = item.value
+            prev.t = item.t          // 用最后一次输入时刻，贴合 DOM 快照
+            prev.inputs = (prev.inputs || 1) + 1
+          } else if (!(item.kind === 'change' && prev && prev.kind === 'input' &&
+                       prev.path === item.path && prev.targetId === item.targetId &&
+                       String(prev.value) === String(item.value) && item.t - prev.t <= 1500)) {
+            // change 紧随 input 且同值：input 已代表最终值，不再重复记一条。
+            state.actions.push(item)
+          }
+        }
         else if (msg.type === 'dom') state.domChanges.push(item)
         else if (msg.type === 'console') state.console.push(item)
         else if (msg.type === 'snapshot') {
           // item.t 用到达时间覆盖，保证与操作/网络/console 同一时间轴
-          item.t = Date.now() - startedAt
+          item.t = Date.now() - recordStart
           state.snapshots.push(item)
           if (state.snapshots.length > MAX_SNAPSHOTS) state.snapshots.shift()
         }
@@ -189,7 +210,7 @@ export async function startSession(options) {
     // console：Runtime 与 Log 双通道，避免漏网络错误 / 安全警告；按开关脱敏
     const logConsole = (level, text) => {
       state.console.push({
-        t: Date.now() - startedAt, level,
+        t: Date.now() - recordStart, level,
         text: maskConsoleText(text, !!opts.maskSensitive), targetId, tabUrl: tabUrl(targetId)
       })
     }
@@ -334,6 +355,8 @@ export async function startSession(options) {
     await watchTargets()
     await discoverTargets()
     if (!primaryClient) throw new Error('浏览器已启动但无法附着主标签页')
+    // 浏览器已就绪、即将导航起始页：此刻才是真正的录制起点，排除前面的冷启动耗时。
+    recordStart = Date.now()
     targetTimer = setInterval(() => { discoverTargets().catch(() => {}) }, 150)
     if (state.pageUrl !== 'about:blank') {
       await primaryClient.send('Page.navigate', { url: state.pageUrl })
@@ -451,7 +474,7 @@ export async function startSession(options) {
       version: 1,
       meta: {
         id: state.id, url: state.pageUrl, startedAt,
-        durationMs: Date.now() - startedAt,
+        durationMs: Date.now() - recordStart,
         masked: mask, inlineMedia: inlineOn, snapshotFull,
         pages: [...new Set(state.navigations.map((n) => n.url).filter((u) => u && u !== 'about:blank'))]
       },

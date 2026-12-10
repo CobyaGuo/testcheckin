@@ -59,6 +59,26 @@ function freePort() {
 const sessions = new Map() // sessionId -> { engine, session }
 const exports = new Map()  // cdp-html 停止后缓存单文件 HTML，供下载 / 回放
 const viewers = new Map()  // sessionId -> viewer child，避免重复启动
+
+// show-trace 冷启动耗时不稳定：本机实测 view 固定 sleep(600ms) 返回时端口仍 ECONNREFUSED，
+// 浏览器随即打开 → viewer 的 SW fetch trace 失败（Failed to fetch）→ 中间 DOM 渲染空白。
+// 服务器刚重启时首次冷启动更慢。改为轮询探活到 viewer 真正监听再返回，超时才放弃（仍返回地址，
+// 由前端提示）。HEAD 探测用 GET '/'：show-trace 起来后根路径必返回页面。
+async function waitViewerReady(url, timeoutMs = 12000) {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 1200)
+      let resp
+      try { resp = await fetch(url, { signal: ctrl.signal }) } finally { clearTimeout(timer) }
+      if (resp && (resp.ok || resp.status < 500)) return true
+    } catch (_) { /* 还没起来，继续轮询 */ }
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  return false
+}
+
 let configStore = {
   engine: DEFAULT_ENGINE,
   executablePath: '', channel: 'msedge', headless: false, url: '', stealth: true,
@@ -293,7 +313,11 @@ export async function handleRecorderApi(req, res, url) {
       const s = entry.session
       if (s.state !== 'done') return json(res, 404, { ok: false, error: 'trace not ready' })
       let viewerEntry = viewers.get(s.id)
-      if (!viewerEntry || viewerEntry.child.killed) {
+      // child.killed 只反映「主动 kill()」，进程自行退出（崩溃/端口占用）时仍是 false —— 必须同时
+      // 看 exitCode/signalCode，否则会一直返回一个已死 viewer 的地址，浏览器打开即空白。
+      const alive = viewerEntry && viewerEntry.child.exitCode === null &&
+        viewerEntry.child.signalCode === null && !viewerEntry.child.killed
+      if (!alive) {
         const port = await freePort()
         // 复用本 recorder 服务的端口拼出可供 viewer 跨域 fetch 的 trace URL。
         // server 只绑 loopback，固定用 127.0.0.1 必可达（避免 localhost→IPv6 ::1 的老问题）。
@@ -303,12 +327,15 @@ export async function handleRecorderApi(req, res, url) {
         const child = openTraceViewer(traceUrl, port)
         viewerEntry = { child, url: 'http://127.0.0.1:' + port, traceUrl }
         viewers.set(s.id, viewerEntry)
-        await new Promise((r) => setTimeout(r, 600))
       }
+      // 等到 viewer 真正监听再返回地址（冷启动实测 >600ms，固定 sleep 会让浏览器抢在前面打开）。
+      const ready = await waitViewerReady(viewerEntry.url)
       return json(res, 200, {
         ok: true, engine: entry.engine, trace: s.tracePath(), url: viewerEntry.url,
-        traceUrl: viewerEntry.traceUrl,
-        hint: '已启动官方 Trace Viewer（经本机 HTTP 加载 trace）；若浏览器未自动打开，请点下方链接'
+        traceUrl: viewerEntry.traceUrl, ready,
+        hint: ready
+          ? '已启动官方 Trace Viewer（经本机 HTTP 加载 trace）；若浏览器未自动打开，请点下方链接'
+          : 'Trace Viewer 启动超时，请重试或检查本机端口占用'
       })
     }
     return json(res, 404, { ok: false, error: 'not found', path })
