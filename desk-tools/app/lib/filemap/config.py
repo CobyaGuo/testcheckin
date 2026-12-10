@@ -52,6 +52,24 @@ DEFAULTS = {
     "fav_tree": True,          # 标签分区是核心价值，侧栏默认展开而非藏起来
     # 左侧树状态：收藏树按稳定 key 记录选中/展开，目录树按绝对路径记录选中
     "ui": {"navSelected": "", "navExpanded": {}, "fsSelected": ""},
+    # 右键「新建」子菜单的文件类型：label 显示名、ext 扩展名（不含点）、
+    # template 初始内容。用户可在 filemap.json 里增删条目或调整顺序。
+    "new_file_types": [
+        {"label": "文本文档", "ext": "txt", "template": ""},
+        {"label": "Markdown 文档", "ext": "md", "template": ""},
+        {"label": "JSON 文件", "ext": "json", "template": ""},
+        {"label": "YAML 文件", "ext": "yml", "template": ""},
+        {"label": "Python 脚本", "ext": "py", "template": ""},
+        {"label": "HTML 文件", "ext": "html", "template": ""},
+        {"label": "CSS 样式表", "ext": "css", "template": ""},
+        {"label": "JavaScript 文件", "ext": "js", "template": ""},
+        {"label": "CSV 表格", "ext": "csv", "template": ""},
+        {"label": "XML 文件", "ext": "xml", "template": ""},
+    ],
+    # 是否同步 Windows 系统右键「新建」注册的类型：NullFile 建空文件、
+    # FileName 从系统模板复制、Data 写注册表内数据；Command/Handler 不接管。
+    # 本机装了 Office/WPS 并注册 ShellNew 后会自动多出对应类型；关掉则只显示上面自定义类型。
+    "sync_system_new": True,
 }
 
 
@@ -260,6 +278,29 @@ def load(defaults=None):
         # DEFAULTS 可能被测试/嵌入方替换成最小字典，不能假设键一定存在
         merged["links_dir"] = defaults.get("links_dir") or os.path.join(
             os.path.expanduser("~"), "Links")
+
+    # 右键「新建」文件类型：缺字段/格式坏的通通剔除，别让菜单构建时抛异常。
+    nft = merged.get("new_file_types")
+    default_nft = defaults.get("new_file_types") or DEFAULTS.get("new_file_types", [])
+    if nft is None:
+        merged["new_file_types"] = json.loads(json.dumps(default_nft))
+    elif not isinstance(nft, list):
+        _warn("新建文件类型配置格式错误，已按默认列表启动")
+        merged["new_file_types"] = json.loads(json.dumps(default_nft))
+    else:
+        good = []
+        for i, item in enumerate(nft):
+            if not isinstance(item, dict):
+                _warn("已忽略第 %d 条新建文件类型（格式错误）" % (i + 1))
+                continue
+            label = as_str(item.get("label"), "")
+            ext = as_str(item.get("ext"), "").strip().lstrip(".")
+            tpl = as_str(item.get("template"), "")
+            if not label or "/" in ext or "\\" in ext or ".." in ext:
+                _warn("已忽略第 %d 条新建文件类型（缺少名称或扩展名非法）" % (i + 1))
+                continue
+            good.append({"label": label, "ext": ext, "template": tpl})
+        merged["new_file_types"] = good
 
     # panes 结构损坏同样会导致主窗口构建失败
     panes = merged.get("panes")

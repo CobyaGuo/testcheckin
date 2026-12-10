@@ -41,12 +41,13 @@ except ImportError:                       # lib.filemap 顶层导入路径
     from winapp import rebind_taskbar_icon as _winapp_rebind_icon
 
 from . import config
+from . import shellnew
 from . import tags
 from .dialogs import (BatchRenameDialog, Md5Dialog, ExportDialog,
                       HealthCheckDialog, ImportSnapshotDialog)
 from .operations import (OpQueue, OpRunner, _cleanup_empty_unzip_dir,
                          disk_capacity, delete_to_recycle_bin)
-from .undo import (UndoManager, UndoEntry, COPY, MOVE, RENAME, DELETE, MKDIR,
+from .undo import (UndoManager, UndoEntry, COPY, MOVE, RENAME, DELETE, MKDIR, TOUCH,
                    restore_from_recycle_bin)
 from .pane import (VIEW_DETAIL, VIEW_ICONS, FilePane, FileSystemTree,
                    drag_mime_data, paths_from_mime)
@@ -1185,6 +1186,13 @@ class MainWindow(QMainWindow):
 
         m_file = mb.addMenu("文件")
         m_file.addAction("新建文件夹\tF7", self.new_folder)
+        # 与右键「新建文件」子菜单同源。aboutToShow 每次弹出前重新枚举系统
+        # 注册（ShellNew），而非窗口构造时读一次：用户在使用中装了 Office/WPS
+        # 或改了 filemap.json 后，下一开菜单就能看到新类型。
+        m_new_file = m_file.addMenu("新建文件")
+        self._fill_new_file_menu(m_new_file)   # 先填一次，结构立即可读
+        m_new_file.aboutToShow.connect(
+            lambda mm=m_new_file: self._fill_new_file_menu(mm))
         m_file.addAction("新建链接…", self.new_link)
         m_file.addSeparator()
         m_file.addAction("新建智能文件夹…", self.add_smart_folder)
@@ -1893,6 +1901,114 @@ class MainWindow(QMainWindow):
         _push_undo_safe(self, UndoEntry(
             MKDIR, "新建文件夹", {"paths": [created]}))
         pane.refresh()
+
+    def _fill_new_file_menu(self, menu):
+        """清空并重建「新建文件」子菜单：每次弹出都重新读取配置 + 系统注册。
+
+        由 aboutToShow 驱动，保证不是窗口构造时一次性快照：用户在使用中
+        装了带 ShellNew 的软件或改了 filemap.json，下一次展开即可见。
+        """
+        if menu is None:
+            return
+        menu.clear()
+        for spec in self.new_file_types():
+            menu.addAction(spec[0],
+                           lambda _checked=False, s=tuple(spec): self.new_file(s))
+
+    def new_file_types(self):
+        """右键「新建」子菜单的文件类型：[(label, ext, template), ...]。
+
+        配置类型在前；开启 sync_system_new 时追加 Windows 系统右键「新建」
+        注册的类型（系统模板/空文件，跳过需要启动外部程序的 Command/Handler）。
+        按小写扩展名去重，避免系统的 .md 与配置里的 Markdown 重复。
+        """
+        raw = getattr(self, "cfg", {}).get("new_file_types")
+        if not isinstance(raw, list) or not raw:
+            raw = config.DEFAULTS.get("new_file_types", [])
+        out = []
+        seen = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()
+            if not label:
+                continue
+            ext = str(item.get("ext") or "").strip().lstrip(".")
+            tpl = item.get("template", "")
+            out.append((label, ext, tpl if isinstance(tpl, str) else ""))
+            seen.add(ext.lower())
+        if getattr(self, "cfg", {}).get("sync_system_new", True):
+            try:
+                for label, ext, tpl in shellnew.discover_types():
+                    if ext.lower() in seen:
+                        continue
+                    seen.add(ext.lower())
+                    out.append((label, ext, tpl))
+            except Exception:
+                pass
+        return out
+
+    def new_file(self, spec):
+        """在活动面板当前目录新建指定类型文件：spec=(label, ext, template)。
+
+        命名沿用系统习惯「新建<类型>.<ext>」，重名补 (2)/(3)；建完即选中并
+        进入重命名，且记入撤销栈（撤销只删内容仍与创建时一致的文件）。
+        """
+        if not isinstance(spec, (tuple, list)) or len(spec) < 2:
+            return
+        label = str(spec[0] or "").strip()
+        if not label:
+            return
+        ext = str(spec[1] or "").strip().lstrip(".")
+        template = spec[2] if len(spec) > 2 else ""
+        # 系统 ShellNew 模板是二进制（字节），自定义类型的模板是文本。
+        if not isinstance(template, (str, bytes)):
+            template = ""
+
+        pane = self.active_pane()
+        base = pane.current_path()
+        if not base or not os.path.isdir(base):
+            self._set_status("当前目录不可用，无法新建文件", warning=True)
+            return
+        stem = label if label.startswith("新建") else "新建" + label
+        stem = stem.replace("/", "_").replace("\\", "_")
+        fname = stem + ("." + ext if ext else "")
+        created = os.path.join(base, fname)
+        n = 2
+        while os.path.lexists(created):
+            fname = "%s (%d)%s" % (stem, n, "." + ext if ext else "")
+            created = os.path.join(base, fname)
+            n += 1
+        try:
+            # x 模式：独占创建，绝不覆盖已有文件（并发下也不会踩踏）。
+            # 二进制系统模板走 xb，文本模板走 x（UTF-8、不转换换行）。
+            if isinstance(template, bytes):
+                with open(created, "xb") as f:
+                    f.write(template)
+            else:
+                with open(created, "x", encoding="utf-8", newline="") as f:
+                    f.write(template)
+        except OSError as exc:
+            QMessageBox.warning(self, "新建失败", str(exc))
+            return
+
+        _push_undo_safe(self, UndoEntry(
+            TOUCH, "新建文件 " + fname,
+            {"items": [{"path": created, "content": template}]}))
+        pane.refresh()
+        self._set_status("已新建：" + created)
+        # 建完即选中并进入重命名；编辑器异常不影响文件已创建。
+        try:
+            entry = next((x for x in pane.model.entries if x.path == created), None)
+            if entry is None:
+                return
+            pane.select_single(entry)
+            idx = pane.proxy.mapFromSource(
+                pane.model.index(pane.model.entries.index(entry), 0))
+            if idx.isValid() and idx.flags() & Qt.ItemIsEditable:
+                pane._cur_view().edit(idx)
+        except Exception:
+            pass
 
     def view_selected(self):
         self.view_entry(self.active_pane().current_entry())
@@ -2918,6 +3034,9 @@ class MainWindow(QMainWindow):
                     else U.redo_delete(paths, trash))
         if entry.kind == MKDIR:
             return U.undo_mkdir(paths) if reverse else U.redo_mkdir(paths)
+        if entry.kind == TOUCH:
+            items = [x for x in data.get("items", []) if isinstance(x, dict) and x.get("path")]
+            return (U.undo_touch(items) if reverse else U.redo_touch(items))
         return False, []
 
     def _push_undo(self, entry):

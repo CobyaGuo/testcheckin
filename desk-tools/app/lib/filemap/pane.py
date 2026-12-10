@@ -1492,8 +1492,26 @@ class FilePane(QWidget):
         a_paste = menu.addAction("粘贴到此处 (Ctrl+V)")
         a_paste.triggered.connect(self.main.paste_into_pane)
         menu.addSeparator()
+        # 文件夹独立成一级项；文件类型单独进「新建文件」子菜单，与顶部菜单
+        # 结构一致。子菜单用 aboutToShow 每次弹出前重填，不是一次性快照：
+        # 装了带 ShellNew 的软件或改了 filemap.json 后下一次展开即可见。
+        main = getattr(self, "main", None)
         a_newdir = menu.addAction("新建文件夹 (F7)")
-        a_newdir.triggered.connect(self.main.new_folder)
+        if main is not None and callable(getattr(main, "new_folder", None)):
+            a_newdir.triggered.connect(main.new_folder)
+        else:
+            a_newdir.setEnabled(False)
+        if main is not None:
+            m_new_file = menu.addMenu("新建文件")
+            # 假主窗口（回归垫片）可能没有这个方法，用 getattr 兜底，
+            # 避免右键菜单在离屏测试里抛 AttributeError。
+            fill = getattr(main, "_fill_new_file_menu", None)
+            if callable(fill):
+                # 构建时先填一次：保证菜单项文字立即可读（也便于测试断言），
+                # 真正弹出前 aboutToShow 再重填一次以反映最新的系统注册。
+                fill(m_new_file)
+                m_new_file.aboutToShow.connect(
+                    lambda mm=m_new_file: fill(mm))
         a_open_shell = menu.addAction("在此处打开终端")
         a_open_shell.triggered.connect(self.open_terminal)
         a_props = menu.addAction("刷新")

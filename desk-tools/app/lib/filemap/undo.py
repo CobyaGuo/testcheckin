@@ -20,6 +20,7 @@ MOVE = "move"        # 移动 / 剪切粘贴：data = {"pairs": [(src, dst), ...
 RENAME = "rename"    # 重命名：data = {"pairs": [(old, new), ...]}
 DELETE = "delete"    # 删除到回收站：data = {"paths": [orig, ...]}
 MKDIR = "mkdir"      # 新建文件夹：data = {"paths": [path, ...]}
+TOUCH = "touch"      # 新建文件：data = {"items": [{"path": p, "content": text}, ...]}
 
 
 class UndoEntry:
@@ -342,6 +343,53 @@ def redo_mkdir(paths):
             continue
         try:
             os.makedirs(p, exist_ok=True)
+        except OSError:
+            ok = False
+    return ok, []
+
+
+def _touch_bytes(item):
+    """把记录里的初始内容统一成 bytes；字符串按 UTF-8 落盘。"""
+    content = item.get("content", "")
+    if isinstance(content, str):
+        return content.encode("utf-8")
+    return bytes(content or b"")
+
+
+def undo_touch(items):
+    """撤销新建文件：仅当内容仍与创建时一致才删除，用户改过就保留。"""
+    ok = True
+    for item in items:
+        path = item.get("path")
+        if not path or not os.path.lexists(path):
+            continue
+        if os.path.isdir(path):
+            ok = False
+            continue
+        try:
+            with open(path, "rb") as f:
+                if f.read() != _touch_bytes(item):
+                    ok = False          # 用户已编辑 -> 宁可不撤销，也不删数据
+                    continue
+            os.remove(path)
+        except OSError:
+            ok = False
+    return ok, []
+
+
+def redo_touch(items):
+    """重做新建文件：目标若已被占用则跳过，绝不覆盖现有文件。"""
+    ok = True
+    for item in items:
+        path = item.get("path")
+        if not path or os.path.lexists(path):
+            continue
+        try:
+            parent = os.path.dirname(path)
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(_touch_bytes(item))
         except OSError:
             ok = False
     return ok, []
