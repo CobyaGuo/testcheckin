@@ -69,7 +69,9 @@ export async function handleRecorderApi(req, res, url) {
         channel: cfg.channel || (cfg.executablePath ? '' : 'msedge'),
         executablePath: cfg.executablePath || '',
         headless: cfg.headless === true,
-        stealth: cfg.stealth !== false
+        stealth: cfg.stealth !== false,
+        maximized: cfg.maximized !== false,
+        timeoutMs: cfg.timeoutMs
       })
       await session.start()
       sessions.set(session.id, session)

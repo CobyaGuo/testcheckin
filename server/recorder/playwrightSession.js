@@ -54,15 +54,27 @@ export class PlaywrightSession {
     // 必须用 --disable-blink-features=AutomationControlled 关掉底层标志，
     // 再删掉 Navigator.prototype.webdriver，让 'webdriver' in navigator 也为 false。
     this.stealth = this.opts.stealth !== false
+    // 超时（毫秒）：同时作用于 launch、context 默认动作与导航，UI 可调。
+    // 解析成有限正整数，非法值回退 30s，避免 NaN/负数让 Playwright 抛怪错。
+    const parsedTimeout = Number(this.opts.timeoutMs)
+    this.timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0
+      ? Math.floor(parsedTimeout)
+      : 30000
+    // 录制窗口最大化：--start-maximized 让浏览器窗口铺满屏幕；
+    // 必须配合 context 的 viewport:null，否则默认 1280×720 viewport 会让窗口显示成固定尺寸。
+    this.maximized = this.opts.maximized !== false
     const launchOpts = {
       channel: this.opts.channel || undefined,
       headless: this.opts.headless === true,
-      tracesDir: this.traceDir
+      tracesDir: this.traceDir,
+      timeout: this.timeoutMs,
+      args: []
     }
+    if (this.maximized) launchOpts.args.push('--start-maximized')
     if (this.stealth) {
       // 去掉窗口顶部「正受到自动测试软件控制」提示条；真正的隐藏靠下面的 blink 参数。
       launchOpts.ignoreDefaultArgs = ['--enable-automation']
-      launchOpts.args = ['--disable-blink-features=AutomationControlled']
+      launchOpts.args.push('--disable-blink-features=AutomationControlled')
     }
     // 手动指定可执行路径时优先用它，且不传 channel（两者互斥）。
     if (this.opts.executablePath) {
@@ -72,6 +84,8 @@ export class PlaywrightSession {
     this.browser = await chromium.launch(launchOpts)
 
     const contextOpts = {}
+    // 最大化窗口需要 viewport:null（跟随系统窗口尺寸），否则 Playwright 会强制固定视口。
+    if (this.maximized) contextOpts.viewport = null
     if (this.stealth && this.opts.headless === true) {
       // 无头 UA 含 HeadlessChrome，换成普通 Chrome（探测在 tracing.start 之前，不进 trace）。
       try {
@@ -84,6 +98,9 @@ export class PlaywrightSession {
       } catch (e) { /* UA 探测失败不影响录制，保留原样即可 */ }
     }
     this.context = await this.browser.newContext(contextOpts)
+    // 页面操作与导航统一用 UI 设置的超时，避免慢站点 30s 默认超时误判失败。
+    this.context.setDefaultTimeout(this.timeoutMs)
+    this.context.setDefaultNavigationTimeout(this.timeoutMs)
     if (this.stealth) {
       // 真人浏览器根本没有 navigator.webdriver 属性；delete 比 defineProperty 更彻底。
       await this.context.addInitScript(() => {
@@ -135,6 +152,8 @@ export class PlaywrightSession {
       url: this.opts.url || '',
       browser: this.opts.channel || (this.opts.executablePath ? 'custom' : 'chromium'),
       stealth: this.stealth === true,
+      maximized: this.maximized === true,
+      timeoutMs: this.timeoutMs,
       recorderPanel: this.recorderPanel === true,
       startedAt: this.startedAt,
       scriptBytes: fs.existsSync(this.scriptFile) ? fs.statSync(this.scriptFile).size : 0,
@@ -198,16 +217,24 @@ export function createSession(opts) {
   return new PlaywrightSession(newId(), opts)
 }
 
-/** 健康检查：确认 playwright 与浏览器通道可用。 */
+/** 健康检查：确认 playwright 与浏览器通道可用，并回显版本/私有 API 能力便于诊断。 */
 export function detectChannels() {
   const exe = {
     edge: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
     chrome: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
   }
+  // 读取本机实际加载的 playwright 版本；诊断「是否装了 / 装的是哪个版本」。
+  let playwrightVersion = 'unknown'
+  try {
+    playwrightVersion = require('playwright/package.json').version
+  } catch (e) {}
   return {
     edge: fs.existsSync(exe.edge),
     chrome: fs.existsSync(exe.chrome),
-    playwright: true
+    playwright: playwrightVersion !== 'unknown',
+    playwrightVersion,
+    // 显式标记：本机服务已含 _showRecorder 兼容修复（缺失时降级为纯 trace，不阻断启动）。
+    showRecorderSafe: true
   }
 }
 
