@@ -36,6 +36,50 @@ export function systemDefaultUserDataDir(channel) {
   return dirs[channel] || dirs.msedge
 }
 
+/** 路径归一化：去首尾空白与引号、统一分隔符、去末尾斜杠、转小写（仅用于比较）。 */
+function normDir(p) {
+  return String(p || '').trim().replace(/^["']|["']$/g, '').replace(/[\\/]+$/, '')
+    .replace(/\\/g, '/').toLowerCase()
+}
+
+/**
+ * 用户填的是否是「系统默认 profile 目录」。
+ * Chrome 136+ / 新版 Edge 禁止对默认数据目录做远程调试（会报
+ * "DevTools remote debugging requires a non-default data directory"），
+ * 因此识别出来后必须派生到兄弟目录再启动。
+ */
+export function isDefaultProfileDir(dir, channel) {
+  const target = normDir(dir)
+  if (!target) return false
+  const defaults = defaultProfileDirs()
+  return Object.values(defaults).some((d) => normDir(d) === target)
+}
+
+/**
+ * 由系统默认 profile 派生一个「非默认」的专用录制目录：同父目录、名字加后缀。
+ * Windows 示例：...\Google\Chrome\User Data → ...\Google\Chrome\User Data - checkin 录制
+ * 这样既满足 Chrome 的非默认目录要求，又与浏览器默认 profile 同级、便于用户理解。
+ */
+export function deriveRecorderProfileDir(dir, channel) {
+  const clean = String(dir || '').trim().replace(/^["']|["']$/g, '')
+  const base = clean.replace(/[\\/]+$/, '')
+  const name = path.basename(base)
+  return path.join(path.dirname(base), name + ' - checkin 录制')
+}
+
+/**
+ * 录制实际应使用的 user data dir：
+ *   默认目录 → 专用派生目录（避免 Chrome 拒绝调试）；自定义目录 → 原样保留。
+ * 返回 { dir, derived, source }，derived 表示是否被改写。
+ */
+export function effectiveUserDataDir(dir, channel) {
+  const clean = String(dir || '').trim()
+  if (isDefaultProfileDir(clean, channel)) {
+    return { dir: deriveRecorderProfileDir(clean, channel), derived: true, source: clean }
+  }
+  return { dir: clean, derived: false, source: clean }
+}
+
 /**
  * 解析本次录制实际使用的 user data dir。
  * 返回 { persistent, dir, own }：
@@ -74,6 +118,14 @@ export function explainUserDataDirError(message, channel, dir) {
     return '用户目录启动失败：该目录可能正被另一个浏览器占用，或与所选浏览器通道不匹配' +
       '（' + name + ' 用了别的浏览器的 profile）。请关闭对应浏览器、确认通道与目录一致，' +
       '或换一个专用目录。目录：' + where
+  }
+  // Chrome 136+ / 新版 Edge 明确禁止对「默认数据目录」做远程调试。此时浏览器进程
+  // 已启动、只是拒绝调试端点，所以 CDP 侧表现为「已启动但拿不到页面端点」，
+  // Playwright 侧表现为 launchPersistentContext 超时。给出针对性提示。
+  if (/non-default data directory|requires a non-default|default data directory/i.test(s)) {
+    return '浏览器禁止对「系统默认用户目录」做调试录制（新版 Chrome/Edge 的安全限制）。' +
+      '请关闭「使用用户数据目录」开关改用临时目录，或换一个自定义目录（不要用浏览器默认 profile）。' +
+      '当前目录：' + where
   }
   if (/ENOENT|no such file|找不到|does not exist/i.test(s)) {
     return '用户目录不存在：' + where + '（请先创建，或清空输入框使用系统默认目录）'

@@ -4,6 +4,7 @@
 // 采集脚本通过 Runtime binding 回传用户操作 / DOM 变化 / console 对象展开。
 
 import { CdpClient, NetworkTracker, launchBrowser, requestKey } from './cdp.js'
+import { parseBlockRules, toCdpBlockedUrls } from './requestFilter.js'
 import {
   absolutizeHtmlUrls, absolutizeUrl, decodeResponseBody, guardHtmlSize, inlineResourceUrls,
   inlineStylesheets, isInlineableResource, maskBody, maskConsoleText, maskHeaders,
@@ -293,10 +294,17 @@ export async function startSession(options) {
     })
   }
 
+  // 请求过滤：CDP 用 Network.setBlockedURLs（支持 * 通配），对每个页面 target 生效。
+  // 规则在会话开始时解析一次；无规则时显式下发空数组，避免沿用上一次的拦截设置。
+  const blockedUrls = toCdpBlockedUrls(parseBlockRules(opts.blockPatterns))
+
   async function enableDomains(client) {
     await client.send('Page.enable')
     await client.send('Runtime.enable')
     await client.send('Network.enable')
+    if (blockedUrls.length) {
+      try { await client.send('Network.setBlockedURLs', { urls: blockedUrls }) } catch (e) { /* 拦截失败不影响录制 */ }
+    }
     await client.send('Log.enable')
     await client.send('Runtime.addBinding', { name: '__ckRecorderPush' })
   }
@@ -566,7 +574,8 @@ export async function startSession(options) {
       snapshots: state.snapshots.length,
       requests: state.rawRequestIds.length, tabs: state.targets.size, browserPort: browser.port,
       persistent: browser.ownsUserDataDir === false,
-      userDataDir: browser.ownsUserDataDir === false ? String(browser.userDataDir || '') : ''
+      userDataDir: browser.ownsUserDataDir === false ? String(browser.userDataDir || '') : '',
+      blockRules: blockedUrls.length
     }),
     buildExport,
     /**

@@ -16,6 +16,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { cleanTraceVisibility } from './traceClean.js'
 import { explainUserDataDirError } from './profileDir.js'
+import { parseBlockRules, isBlockedUrl } from './requestFilter.js'
 
 // 项目是 ESM（type:module），但 playwright/cli.js 是 CommonJS；用 createRequire 解析其路径。
 const require = createRequire(import.meta.url)
@@ -129,6 +130,23 @@ export class PlaywrightSession {
     // 页面操作与导航统一用 UI 设置的超时，避免慢站点 30s 默认超时误判失败。
     this.context.setDefaultTimeout(this.timeoutMs)
     this.context.setDefaultNavigationTimeout(this.timeoutMs)
+    // 请求过滤：block 第三方统计 / 埋点等拖慢速度的请求。必须在 tracing.start 之前注册，
+    // 让被拦截的请求也体现在 trace 网络面板里（abort 会记为失败，用户可核对）。
+    this.blockRules = parseBlockRules(this.opts.blockPatterns)
+    this.blockedCount = 0
+    if (this.blockRules.length) {
+      await this.context.route('**/*', (route) => {
+        try {
+          if (isBlockedUrl(route.request().url(), this.blockRules)) {
+            this.blockedCount++
+            return route.abort('blockedbyclient')
+          }
+          return route.continue()
+        } catch (e) {
+          return route.continue() // 过滤异常绝不阻断正常请求
+        }
+      })
+    }
     if (this.stealth) {
       // 真人浏览器根本没有 navigator.webdriver 属性；delete 比 defineProperty 更彻底。
       await this.context.addInitScript(() => {
@@ -264,6 +282,8 @@ export class PlaywrightSession {
       timeoutMs: this.timeoutMs,
       recorderPanel: this.recorderPanel === true,
       actionProbe: this.actionProbe === true,
+      blockRules: (this.blockRules || []).length,
+      blockedCount: this.blockedCount || 0,
       initialNavError: this.initialNavError || '',
       startedAt: this.startedAt,
       scriptBytes: fs.existsSync(this.scriptFile) ? fs.statSync(this.scriptFile).size : 0,

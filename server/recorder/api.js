@@ -15,7 +15,9 @@ import { createSession, detectChannels, openTraceViewer } from './playwrightSess
 import { startSession } from './session.js'
 import { DEFAULT_BROWSER_PATHS } from './cdp.js'
 import { buildReplayHtml } from './exportHtml.js'
-import { systemDefaultUserDataDir } from './profileDir.js'
+import { systemDefaultUserDataDir, effectiveUserDataDir } from './profileDir.js'
+import { seedLoginState } from './profileClone.js'
+import { COMMON_BLOCK_RULES } from './requestFilter.js'
 
 const ENGINES = ['playwright-trace', 'cdp-html']
 const DEFAULT_ENGINE = 'playwright-trace'
@@ -87,6 +89,8 @@ let configStore = {
   // 持久化 user data dir：默认关闭（每次临时隔离、结束即删）。
   // 开启时用 userDataDir 指定的用户目录复用登录态，结束【绝不删除】。
   useUserDataDir: false, userDataDir: '',
+  // 请求过滤（双引擎共用）：每行一条规则，支持子串 / * 通配符；默认空=不过滤。
+  blockPatterns: '',
   maskSensitive: false, inlineMedia: true, snapshotFull: true,
   excludePatterns: '', maxBytes: 2 * 1024 * 1024
 }
@@ -151,7 +155,9 @@ export async function handleRecorderApi(req, res, url) {
         userDataDirs: {
           msedge: systemDefaultUserDataDir('msedge'),
           chrome: systemDefaultUserDataDir('chrome')
-        }
+        },
+        // 请求过滤常见规则，前端「一键填入」用；单一真源在 requestFilter.js。
+        commonBlockRules: COMMON_BLOCK_RULES
       })
     }
     if (rel === 'config' && method === 'GET') return json(res, 200, {
@@ -172,10 +178,23 @@ export async function handleRecorderApi(req, res, url) {
       const cfg = Object.assign({}, configStore, body.options || {})
       const engine = engineOf(cfg.engine)
       // 持久化 user dir：开启但路径为空时回退到系统默认 profile。
+      // 新版 Chrome/Edge 禁止调试「默认数据目录」，所以默认路径会派生到同级的专用目录
+      // 并尽力复制登录态；自定义目录原样使用。两个引擎统一在这里算最终目录。
       const useUserDataDir = cfg.useUserDataDir === true
-      const userDataDir = useUserDataDir
-        ? String(cfg.userDataDir || '').trim() || systemDefaultUserDataDir(cfg.channel || 'msedge')
-        : ''
+      let userDataDir = ''
+      let profileNote = ''
+      if (useUserDataDir) {
+        const requested = String(cfg.userDataDir || '').trim() || systemDefaultUserDataDir(cfg.channel || 'msedge')
+        const eff = effectiveUserDataDir(requested, cfg.channel || 'msedge')
+        userDataDir = eff.dir
+        if (eff.derived) {
+          const seed = seedLoginState(eff.source, eff.dir)
+          profileNote = '检测到系统默认 profile，已改用专用目录（新版浏览器禁止调试默认目录）'
+          if (seed.created) profileNote += '，已复制登录态 ' + seed.files + ' 项'
+          if (seed.skipped.length) profileNote += '；' + seed.skipped.length + ' 项被占用/跳过'
+          profileNote += '。若站点未登录，请在录制窗口登录一次，之后会复用本目录。'
+        }
+      }
       let session
       if (engine === 'cdp-html') {
         // 老方案：原生 CDP 连本机 Edge/Chrome，停止时汇总 DOM 快照 / 网络 / console 导出单 HTML。
@@ -189,7 +208,8 @@ export async function handleRecorderApi(req, res, url) {
           inlineMedia: cfg.inlineMedia !== false,
           snapshotFull: cfg.snapshotFull !== false,
           excludePatterns: String(cfg.excludePatterns || '').split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
-          maxBytes: Number(cfg.maxBytes) || 2 * 1024 * 1024
+          maxBytes: Number(cfg.maxBytes) || 2 * 1024 * 1024,
+          blockPatterns: cfg.blockPatterns || ''
         })
       } else {
         // 新方案：录制开始即在 context 上开 tracing，边操作边写盘；停止只封口。
@@ -203,13 +223,17 @@ export async function handleRecorderApi(req, res, url) {
           timeoutMs: cfg.timeoutMs,
           // 持久化模式下 Playwright 改用 launchPersistentContext 复用该目录。
           useUserDataDir,
-          userDataDir
+          userDataDir,
+          blockPatterns: cfg.blockPatterns || ''
         })
         await session.start()
       }
       sessions.set(session.id, { engine, session })
+      // profileNote 只在启动响应里回显一次：派生目录的登录态提示，便于前端状态栏展示。
+      const startSnapshot = withEngine(session.snapshot(), engine)
+      if (profileNote) startSnapshot.profileNote = profileNote
       return json(res, 200, {
-        ok: true, id: session.id, engine, snapshot: withEngine(session.snapshot(), engine)
+        ok: true, id: session.id, engine, snapshot: startSnapshot
       })
     }
     const nm = rel.match(/^navigate\/(.+)$/)

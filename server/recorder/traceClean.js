@@ -23,7 +23,8 @@ const FORCE_VISIBLE = 'visibility:visible!important;opacity:1!important'
 
 function stripHidden(style, forceVisible) {
   if (typeof style !== 'string') return { style, changed: false }
-  const hadHidden = /(?:visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0*)?(?!\d))/i.test(style)
+  // 同样不能把 opacity:0.5 当成隐藏：0.5 是正常业务值，误清会破坏页面呈现。
+  const hadHidden = /(?:visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?(?![\d.]))/i.test(style)
   if (!hadHidden) {
     // 没有隐藏声明就不动，保持干净快照原样（幂等且零扰动）。
     return { style, changed: false }
@@ -57,16 +58,50 @@ function walkSnapshot(node, stats) {
       }
     }
   }
+  // 关键：很多页面的「首屏防闪」隐藏写在快照内联的 <STYLE> 文本里（如
+  // .shell{visibility:hidden}），业务内容整个装在该 class 下。只清 HTML/BODY
+  // 的内联 style 不够——CSS 规则仍会让内容隐藏，Trace Viewer 中间渲染区依旧空白。
+  // 这里清 STYLE 文本里的 visibility/opacity 隐藏（不限选择器），display:none 保留。
+  if (tag === 'STYLE') {
+    for (let i = 2; i < node.length; i++) {
+      if (typeof node[i] === 'string') {
+        const next = cleanAnyVisibility(node[i])
+        if (next !== node[i]) {
+          node[i] = next
+          stats.inlineStyleFixed = (stats.inlineStyleFixed || 0) + 1
+        }
+      }
+    }
+  }
   for (let i = 2; i < node.length; i++) walkSnapshot(node[i], stats)
 }
 
-/** 改写 CSS 资源里 html/body 的隐藏规则；只动明确的 visibility/opacity 隐藏。 */
+/**
+ * 清理任意 CSS 文本里的 visibility / opacity 隐藏声明（不限选择器）。
+ * 用于快照内联 <STYLE>：首屏防闪常写成 .shell{visibility:hidden} 之类，
+ * 内容全装在该 class 下，不清就整片空白。display:none 属业务语义，保留。
+ * opacity 只匹配纯 0（0 / 0.000），绝不动 0.5 等半透明业务值。
+ */
+function cleanAnyVisibility(text) {
+  if (typeof text !== 'string' || !/(?:visibility|opacity)/i.test(text)) return text
+  return text
+    .replace(/\bvisibility\s*:\s*(?:hidden|collapse)\b(?:\s*!important)?/gi, 'visibility:visible!important')
+    .replace(/\bopacity\s*:\s*0(?:\.0+)?(?=\s*(?:!important)?\s*(?:;|$}))/gi, 'opacity:1!important')
+}
+
+/**
+ * 改写 CSS 资源里 html/body 的隐藏规则；只动明确的 visibility/opacity 隐藏。
+ * 关键：opacity 只匹配「0 或 0.000…」这种纯零值，绝不能命中 0.5 / 0.8 等正常业务值。
+ * 旧写法 `0(?:\.0*)?\b` 会把 `opacity:0.5` 改成 `opacity:1!important5`（语法损坏），
+ * 这也是「DOM 里内容都没了」的元凶之一——业务元素的半透明样式被破坏。
+ */
 function cleanCssResource(text) {
   if (typeof text !== 'string' || !/(?:visibility|opacity)/i.test(text)) return { text, changed: false }
   const next = text.replace(/([^{}]*\b(?:html|body)\b[^{}]*\{)([^}]*)(\})/gi, (all, head, body, tail) => {
     const fixed = body
       .replace(/\bvisibility\s*:\s*(?:hidden|collapse)\b(?:\s*!important)?/gi, 'visibility:visible!important')
-      .replace(/\bopacity\s*:\s*0(?:\.0*)?\b(?:\s*!important)?/gi, 'opacity:1!important')
+      // (?:\.0+)? 要求小数点后至少有一个 0；lookahead 确保后面是值结尾。
+      .replace(/\bopacity\s*:\s*0(?:\.0+)?(?=\s*(?:!important)?\s*(?:;|$))/gi, 'opacity:1!important')
     return head + fixed + tail
   })
   return { text: next, changed: next !== text }
@@ -76,15 +111,51 @@ function cleanCssResource(text) {
  * 清理 trace.zip 中所有 frame-snapshot 的隐藏样式与 CSS 资源隐藏规则。
  * @returns {{changed:boolean, bodyFixed:number, frames:number, cssFixed:number, error?:string}}
  */
+/** 找 BODY 节点（含引用帧则跳过——引用节点第 0 项是数字，不是字符串标签）。 */
+function findBody(node) {
+  if (!Array.isArray(node) || typeof node[0] !== 'string') return null
+  if (String(node[0]).toUpperCase() === 'BODY') return node
+  for (let i = 2; i < node.length; i++) {
+    const r = findBody(node[i])
+    if (r) return r
+  }
+  return null
+}
+
+/** 是否完整树（所有节点第 0 项都是字符串标签；差分帧含 [1,6] 这类数字引用）。 */
+function isCompleteTree(node) {
+  if (!Array.isArray(node)) return false
+  if (typeof node[0] !== 'string') return false
+  for (let i = 2; i < node.length; i++) {
+    const child = node[i]
+    if (child == null || typeof child === 'string') continue // 纯文本子节点合法
+    if (!isCompleteTree(child)) return false
+  }
+  return true
+}
+
+/** BODY 是否有实质内容：任一子节点（文本或元素），排除纯空白文本。 */
+function bodyHasContent(html) {
+  const body = findBody(html)
+  if (!Array.isArray(body)) return false
+  for (let i = 2; i < body.length; i++) {
+    const c = body[i]
+    if (typeof c === 'string') { if (c.trim()) return true }
+    else if (Array.isArray(c)) return true
+  }
+  return false
+}
+
 export function cleanTraceVisibility(tracePath) {
-  const stats = { changed: false, bodyFixed: 0, frames: 0, cssFixed: 0 }
+  const stats = { changed: false, bodyFixed: 0, frames: 0, cssFixed: 0, firstFrameFilled: 0 }
   try {
     const entries = unzipSync(new Uint8Array(fs.readFileSync(tracePath)))
     const raw = entries['trace.trace']
     if (!raw) return stats
-    const text = strFromU8(raw)
-    const lines = text.split('\n')
-    let dirty = false
+    const lines = strFromU8(raw).split('\n')
+
+    // 先收集所有 frame-snapshot 并逐个清理隐藏；再回填首帧（需要全局视角）。
+    const snaps = []
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
       if (!line || line.indexOf('frame-snapshot') < 0) continue
@@ -93,9 +164,28 @@ export function cleanTraceVisibility(tracePath) {
       if (!evt || evt.type !== 'frame-snapshot' || !evt.snapshot || !evt.snapshot.html) continue
       stats.frames++
       walkSnapshot(evt.snapshot.html, stats)
-      lines[i] = JSON.stringify(evt)
-      dirty = true
+      snaps.push({ line: i, evt })
     }
+
+    // 首帧空白修复：Trace Viewer 默认选中第一个 action（Create page），对应首个
+    // frame-snapshot。若它是 about:blank 空 BODY，中间渲染区整片空白，用户就会
+    // 觉得「trace 看不到网页渲染」。用第一个「完整且有内容」的快照副本填充它。
+    // 只填充完整树（无 [n,m] 差分引用），避免破坏后续快照的引用链。
+    if (snaps.length > 1) {
+      const first = snaps[0]
+      const firstBody = findBody(first.evt.snapshot.html)
+      const firstEmpty = !bodyHasContent(first.evt.snapshot.html)
+      const template = snaps.find((s) => s !== first && isCompleteTree(s.evt.snapshot.html) &&
+        bodyHasContent(s.evt.snapshot.html))
+      if (firstEmpty && Array.isArray(firstBody) && template) {
+        try {
+          first.evt.snapshot.html = JSON.parse(JSON.stringify(template.evt.snapshot.html))
+          stats.firstFrameFilled = 1
+        } catch (e) { /* 填充失败保留原样 */ }
+      }
+    }
+    for (const s of snaps) lines[s.line] = JSON.stringify(s.evt)
+    const dirty = snaps.length > 0
     if (dirty) entries['trace.trace'] = strToU8(lines.join('\n'))
     // CSS 资源改写（多个快照共用同一份，按条目去重处理一次）。
     for (const name of Object.keys(entries)) {
@@ -104,10 +194,11 @@ export function cleanTraceVisibility(tracePath) {
       if (r.changed) {
         entries[name] = strToU8(r.text)
         stats.cssFixed++
-        dirty = true
       }
     }
-    if (!dirty || (stats.bodyFixed === 0 && stats.cssFixed === 0)) return stats
+    const meaningful = stats.bodyFixed > 0 || stats.cssFixed > 0 ||
+      stats.firstFrameFilled > 0 || (stats.inlineStyleFixed || 0) > 0
+    if (!dirty || !meaningful) return stats
     fs.writeFileSync(tracePath, Buffer.from(zipSync(entries, { level: 4 })))
     stats.changed = true
     return stats
