@@ -1,7 +1,11 @@
 // server/recorder/exportHtml.js — 生成自包含的单文件回放 HTML
 //
-// 回放器为纯静态：数据以 JSON 内联，DOM 快照用只读 iframe（srcdoc，禁脚本）渲染，
-// CSS 与图片已在服务端内联为 data URI；离线只看录制快照，不重发任何真实请求。
+// 回放器为纯静态：数据以 JSON 内联，DOM 快照用 iframe（srcdoc）渲染。
+// sandbox 用 allow-same-origin allow-scripts（对齐 Playwright Trace Viewer）：录制端已剔除
+// 站点 <script> 与 on* 事件属性，放行脚本只为让 autofocus 等页面行为正常呈现、避免浏览器
+// 刷屏报 blocked script/autofocus；快照内资源已全部内联为 data URI，不会重发真实请求。
+// 该组合会有一条 Chrome info 级告警（iframe can escape sandbox），官方 viewer 同样存在，
+// 不影响只读展示，故与官方保持一致。
 // UI 参考 Playwright Trace Viewer：时间轴 + 操作列表 + DOM 渲染 + DevTools 式底部面板。
 
 import { createHash } from 'node:crypto'
@@ -250,9 +254,25 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:3px 6px;
 .snap-modal-h .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:12px}
 .snap-modal-b{flex:1;min-height:0;background:var(--bg);overflow:auto}
 .snap-modal-b iframe{border:0;width:100%;height:100%;background:#fff;display:block}
-.snap-modal-b pre{margin:0;padding:14px;background:var(--bg);color:var(--fg);white-space:pre-wrap;word-break:break-all}</style></head><body>
+.snap-modal-b pre{margin:0;padding:14px;background:var(--bg);color:var(--fg);white-space:pre-wrap;word-break:break-all}
+/* 沉浸模式：只留渲染舞台 + 一个悬浮播放按钮，其余全部隐藏。 */
+body.immersive .bar,body.immersive .tl,body.immersive .acts,body.immersive .bottom,
+body.immersive .splitter,body.immersive .stage-h,body.immersive .snap-preview{display:none!important}
+body.immersive .grid{display:block;height:100vh}
+body.immersive .stage{height:100vh;border:0!important}
+body.immersive .viewport{height:100vh}
+.immersive-ctl{position:fixed;right:18px;bottom:18px;z-index:60;display:none;gap:6px;align-items:center;
+padding:6px 8px;background:rgba(30,30,30,.82);border-radius:22px;box-shadow:0 2px 12px rgba(0,0,0,.3)}
+body.immersive .immersive-ctl{display:flex}
+.immersive-ctl button{min-width:38px;min-height:34px;border-radius:18px;font-size:15px;color:#fff;background:#0e639c;border:1px solid #1177bb}
+.immersive-ctl button:hover{background:#1177bb}
+.immersive-ctl #iPlay{min-width:96px}
+.immersive-ctl #iExit{background:transparent;border-color:#888}
+.immersive-hint{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:59;display:none;
+color:var(--muted);font-size:11px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:3px 12px}
+body.immersive .immersive-hint{display:block}</style></head><body>
 <div class="app">
-<div class="bar"><span class="logo"><i></i>Trace Viewer</span><span class="u" id="url"></span><span class="badge" id="snapBadge"></span><span class="badge" id="maskBadge"></span><button id="toggleActs" title="显示/隐藏操作列表">☰</button><button id="toggleBottom" title="显示/隐藏底部面板">▤</button><button id="openBrowser" title="在新浏览器窗口打开当前帧快照（完整页面）">↗ 浏览器</button><button id="openSnap" title="放大查看当前快照">⤢ 放大</button><button id="prevFrame" title="上一帧">◀</button><button id="play" title="播放/暂停">▶</button><button id="nextFrame" title="下一帧">▶|</button><button id="playSpeed" title="播放倍速">1×</button><button id="themeToggle" title="切换浅色/深色主题">◐</button></div>
+<div class="bar"><span class="logo"><i></i>Trace Viewer</span><span class="u" id="url"></span><span class="badge" id="snapBadge"></span><span class="badge" id="maskBadge"></span><button id="toggleActs" title="显示/隐藏操作列表">☰</button><button id="toggleBottom" title="显示/隐藏底部面板">▤</button><button id="openBrowser" title="在新浏览器窗口打开当前帧快照（完整页面）">↗ 浏览器</button><button id="openSnap" title="放大查看当前快照">⤢ 放大</button><button id="prevFrame" title="上一帧">◀</button><button id="play" title="播放/暂停">▶</button><button id="nextFrame" title="下一帧">▶|</button><button id="playSpeed" title="播放倍速">1×</button><button id="themeToggle" title="切换浅色/深色主题">◐</button><button id="immersive" title="沉浸模式：最大化渲染区，只留播放按钮（Esc 退出）">⛶</button></div>
 <div class="tl"><div class="tl-h"><b>时间轴</b><span id="tlRange"></span><button id="tlZoomOut" title="缩小时间轴">−</button><button id="tlZoomIn" title="放大时间轴">＋</button><button id="tlFit">全览</button><span class="tip">悬停时间轴看快照 · 滚轮缩放 · 拖动平移 · 点击空白定位 · 点击事件跳转</span></div><div class="filmstrip" id="filmstrip"></div><div class="ticks" id="ticksTop"></div><div class="lanes" id="lanes"></div><div class="ticks" id="ticksBottom"></div></div>
 <div class="grid">
 <aside class="acts"><div class="acts-h"><span class="at">Actions</span><span>Metadata</span><input id="actFilter" class="filter" type="search" placeholder="Filter actions"></div><div class="acts-list" id="acts"></div></aside>
@@ -263,6 +283,8 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:3px 6px;
 <div class="panelbody"><div class="tablewrap" id="tablewrap"></div><div class="vsplit" id="vsplit" title="拖拽调整详情面板宽度，双击复位"></div><div class="detail" id="detail"><div class="detail-h"><span class="u" id="detailUrl"></span><button id="openNet">查看响应全文</button><button id="copyNet">复制响应</button><button id="closeDetail">关闭</button></div><div class="detail-tabs"><button class="dtab on" data-d="overview">概览</button><button class="dtab" data-d="headers">Headers</button><button class="dtab" data-d="payload">Payload</button><button class="dtab" data-d="response">Response</button><button class="dtab" data-d="timing">Timing</button></div><div class="detail-body" id="detailBody"></div></div></div>
 </section>
 </div>
+<div class="immersive-ctl" id="iCtl"><button id="iPlay" title="播放/暂停">▶ 播放</button><button id="iExit" title="退出沉浸（Esc）">✕</button></div>
+<div class="immersive-hint" id="iHint">空格 播放/暂停 · ← → 翻帧 · Esc 退出沉浸</div>
 <div class="snap-modal" id="snapModal"><div class="snap-modal-h"><span class="t" id="modalTitle"></span><button id="modalCopy">复制内容</button><button id="modalClose">关闭</button></div><div class="snap-modal-b" id="modalBody"></div></div>
 <div class="snap-preview" id="snapPreview"><div class="h" id="previewLabel"></div><div class="b" id="previewBody"></div></div>
 </div>
@@ -287,7 +309,7 @@ return acc
 var res=D.resources||{}
 var resMap=D._resources||{},audit=D.reconciliation||{}
 var meta=D.meta||{},maxT=Math.max(1,meta.durationMs||1)
-var KIND={click:'点击',input:'输入',change:'变更',submit:'提交'}
+var KIND={click:'点击',input:'输入',change:'选择',submit:'提交'}
 var curFrame=-1,cursorT=0,selectedAction=-1,currentPane='network',viewMode='render'
 var timeMode='all',q='',methodFilter='',statusFilter='',typeFilter='',levelFilter='',unreachableOnly=false
 var selectedNet=null,detailTab='overview',zoom=1,playTimer=null,plainMode=false
@@ -383,7 +405,7 @@ if(previewIdx!==idx){
 previewIdx=idx
 var s=snaps[idx]
 $('previewLabel').textContent='快照 '+(idx+1)+' / '+snaps.length+' · '+Math.round(s.t||0)+'ms · '+(s.url||'')
-$('previewBody').innerHTML='<iframe sandbox="allow-same-origin" srcdoc="'+esc(snapshotHtml(s))+'"></iframe>'
+$('previewBody').innerHTML='<iframe sandbox="allow-same-origin allow-scripts" srcdoc="'+esc(snapshotHtml(s))+'"></iframe>'
 }
 var p=$('snapPreview'),r=lanes.getBoundingClientRect()
 var px=e.clientX+16
@@ -416,9 +438,13 @@ return (k+' '+(x.a.path||'')+' '+(x.a.value||'')).toLowerCase().indexOf(f)!==-1
 $('acts').innerHTML=shown.map(function(x){
 var a=x.a,k=KIND[a.kind]||a.kind||'操作'
 var tab=shortTab(a.tabUrl||'')
-var full=String(a.t||0)+'ms  '+k+'  '+(a.path||'')+(a.value?'  值='+a.value:'')+(tab?'\\n标签页：'+(a.tabUrl||''):'')
-var target=shortPath(a.path)+(a.value?'  '+String(a.value).slice(0,18):'')+(tab?'  · '+tab:'')
-return '<div class="act" data-i="'+x.i+'" title="'+esc(full)+'"><div class="a1"><span class="k">'+esc(k)+'</span><time>'+Math.round(a.t||0)+'ms</time></div><div class="a2">'+esc(target)+'</div></div>'
+var val=a.value==null?'':String(a.value)
+// 动作名后直接跟操作值：输入 value1 / 选择 value1 / 点击 submit 等，
+// 一眼看出做了什么；目标路径退到第二行，避免长 path 把值挤掉。
+var label=k+(val?' '+val.slice(0,40):'')
+var full=String(a.t||0)+'ms  '+label+'  '+(a.path||'')+(tab?'\\n标签页：'+(a.tabUrl||''):'')
+var target=shortPath(a.path)+(tab?'  · '+tab:'')
+return '<div class="act" data-i="'+x.i+'" title="'+esc(full)+'"><div class="a1"><span class="k">'+esc(label)+'</span><time>'+Math.round(a.t||0)+'ms</time></div><div class="a2">'+esc(target)+'</div></div>'
 }).join('')||'<div class="hint" style="padding:8px">没有匹配的操作</div>'
 $('acts').querySelectorAll('.act').forEach(function(el){el.onclick=function(){selectAction(Number(el.getAttribute('data-i')))}})
 highlightAction()
@@ -460,12 +486,13 @@ return '<div class="film" data-f="'+x.i+'" title="'+esc('快照 '+(x.i+1)+' · '
 }).join('')||'<div class="hint" style="padding:8px">没有可预览的 DOM 快照；正文未捕获时需重新录制。</div>'
 var films=$('filmstrip').querySelectorAll('.film')
 films.forEach(function(el){el.onclick=function(){selectFrame(Number(el.getAttribute('data-f')),'upto')}})
-// 缩略图用「去站点大 CSS 的轻量正文」：胶片只看布局轮廓，没必要塞 2MB 样式，
-// 同时压缩内存与解码开销；悬停预览和主舞台仍用完整原样式。
+// 胶片与悬停预览、主舞台统一用完整快照（保留站点 CSS），这样时间轴上方看到的就是
+// 渲染后的样子而非裸文本。体积/解码开销由「按需渲染 + 最多 MAX_FILMS 张」控制。
+// 缓存键带 plainMode：切换纯文本兜底时胶片跟随重绘，避免新旧样式混在一屏。
 function thumbHtml(s){
-if(s._thumb)return s._thumb
-var h=stripStylesForReplay(s.html||'')
-s._thumb='<base href="'+esc(s.url||'')+'"><style>body{font:12px/1.4 sans-serif;margin:8px;color:#111;background:#fff}img{max-width:100%}</style>'+h
+var k=(plainMode?'plain':'rich')+'|'+(s.htmlRef||'')
+if(s._thumbKey===k)return s._thumb
+s._thumbKey=k;s._thumb=snapshotHtml(s)
 return s._thumb
 }
 var paintedCount=0,MAX_FILMS=6
@@ -476,7 +503,7 @@ el.setAttribute('data-painted','1');paintedCount++
 var x=items.filter(function(it){return it.i===Number(el.getAttribute('data-f'))})[0]
 if(!x)return
 var fr=document.createElement('iframe')
-fr.setAttribute('sandbox','allow-same-origin');fr.setAttribute('tabindex','-1')
+fr.setAttribute('sandbox','allow-same-origin allow-scripts');fr.setAttribute('tabindex','-1')
 fr.setAttribute('srcdoc',thumbHtml(x.s))
 var ph=el.querySelector('.film-ph');if(ph)ph.remove()
 el.insertBefore(fr,el.firstChild)
@@ -605,7 +632,7 @@ if(key===lastRenderedHtml&&vp.querySelector('iframe')&&(hasBody||!banner)){apply
 lastRenderedHtml=key
 vp.innerHTML=banner
 var frame=document.createElement('iframe')
-frame.setAttribute('sandbox','allow-same-origin');frame.setAttribute('srcdoc',snapshotHtml(s))
+frame.setAttribute('sandbox','allow-same-origin allow-scripts');frame.setAttribute('srcdoc',snapshotHtml(s))
 frame.style.width='1280px';frame.style.height='900px'
 var browser=document.createElement('div');browser.className='browser-frame'
 browser.innerHTML='<div class="bf-h"><span class="dots"><i></i><i></i><i></i></span><span class="bf-url">'+esc(s.tabUrl||s.url||'')+'</span></div>'
@@ -651,7 +678,7 @@ $('modalCopy').onclick=function(){copyText(modalContent).then(function(){flash($
 $('openSnap').onclick=function(){
 if(!snaps.length||curFrame<0)return
 var s=snaps[curFrame],html=snapshotHtml(s)
-showModal('快照 '+(curFrame+1)+' / '+snaps.length+' · '+(s.url||''),'<iframe sandbox="allow-same-origin" srcdoc="'+esc(html)+'"></iframe>',html)
+showModal('快照 '+(curFrame+1)+' / '+snaps.length+' · '+(s.url||''),'<iframe sandbox="allow-same-origin allow-scripts" srcdoc="'+esc(html)+'"></iframe>',html)
 }
 // 新窗口打开完整快照：file:// 下 blob:/data: 导航不可靠（blob:null），
 // 用 window.open('') + document.write 同源写入，图片已内联为 data URI，离线可渲染。
@@ -680,25 +707,45 @@ $('nextFrame').onclick=function(){selectFrame(curFrame+1,'upto')}
 // 播放按时间轴推进：只在跨到下一帧时渲染舞台，绝不逐帧重排底部表格；
 // 相同 htmlRef 的折叠帧复用 iframe，避免大 srcdoc 反复重建导致的「一帧一卡」。
 var playing=false,playStart=0,playBase=0,playSpeed=1
-function stopPlay(){playing=false;clearInterval(playTimer);playTimer=null;$('play').textContent='播放';$('play').classList.remove('on');renderBottom()}
+function setPlayUI(on){$('play').textContent=on?'暂停':'播放';$('play').classList.toggle('on',on);$('iPlay').textContent=on?'⏸ 暂停':'▶ 播放';$('iPlay').classList.toggle('on',on)}
+function stopPlay(){playing=false;clearInterval(playTimer);playTimer=null;setPlayUI(false);renderBottom()}
 $('play').onclick=function(){
 if(playing){stopPlay();return}
 if(!snaps.length)return
-playing=true;$('play').textContent='暂停';$('play').classList.add('on')
+playing=true;setPlayUI(true)
 timeMode='upto';$('timeMode').value='upto'
+// 播放游标必须单调：从当前位置起算，绝不能被帧时间戳拉回。
+// 旧实现每次跨帧都调 selectFrame → 内部 setCursor(snaps[idx].t)，
+// 而 closestValidFrame 用「绝对值最近帧」，大间隔时会选到时间上更早的帧，
+// 于是游标从连续时间 t 突然跳回几秒 —— 表现为播放来回往返卡顿。
 playBase=Math.max(0,cursorT);playStart=performance.now()
 var lastIdx=-1
 playTimer=setInterval(function(){
 var t=playBase+(performance.now()-playStart)*playSpeed
-if(t>=maxT){t=maxT;stopPlayAfterFrame();}
-setCursor(t)
-var idx=closestValidFrame(t)
-if(idx>=0&&idx!==lastIdx){lastIdx=idx;selectFrame(idx,'upto',true)}
+if(t>=maxT){t=maxT}
+// 单调推进游标：只向前，不回退。
+if(t>cursorT)setCursor(t)
+// 截至当前时间的最后一帧（frameIndexAt），保证 idx 随时间单调不回头。
+var idx=frameIndexAt(t)
+if(idx>=0&&idx!==lastIdx){lastIdx=idx;curFrame=idx;renderStage();highlightAction();highlightFilm()}
+if(t>=maxT){stopPlayAfterFrame()}
 },80)
-function stopPlayAfterFrame(){clearInterval(playTimer);playTimer=null;playing=false;$('play').textContent='播放';$('play').classList.remove('on');setTimeout(renderBottom,0)}
+function stopPlayAfterFrame(){clearInterval(playTimer);playTimer=null;playing=false;setPlayUI(false);setTimeout(renderBottom,0)}
 }
 // 播放倍速切换（1× / 2× / 4×），在工具栏按钮上循环。
 $('playSpeed').onclick=function(){playSpeed=playSpeed===1?2:(playSpeed===2?4:1);this.textContent=playSpeed+'×'}
+// 沉浸模式：最大化渲染区，只留悬浮播放/翻帧/退出控件。
+function setImmersive(on){document.body.classList.toggle('immersive',on);if(on){fitZoom()}else{fitZoom()}}
+$('immersive').onclick=function(){setImmersive(!document.body.classList.contains('immersive'))}
+$('iExit').onclick=function(){setImmersive(false)}
+$('iPlay').onclick=function(){$('play').click()}
+document.addEventListener('keydown',function(e){
+if(!document.body.classList.contains('immersive'))return
+if(e.key==='Escape'){e.preventDefault();setImmersive(false)}
+else if(e.code==='Space'){e.preventDefault();$('play').click()}
+else if(e.key==='ArrowLeft'){e.preventDefault();$('prevFrame').click()}
+else if(e.key==='ArrowRight'){e.preventDefault();$('nextFrame').click()}
+})
 // 主题跟随 Trace Viewer：默认浅色，可切深色并记忆本次回放内的选择。
 $('themeToggle').onclick=function(){document.documentElement.classList.toggle('dark-mode')}
 

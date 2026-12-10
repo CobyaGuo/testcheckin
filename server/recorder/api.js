@@ -101,6 +101,20 @@ export async function handleRecorderApi(req, res, url) {
   const rel = path.slice('/recorder/'.length)
   const method = req.method || 'GET'
 
+  // Trace Viewer 的 SW 跨域 fetch trace 时带 Range 头会先发 OPTIONS 预检；
+  // 不响应预检会让 FetchEvent promise rejected → viewer 渲染空白。统一回带 CORS 头。
+  if (method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Range',
+      'Access-Control-Max-Age': '600',
+      'Content-Length': '0'
+    })
+    res.end()
+    return true
+  }
+
   try {
     if (rel === 'health' && method === 'GET') {
       const pw = detectChannels()
@@ -210,10 +224,37 @@ export async function handleRecorderApi(req, res, url) {
         'Content-Length': stat.size,
         'Cache-Control': 'no-store'
       }
+      // Playwright Trace Viewer 的 ServiceWorker 用 mode:'cors' 从 viewer 源（127.0.0.1:<viewer端口>）
+      // 跨域 fetch 本机 recorder 服务的 trace.zip。缺 CORS 头会被浏览器拒绝，SW 的 FetchEvent
+      // promise rejected → 报 "Failed to fetch"、viewer 中间 DOM 渲染空白。这里放行本机跨域读取。
+      // 只服务 loopback 的本机工具接口，放行来源不会引入外部数据。
+      headers['Access-Control-Allow-Origin'] = '*'
+      headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
+      headers['Access-Control-Allow-Headers'] = 'Content-Type, Range'
+      headers['Access-Control-Expose-Headers'] = 'Content-Range, Content-Length, Accept-Ranges'
       // viewer 经 fetch 加载 trace：带 inline=1 时不发 attachment，避免浏览器触发下载而非把 zip 交给 viewer。
       // 普通下载（用户点导出链接）仍保留 attachment 头。
       if (!url.searchParams.has('inline')) {
         headers['Content-Disposition'] = 'attachment; filename="recording-' + s.id + '.zip"'
+      }
+      // viewer 的 zip reader 可能按 Range 逐段取 trace.zip；不支持会抛 "HTTP Range not supported"
+      // 同样让 SW fetch 失败。解析 Range（含 open-ended），返回 206 + Content-Range。
+      headers['Accept-Ranges'] = 'bytes'
+      const range = req.headers && req.headers.range && /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range))
+      if (range) {
+        let start = range[1] === '' ? 0 : Number(range[1])
+        let end = range[2] === '' ? stat.size - 1 : Number(range[2])
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || start >= stat.size) {
+          res.writeHead(416, Object.assign({ 'Content-Range': 'bytes */' + stat.size }, headers))
+          res.end()
+          return true
+        }
+        end = Math.min(end, stat.size - 1)
+        headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + stat.size
+        headers['Content-Length'] = end - start + 1
+        res.writeHead(206, headers)
+        fs.createReadStream(p, { start, end }).pipe(res)
+        return true
       }
       res.writeHead(200, headers)
       fs.createReadStream(p).pipe(res)
