@@ -45,6 +45,8 @@ export class PlaywrightSession {
     this.state = 'starting'
     this.result = null
     this.startedAt = Date.now()
+    this.initialNavError = ''
+    this.actionProbe = false
   }
 
   async start() {
@@ -135,14 +137,85 @@ export class PlaywrightSession {
       }
     }
 
+    // 手动操作打点：官方 trace 的 action / DOM snapshot 只跟随 Playwright API 调用，
+    // 而用户在录制窗口里用鼠标键盘操作不会被记录，回放就只剩 screencast 帧。
+    // 注入监听把真实 DOM 操作转成 locator.count() 调用，让 tracing 记录带 selector 的
+    // action 并采集前后 snapshot，viewer 左侧/中间才有内容。
+    await this.installActionProbe()
+
     // 打开起始页：recorder 面板可能已占用 pages[0]，取最后一个空白页或新开一页。
     const pages = this.context.pages()
     const page = pages[pages.length - 1] || await this.context.newPage()
+    // 起始网址是「尽力而为」：录制真源是 tracing，窗口已开、trace 已在录。
+    // 导航失败（认证错误/超时/DNS/证书等）不该让整个启动失败——用户可在地址栏自行导航。
+    this.initialNavError = ''
     if (this.opts.url && /^https?:\/\//i.test(this.opts.url)) {
-      await page.goto(this.opts.url)
+      try {
+        await page.goto(this.opts.url)
+      } catch (e) {
+        this.initialNavError = String(e && e.message || e).split('\n')[0]
+      }
     }
     this.state = 'recording'
     return this.snapshot()
+  }
+
+  /**
+   * 把用户在录制窗口里的真实操作打点进 trace。
+   * tracing 的 action 与 DOM snapshot 由 Playwright API 调用驱动，手动点击/输入不会产生，
+   * 回放时只剩 screencast 帧（顶部有快照、左侧 action 空、中间渲染空）。
+   * 这里在页面注入监听，把 click/input/change/submit/Enter 回传，再调用 locator.count()
+   * 这类轻量 API 触发 tracing 记录 action（params 带 selector）与前后 frame-snapshot。
+   * 打点失败绝不影响录制主流程。
+   */
+  async installActionProbe() {
+    if (this.opts.actionProbe === false || !this.context) return false
+    try {
+      await this.context.exposeBinding('__ckActionProbe', async (source, info) => {
+        try {
+          const page = source && source.page
+          if (!page) return
+          const selector = info && info.selector
+          if (selector) await page.locator(selector).first().count()
+          else await page.evaluate(() => 0)
+        } catch (e) { /* 打点失败不影响录制 */ }
+      })
+      await this.context.addInitScript(() => {
+        try {
+          if (window.__ckActionProbeInstalled) return
+          window.__ckActionProbeInstalled = true
+          let last = 0
+          const describe = (el) => {
+            if (!el || el.nodeType !== 1 || typeof CSS === 'undefined') return ''
+            try {
+              const tag = el.tagName.toLowerCase()
+              const id = el.id ? '#' + CSS.escape(el.id) : ''
+              const cls = typeof el.className === 'string' && el.className.trim()
+                ? '.' + el.className.trim().split(/\s+/).slice(0, 2).map(CSS.escape).join('.')
+                : ''
+              return tag + id + cls
+            } catch (e) { return '' }
+          }
+          const send = (kind, el, throttleMs) => {
+            const now = Date.now()
+            if (throttleMs && now - last < throttleMs) return
+            last = now
+            try { window.__ckActionProbe({ kind, selector: describe(el) }) } catch (e) {}
+          }
+          document.addEventListener('click', (e) => send('click', e.target, 250), true)
+          document.addEventListener('input', (e) => send('input', e.target, 500), true)
+          document.addEventListener('change', (e) => send('change', e.target, 250), true)
+          document.addEventListener('submit', (e) => send('submit', e.target, 250), true)
+          document.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') send('keydown:Enter', e.target, 250)
+          }, true)
+        } catch (e) { /* 注入失败不影响被测页面 */ }
+      })
+      this.actionProbe = true
+    } catch (e) {
+      this.actionProbe = false
+    }
+    return this.actionProbe
   }
 
   snapshot() {
@@ -155,6 +228,8 @@ export class PlaywrightSession {
       maximized: this.maximized === true,
       timeoutMs: this.timeoutMs,
       recorderPanel: this.recorderPanel === true,
+      actionProbe: this.actionProbe === true,
+      initialNavError: this.initialNavError || '',
       startedAt: this.startedAt,
       scriptBytes: fs.existsSync(this.scriptFile) ? fs.statSync(this.scriptFile).size : 0,
       result: this.result
@@ -241,7 +316,9 @@ export function detectChannels() {
 /** 启动官方 trace viewer（带 --port 会在浏览器打开），返回端口便于前端跳转。 */
 export function openTraceViewer(tracePath, port) {
   const cli = path.join(path.dirname(require.resolve('playwright')), 'cli.js')
-  const child = spawn(process.execPath, [cli, 'show-trace', '--port=' + (port || 0), tracePath], {
+  // 必须显式绑 127.0.0.1：show-trace 默认 host=localhost，Windows 上解析成 IPv6 ::1，
+  // 而前端返回的 URL 是 127.0.0.1（IPv4），两者不一致会让浏览器连不上 viewer。
+  const child = spawn(process.execPath, [cli, 'show-trace', '--port=' + (port || 0), '--host=127.0.0.1', tracePath], {
     cwd: process.cwd(),
     env: { ...process.env },
     stdio: 'ignore',
