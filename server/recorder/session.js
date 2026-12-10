@@ -479,6 +479,7 @@ export async function startSession(options) {
     snapshot: () => ({
       id: state.id, status: state.status,
       actions: state.actions.length, console: state.console.length,
+      snapshots: state.snapshots.length,
       requests: state.rawRequestIds.length, tabs: state.targets.size, browserPort: browser.port
     }),
     buildExport,

@@ -1,12 +1,48 @@
 // server/recorder/api.js — 录制桥 HTTP API
 //
 // 挂载在 /recorder/*（在 /api/ 鉴权之前处理）：Focus 免登录、server 只绑 loopback，
-// 这是本机工具接口。会话只存内存，trace.zip 存临时目录，不落业务库、不进审计、不上传。
-// 当前方案：录制开始即在 context 上开 tracing，边操作边写盘；停止只封口，毫秒级完成。
+// 这是本机工具接口。会话只存内存，trace.zip / 单文件回放 HTML 存临时目录或内存，
+// 不落业务库、不进审计、不上传。
+//
+// 两套方案共存，由 config.engine / start.options.engine 选择：
+//   playwright-trace（默认）：Playwright 官方 trace，边操作边实时写盘，官方 Trace Viewer 回放。
+//   cdp-html               ：原生 CDP 录制桥（不依赖 Playwright），停止后导出单文件 HTML，离线可回放。
+// 这是两套独立实现，互不干扰：切到 cdp-html 不会用到 playwright，反之亦然。
 
 import fs from 'node:fs'
 import net from 'node:net'
 import { createSession, detectChannels, openTraceViewer } from './playwrightSession.js'
+import { startSession } from './session.js'
+import { DEFAULT_BROWSER_PATHS } from './cdp.js'
+import { buildReplayHtml } from './exportHtml.js'
+
+const ENGINES = ['playwright-trace', 'cdp-html']
+const DEFAULT_ENGINE = 'playwright-trace'
+
+function engineOf(value) {
+  return value === 'cdp-html' ? 'cdp-html' : DEFAULT_ENGINE
+}
+
+/** CDP 方案没有 Playwright 的 channel 概念，这里把 UI 的通道选择映射成可执行文件路径。 */
+function browserPathFor(channel) {
+  const hit = (re) => DEFAULT_BROWSER_PATHS.find((p) => re.test(String(p)) && fs.existsSync(String(p))) || ''
+  if (channel === 'msedge') return hit(/edge/i)
+  if (channel === 'chrome') return hit(/chrome|chromium/i)
+  return ''
+}
+
+function browserStatus() {
+  const has = (re) => DEFAULT_BROWSER_PATHS.some((p) => re.test(String(p)) && fs.existsSync(String(p)))
+  return { edge: has(/edge/i), chrome: has(/chrome|chromium/i) }
+}
+
+/** data 带 _resourcesContent（url->dataURI）；传给模板后从 payload 剔除，避免重复内联。 */
+function renderExport(data) {
+  const resources = data && data._resourcesContent || {}
+  const clean = Object.assign({}, data)
+  delete clean._resourcesContent
+  return buildReplayHtml(clean, resources)
+}
 
 /** 取一个空闲端口，便于把 viewer 地址明确返回给前端。 */
 function freePort() {
@@ -20,15 +56,25 @@ function freePort() {
   })
 }
 
-const sessions = new Map()
-const viewers = new Map() // sessionId -> viewer child，避免重复启动
+const sessions = new Map() // sessionId -> { engine, session }
+const exports = new Map()  // cdp-html 停止后缓存单文件 HTML，供下载 / 回放
+const viewers = new Map()  // sessionId -> viewer child，避免重复启动
 let configStore = {
-  executablePath: '', channel: 'msedge', headless: false, url: '', stealth: true
+  engine: DEFAULT_ENGINE,
+  executablePath: '', channel: 'msedge', headless: false, url: '', stealth: true,
+  maximized: true, timeoutMs: 30000,
+  maskSensitive: false, inlineMedia: true, snapshotFull: true,
+  excludePatterns: '', maxBytes: 2 * 1024 * 1024
 }
 
 function json(res, status, obj) {
   const body = JSON.stringify(obj)
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-cache' })
+  res.end(body)
+}
+
+function html(res, body) {
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-cache' })
   res.end(body)
 }
 
@@ -44,6 +90,10 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
+function withEngine(snapshot, engine) {
+  return Object.assign({}, snapshot, { engine })
+}
+
 /** 路由；返回 true 表示已处理。 */
 export async function handleRecorderApi(req, res, url) {
   const path = String(url.pathname || '')
@@ -53,7 +103,11 @@ export async function handleRecorderApi(req, res, url) {
 
   try {
     if (rel === 'health' && method === 'GET') {
-      return json(res, 200, { ok: true, service: 'recorder', engine: 'playwright-trace', browsers: detectChannels() })
+      const pw = detectChannels()
+      return json(res, 200, {
+        ok: true, service: 'recorder', engine: configStore.engine, engines: ENGINES,
+        browsers: Object.assign({}, pw, browserStatus()), cdp: true
+      })
     }
     if (rel === 'config' && method === 'GET') return json(res, 200, { ok: true, config: configStore })
     if (rel === 'config' && method === 'POST') {
@@ -64,80 +118,156 @@ export async function handleRecorderApi(req, res, url) {
     if (rel === 'start' && method === 'POST') {
       const body = await readJson(req)
       const cfg = Object.assign({}, configStore, body.options || {})
-      const session = createSession({
-        url: body.url || cfg.url || '',
-        channel: cfg.channel || (cfg.executablePath ? '' : 'msedge'),
-        executablePath: cfg.executablePath || '',
-        headless: cfg.headless === true,
-        stealth: cfg.stealth !== false,
-        maximized: cfg.maximized !== false,
-        timeoutMs: cfg.timeoutMs
+      const engine = engineOf(cfg.engine)
+      let session
+      if (engine === 'cdp-html') {
+        // 老方案：原生 CDP 连本机 Edge/Chrome，停止时汇总 DOM 快照 / 网络 / console 导出单 HTML。
+        session = await startSession({
+          url: body.url || cfg.url || 'about:blank',
+          executablePath: cfg.executablePath || browserPathFor(cfg.channel),
+          headless: cfg.headless === true,
+          maskSensitive: !!cfg.maskSensitive,
+          inlineMedia: cfg.inlineMedia !== false,
+          snapshotFull: cfg.snapshotFull !== false,
+          excludePatterns: String(cfg.excludePatterns || '').split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+          maxBytes: Number(cfg.maxBytes) || 2 * 1024 * 1024
+        })
+      } else {
+        // 新方案：录制开始即在 context 上开 tracing，边操作边写盘；停止只封口。
+        session = createSession({
+          url: body.url || cfg.url || '',
+          channel: cfg.channel || (cfg.executablePath ? '' : 'msedge'),
+          executablePath: cfg.executablePath || '',
+          headless: cfg.headless === true,
+          stealth: cfg.stealth !== false,
+          maximized: cfg.maximized !== false,
+          timeoutMs: cfg.timeoutMs
+        })
+        await session.start()
+      }
+      sessions.set(session.id, { engine, session })
+      return json(res, 200, {
+        ok: true, id: session.id, engine, snapshot: withEngine(session.snapshot(), engine)
       })
-      await session.start()
-      sessions.set(session.id, session)
-      return json(res, 200, { ok: true, id: session.id, snapshot: session.snapshot() })
     }
     const nm = rel.match(/^navigate\/(.+)$/)
     if (nm && method === 'POST') {
-      const s = sessions.get(decodeURIComponent(nm[1]))
-      if (!s) return json(res, 404, { ok: false, error: 'unknown session' })
+      const entry = sessions.get(decodeURIComponent(nm[1]))
+      if (!entry) return json(res, 404, { ok: false, error: 'unknown session' })
       const body = await readJson(req)
-      const r = await s.navigate(body.url)
-      return json(res, 200, { ok: true, ...r })
+      const r = await entry.session.navigate(body.url)
+      return json(res, 200, { ok: true, engine: entry.engine, ...r })
     }
     const sm = rel.match(/^status\/(.+)$/)
     if (sm && method === 'GET') {
-      const s = sessions.get(decodeURIComponent(sm[1]))
-      if (!s) return json(res, 404, { ok: false, error: 'unknown session' })
-      return json(res, 200, { ok: true, snapshot: s.snapshot() })
+      const entry = sessions.get(decodeURIComponent(sm[1]))
+      if (!entry) return json(res, 404, { ok: false, error: 'unknown session' })
+      return json(res, 200, { ok: true, snapshot: withEngine(entry.session.snapshot(), entry.engine) })
     }
     const sp = rel.match(/^stop\/(.+)$/)
     if (sp && method === 'POST') {
-      const s = sessions.get(decodeURIComponent(sp[1]))
-      if (!s) return json(res, 404, { ok: false, error: 'unknown session' })
-      const data = await s.stop()
-      return json(res, 200, { ok: true, data: data.result, snapshot: data })
+      const id = decodeURIComponent(sp[1])
+      const entry = sessions.get(id)
+      if (!entry) return json(res, 404, { ok: false, error: 'unknown session' })
+      const data = await entry.session.stop()
+      if (entry.engine === 'cdp-html') {
+        if (!data) return json(res, 500, { ok: false, error: '会话已停止，没有可导出的数据' })
+        exports.set(id, renderExport(data))
+        // 与 playwright-trace 保持一致：停止后会话仍留在表里，view 才能返回回放地址。
+        const clean = Object.assign({}, data)
+        delete clean._resourcesContent
+        return json(res, 200, {
+          ok: true, engine: entry.engine, data: clean,
+          snapshot: withEngine({ id, status: 'stopped' }, entry.engine)
+        })
+      }
+      return json(res, 200, {
+        ok: true, engine: entry.engine, data: data.result,
+        snapshot: withEngine(data, entry.engine)
+      })
     }
     const am = rel.match(/^abort\/(.+)$/)
     if (am && method === 'POST') {
-      const s = sessions.get(decodeURIComponent(am[1]))
-      if (!s) return json(res, 404, { ok: false, error: 'unknown session' })
-      await s.abort(); sessions.delete(s.id)
-      return json(res, 200, { ok: true })
+      const entry = sessions.get(decodeURIComponent(am[1]))
+      if (!entry) return json(res, 404, { ok: false, error: 'unknown session' })
+      await entry.session.abort()
+      sessions.delete(entry.session.id)
+      return json(res, 200, { ok: true, engine: entry.engine })
     }
-    // 下载 trace.zip
+    // 下载 trace.zip（仅 playwright-trace 方案）。
     const dm = rel.match(/^trace\/(.+)$/)
     if (dm && method === 'GET') {
-      const s = sessions.get(decodeURIComponent(dm[1]))
-      if (!s || s.state !== 'done') return json(res, 404, { ok: false, error: 'trace not ready' })
+      const entry = sessions.get(decodeURIComponent(dm[1]))
+      if (!entry || entry.engine !== 'playwright-trace' || entry.session.state !== 'done') {
+        return json(res, 404, { ok: false, error: 'trace not ready（cdp-html 方案请用 export 接口）' })
+      }
+      const s = entry.session
       const p = s.tracePath()
       if (!fs.existsSync(p)) return json(res, 404, { ok: false, error: 'trace missing' })
       const stat = fs.statSync(p)
-      res.writeHead(200, {
+      const headers = {
         'Content-Type': 'application/zip',
         'Content-Length': stat.size,
-        'Content-Disposition': 'attachment; filename="recording-' + s.id + '.zip"',
         'Cache-Control': 'no-store'
-      })
+      }
+      // viewer 经 fetch 加载 trace：带 inline=1 时不发 attachment，避免浏览器触发下载而非把 zip 交给 viewer。
+      // 普通下载（用户点导出链接）仍保留 attachment 头。
+      if (!url.searchParams.has('inline')) {
+        headers['Content-Disposition'] = 'attachment; filename="recording-' + s.id + '.zip"'
+      }
+      res.writeHead(200, headers)
       fs.createReadStream(p).pipe(res)
       return true
     }
-    // 启动/返回官方 trace viewer 地址。viewer 在浏览器新标签打开 zip（带 --port）。
+    // 下载 / 打开 cdp-html 的单文件回放 HTML。
+    const em = rel.match(/^export\/(.+)$/)
+    if (em && method === 'GET') {
+      const key = decodeURIComponent(em[1])
+      const cached = exports.get(key)
+      if (cached) return html(res, cached)
+      const entry = sessions.get(key)
+      if (entry && entry.engine === 'cdp-html') {
+        const data = await entry.session.buildExport()
+        return html(res, renderExport(data))
+      }
+      return json(res, 404, { ok: false, error: 'replay not ready（playwright-trace 方案请用 trace 接口）' })
+    }
+    // 启动/返回回放地址。
+    // playwright-trace：官方 Trace Viewer 经本机 HTTP URL 加载 trace（而非本地文件绝对路径）。
+    //   老的 `file?path=<绝对路径>` 方式依赖 service worker 读取本地文件，在部分浏览器/机器上会触发
+    //   Local Network Access 限制而报 "Could not load trace from file?path=..."；HTTP 方式无此问题。
+    // cdp-html：回放就是一个单文件 HTML，直接给浏览器地址即可，无需 Viewer 子进程。
     const vm = rel.match(/^view\/(.+)$/)
     if (vm && method === 'POST') {
-      const s = sessions.get(decodeURIComponent(vm[1]))
-      if (!s || s.state !== 'done') return json(res, 404, { ok: false, error: 'trace not ready' })
-      let entry = viewers.get(s.id)
-      if (!entry || entry.child.killed) {
+      const entry = sessions.get(decodeURIComponent(vm[1]))
+      if (!entry) return json(res, 404, { ok: false, error: 'unknown session' })
+      if (entry.engine === 'cdp-html') {
+        const base = 'http://127.0.0.1' + (url.port ? ':' + url.port : '')
+        const replayUrl = base + '/recorder/export/' + encodeURIComponent(entry.session.id)
+        return json(res, 200, {
+          ok: true, engine: entry.engine, url: replayUrl,
+          hint: '单文件 HTML 回放已就绪，无需 Trace Viewer，离线也能打开'
+        })
+      }
+      const s = entry.session
+      if (s.state !== 'done') return json(res, 404, { ok: false, error: 'trace not ready' })
+      let viewerEntry = viewers.get(s.id)
+      if (!viewerEntry || viewerEntry.child.killed) {
         const port = await freePort()
-        const child = openTraceViewer(s.tracePath(), port)
-        entry = { child, url: 'http://127.0.0.1:' + port }
-        viewers.set(s.id, entry)
+        // 复用本 recorder 服务的端口拼出可供 viewer 跨域 fetch 的 trace URL。
+        // server 只绑 loopback，固定用 127.0.0.1 必可达（避免 localhost→IPv6 ::1 的老问题）。
+        const serverPort = url.port
+        const traceUrl = 'http://127.0.0.1' + (serverPort ? ':' + serverPort : '') +
+          '/recorder/trace/' + encodeURIComponent(s.id) + '?inline=1'
+        const child = openTraceViewer(traceUrl, port)
+        viewerEntry = { child, url: 'http://127.0.0.1:' + port, traceUrl }
+        viewers.set(s.id, viewerEntry)
         await new Promise((r) => setTimeout(r, 600))
       }
       return json(res, 200, {
-        ok: true, trace: s.tracePath(), url: entry.url,
-        hint: '已启动官方 Trace Viewer；若浏览器未自动打开，请点下方链接或手动打开下载的 zip'
+        ok: true, engine: entry.engine, trace: s.tracePath(), url: viewerEntry.url,
+        traceUrl: viewerEntry.traceUrl,
+        hint: '已启动官方 Trace Viewer（经本机 HTTP 加载 trace）；若浏览器未自动打开，请点下方链接'
       })
     }
     return json(res, 404, { ok: false, error: 'not found', path })
@@ -148,10 +278,14 @@ export async function handleRecorderApi(req, res, url) {
 
 /** 进程退出时清理所有会话。 */
 export function closeAllSessions() {
-  for (const s of sessions.values()) {
-    try { s.dispose() } catch (e) {}
+  for (const { engine, session } of sessions.values()) {
+    try {
+      if (engine === 'cdp-html') session.abort().catch(() => {})
+      else session.dispose()
+    } catch (e) {}
   }
   sessions.clear()
   for (const v of viewers.values()) { try { v.child.kill() } catch (e) {} }
   viewers.clear()
+  exports.clear()
 }

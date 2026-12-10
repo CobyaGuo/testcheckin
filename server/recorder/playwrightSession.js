@@ -164,8 +164,11 @@ export class PlaywrightSession {
    * 把用户在录制窗口里的真实操作打点进 trace。
    * tracing 的 action 与 DOM snapshot 由 Playwright API 调用驱动，手动点击/输入不会产生，
    * 回放时只剩 screencast 帧（顶部有快照、左侧 action 空、中间渲染空）。
-   * 这里在页面注入监听，把 click/input/change/submit/Enter 回传，再调用 locator.count()
-   * 这类轻量 API 触发 tracing 记录 action（params 带 selector）与前后 frame-snapshot。
+   * 这里在页面注入监听，把 click/input/change/submit/Enter 回传，再调用 locator.click({trial:true})
+   * 触发 tracing 记录语义清晰的 action（viewer 显示 "Click" + selector）与 before/action/after
+   * 三段 frame-snapshot——中间渲染区因此有 DOM 快照。trial 只做可操作性校验、不真正点击，
+   * 无副作用；timeout 设短，避免元素已消失时长时间挂起。
+   * 不用 locator.count()：它记为 queryCount，viewer 里 action 全是 "Query count" 且缺少 action 段快照。
    * 打点失败绝不影响录制主流程。
    */
   async installActionProbe() {
@@ -176,7 +179,7 @@ export class PlaywrightSession {
           const page = source && source.page
           if (!page) return
           const selector = info && info.selector
-          if (selector) await page.locator(selector).first().count()
+          if (selector) await page.locator(selector).first().click({ trial: true, timeout: 1500, force: true })
           else await page.evaluate(() => 0)
         } catch (e) { /* 打点失败不影响录制 */ }
       })
@@ -313,12 +316,16 @@ export function detectChannels() {
   }
 }
 
-/** 启动官方 trace viewer（带 --port 会在浏览器打开），返回端口便于前端跳转。 */
-export function openTraceViewer(tracePath, port) {
+/**
+ * 启动官方 trace viewer（带 --port 会在浏览器打开），返回子进程便于前端跳转。
+ * traceUrl 可以是本地路径，也支持 HTTP URL——传 HTTP URL 可绕开 `file?path=` 依赖
+ * service worker 读本地文件触发的 Local Network Access 限制（见 api.js view 端点）。
+ */
+export function openTraceViewer(traceUrl, port) {
   const cli = path.join(path.dirname(require.resolve('playwright')), 'cli.js')
   // 必须显式绑 127.0.0.1：show-trace 默认 host=localhost，Windows 上解析成 IPv6 ::1，
   // 而前端返回的 URL 是 127.0.0.1（IPv4），两者不一致会让浏览器连不上 viewer。
-  const child = spawn(process.execPath, [cli, 'show-trace', '--port=' + (port || 0), '--host=127.0.0.1', tracePath], {
+  const child = spawn(process.execPath, [cli, 'show-trace', '--port=' + (port || 0), '--host=127.0.0.1', traceUrl], {
     cwd: process.cwd(),
     env: { ...process.env },
     stdio: 'ignore',

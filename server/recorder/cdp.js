@@ -83,6 +83,8 @@ export async function launchBrowser(options) {
     '--remote-allow-origins=*'
   ]
   if (opts.headless === false) args.push('--new-window')
+  // 与 Playwright 方案一致：录制窗口默认最大化（无头模式下该参数无实际效果）。
+  args.push('--start-maximized')
   // 以空白页启动，避免 Edge/Chrome 自动加载新标签页内容（MSN 等）污染录制。
   // 免网址录制时尤其重要：否则还没开始操作就录进几百条无关请求。
   args.push('about:blank')
