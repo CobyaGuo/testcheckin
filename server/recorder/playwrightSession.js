@@ -2,7 +2,8 @@
 //
 // 直接在当前进程启动 Playwright browser + context：
 //   - start() 时 openPage 之前就 context.tracing.start()，操作过程实时写盘；
-//   - context._showRecorder() 显示官方录制面板并产出脚本（保留脚本便于查看操作序列）；
+//   - context._showRecorder() 若当前 Playwright 版本提供，则显示官方录制面板并产出脚本；
+//     该 API 是 Playwright 私有接口，版本间可能缺失/改名，缺失时降级为纯 tracing 录制；
 //   - stop() 只调用 tracing.stop({ path }) 封口，毫秒级完成，不再从头重放脚本。
 // 这样停止等待与录制时长无关，也不用担心长脚本重放失败。
 // 本模块只依赖 playwright（devDependency，本机方案随 Node 服务一起安装）。
@@ -98,12 +99,24 @@ export class PlaywrightSession {
       sources: true,
       title: '页面录制'
     })
-    await this.context._showRecorder({
-      language: 'javascript',
-      mode: 'recording',
-      outputFile: this.scriptFile,
-      handleSIGINT: false
-    })
+    // _showRecorder 是 Playwright 私有 API：部分版本没有该方法，或调用方式与版本不匹配。
+    // 它只负责「录制面板 + 脚本文件」，真正的录制数据由 tracing 采集，缺它不影响回放。
+    // 因此做特性检测：没有就降级为纯 trace 录制，绝不因为私有 API 让整个启动失败。
+    this.recorderPanel = false
+    this.recorderPanelError = ''
+    if (typeof this.context._showRecorder === 'function') {
+      try {
+        await this.context._showRecorder({
+          language: 'javascript',
+          mode: 'recording',
+          outputFile: this.scriptFile,
+          handleSIGINT: false
+        })
+        this.recorderPanel = true
+      } catch (e) {
+        this.recorderPanelError = String(e && e.message || e)
+      }
+    }
 
     // 打开起始页：recorder 面板可能已占用 pages[0]，取最后一个空白页或新开一页。
     const pages = this.context.pages()
@@ -122,6 +135,7 @@ export class PlaywrightSession {
       url: this.opts.url || '',
       browser: this.opts.channel || (this.opts.executablePath ? 'custom' : 'chromium'),
       stealth: this.stealth === true,
+      recorderPanel: this.recorderPanel === true,
       startedAt: this.startedAt,
       scriptBytes: fs.existsSync(this.scriptFile) ? fs.statSync(this.scriptFile).size : 0,
       result: this.result
