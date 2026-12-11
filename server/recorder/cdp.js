@@ -83,6 +83,8 @@ export async function launchBrowser(options) {
     ? fs.mkdtempSync(path.join(os.tmpdir(), 'ck-recorder-'))
     : String(opts.userDataDir)
   const args = [
+    // 无头模式此前只影响「是否加 --new-window」，实际总会弹窗；显式传 headless 时补上。
+    ...(opts.headless === true ? ['--headless=new'] : []),
     '--remote-debugging-port=' + port,
     '--user-data-dir=' + userDataDir,
     '--no-first-run', '--no-default-browser-check',

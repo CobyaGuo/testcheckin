@@ -10,7 +10,8 @@
 
 import { createHash } from 'node:crypto'
 import {
-  filterNetworkRecords, formatDuration, hideUncapturedStyle, networkType, prepareSnapshotForReplay,
+  decodeHtmlEntities, escapeHtmlAttribute, extractCommonStyles, filterNetworkRecords, formatDuration,
+  hideUncapturedStyle, inlineResourceUrls, networkType, prepareSnapshotForReplay,
   stripStylesForReplay, repairTruncatedSnapshot, slimResponseBody
 } from './transform.js'
 
@@ -26,6 +27,89 @@ export function inlineJson(data) {
   return JSON.stringify(data)
     .replace(/</g, '\\u003c').replace(/>/g, '\\u003e')
     .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+}
+
+/**
+ * 把一条网络记录转成可直接粘贴的 curl 命令（JMeter/终端刚需）。
+ * 用 shell 单引号包裹 token，内部的单引号按 '\\'' 转义，避免 header/body 里的引号破坏命令。
+ * 纯函数、无外部依赖：既在单测里直接调用，也通过 helperSource 注入回放器内联脚本。
+ */
+export function buildCurlCommand(r) {
+  var record = r || {}
+  function q(v) { return "'" + String(v == null ? '' : v).replace(/'/g, "'\\''") + "'" }
+  var lines = ['curl -X ' + (record.method || 'GET') + ' ' + q(record.url || '')]
+  var headers = record.requestHeaders || {}
+  Object.keys(headers).forEach(function (k) { lines.push('  -H ' + q(k + ': ' + headers[k])) })
+  if (record.requestBody) lines.push('  --data-raw ' + q(record.requestBody))
+  return lines.join(' \\\n')
+}
+
+/**
+ * 由录制的 network + meta 组装 HAR 1.2，可被 Charles/Postman/JMeter 直接导入。
+ * 时间轴以 meta.startedAt（epoch 毫秒）+ 每条 r.t（相对录制开始毫秒）还原 startedDateTime。
+ * 请求被脱敏/瘦身后的结果即 HAR 内容——这是 trace 没有的差异化导出能力。
+ */
+export function buildHar(network, meta) {
+  var list = Array.isArray(network) ? network : []
+  var m = meta || {}
+  var base = Number(m.startedAt) || Date.now()
+  function iso(ms) { try { return new Date(ms).toISOString() } catch (e) { return new Date().toISOString() } }
+  function toHeaders(obj) { return Object.keys(obj || {}).map(function (k) { return { name: k, value: String(obj[k]) } }) }
+  function queryOf(url) {
+    var out = [], s = String(url || ''), i = s.indexOf('?')
+    if (i < 0) return out
+    s = s.slice(i + 1).split('#')[0]
+    s.split('&').forEach(function (p) {
+      if (!p) return
+      var j = p.indexOf('='), k = j < 0 ? p : p.slice(0, j), v = j < 0 ? '' : p.slice(j + 1)
+      try { k = decodeURIComponent(k); v = decodeURIComponent(v) } catch (e) {}
+      out.push({ name: k, value: v })
+    })
+    return out
+  }
+  var entries = list.map(function (r) {
+    r = r || {}
+    var t = r.timing || {}
+    function ms(n) { return typeof n === 'number' && isFinite(n) ? Math.max(0, Math.round(n * 1000)) : -1 }
+    var dns = ms(t.domainLookupEnd - t.domainLookupStart)
+    var connect = ms(t.connectEnd - t.connectStart)
+    var ssl = ms(t.sslEnd - t.sslStart)
+    var send = ms(t.sendEnd - t.sendStart)
+    var wait = ms(t.receiveHeadersEnd - t.sendEnd)
+    var reqBody = r.requestBody == null ? '' : String(r.requestBody)
+    var resBody = r.responseBody == null ? '' : String(r.responseBody)
+    var size = Number(r.size || r.encodedDataLength) || 0
+    var req = {
+      method: r.method || 'GET', url: r.url || '', httpVersion: 'HTTP/1.1',
+      headers: toHeaders(r.requestHeaders), queryString: queryOf(r.url), cookies: [],
+      headersSize: -1, bodySize: reqBody ? reqBody.length : 0
+    }
+    if (reqBody) req.postData = { mimeType: (r.requestHeaders || {})['content-type'] || 'application/octet-stream', text: reqBody }
+    return {
+      pageref: 'page_1',
+      startedDateTime: iso(base + (Number(r.t) || 0)),
+      time: Math.max(0, Number(r.durationMs) || (wait > 0 ? wait : 0)),
+      request: req,
+      response: {
+        status: Number(r.status) || 0, statusText: '', httpVersion: 'HTTP/1.1',
+        headers: toHeaders(r.responseHeaders), cookies: [],
+        content: { size: size, mimeType: r.mimeType || '', text: resBody },
+        redirectURL: '', headersSize: -1, bodySize: size
+      },
+      cache: {},
+      timings: { blocked: -1, dns: dns, connect: connect, ssl: ssl, send: send, wait: wait, receive: -1 },
+      serverIPAddress: '', connection: ''
+    }
+  })
+  return {
+    log: {
+      version: '1.2',
+      creator: { name: 'checkin-web recorder', version: '1.0' },
+      browser: { name: 'Chromium (CDP)', version: '' },
+      pages: [{ startedDateTime: iso(base), id: 'page_1', title: m.url || '', pageTimings: {} }],
+      entries: entries
+    }
+  }
 }
 
 /**
@@ -80,7 +164,9 @@ export function foldSimilarSnapshots(snapshots) {
 
 /** 把与 UI 共用的纯函数源码嵌入回放器，保证过滤逻辑与单测同源。 */
 function helperSource() {
-  return [networkType, filterNetworkRecords, stripStylesForReplay, formatDuration, hideUncapturedStyle].map((fn) => fn.toString()).join('\n')
+  return [networkType, filterNetworkRecords, stripStylesForReplay, formatDuration, hideUncapturedStyle,
+    decodeHtmlEntities, escapeHtmlAttribute, inlineResourceUrls, buildCurlCommand, buildHar]
+    .map((fn) => fn.toString()).join('\n')
 }
 
 /**
@@ -88,7 +174,7 @@ function helperSource() {
  * data 为会话 buildExport() 的结果（已剔除 _resourcesContent）；
  * resourcesContent 为 url -> data URI 映射（供响应预览与资源面板使用）。
  */
-export function buildReplayHtml(data, resourcesContent) {
+export function buildReplayHtml(data, resourcesContent, cssContent) {
   const base = (data && data.meta && data.meta.url) || ''
   // 旧导出文件里已有完整响应体；重生成时同样瘦身，避免历史文件继续膨胀。
   const slimNetwork = (data && data.network || []).map((r) => {
@@ -108,13 +194,16 @@ export function buildReplayHtml(data, resourcesContent) {
       })
     })
   })
-  // 先折叠只差动态数字的近似帧，再按内容哈希去重；两者都只减正文冗余，事件/时间完全保留。
-  const folded = foldSimilarSnapshots(clean.snapshots)
+  // 跨帧相同的内联 <style> 只留一份（站点 CSS 通常在每帧重复几十万字符），再折叠/去重。
+  const styles = extractCommonStyles(clean.snapshots)
+  const folded = foldSimilarSnapshots(styles.snapshots)
   const deduped = dedupeSnapshots(folded.snapshots)
+  const mergedCss = Object.assign({}, cssContent || {}, styles.cssStore)
   const payload = inlineJson(Object.assign({}, clean, {
     snapshots: deduped.snapshots,
     _html: deduped.htmlStore,
     _resources: resourcesContent || {},
+    _css: mergedCss,
     meta: Object.assign({}, clean.meta, { foldedSnapshots: folded.folded })
   }))
   const helpers = helperSource()
@@ -287,8 +376,8 @@ body.immersive .immersive-hint{display:block}</style></head><body>
 <section class="stage"><div class="stage-h"><span class="t" id="frameTitle"></span><span id="frameKind"></span><button data-v="render" class="on">渲染</button><button data-v="text">可读视图</button><button data-v="html">HTML</button><button data-v="resources">资源</button><button id="plainToggle" title="切换：去站点样式只保留正文，用于样式撑破布局时">纯文本兜底</button><button id="hideUncaptured" title="隐藏未捕获内容：iframe / object / embed 占位及残留标签，再点恢复显示">隐藏未捕获</button><button id="copySnap">复制 HTML</button><button id="zoomOut">−</button><button id="zoomFit">适应</button><button id="zoomIn">＋</button></div><div class="viewport" id="viewport"></div></section>
 <div class="splitter" id="splitter" title="拖拽调整面板高度"></div>
 <section class="bottom"><div class="tabs"><button class="tab" data-p="console">Console <b id="consoleCount">0</b></button><button class="tab on" data-p="network">Network <b id="networkCount">0</b></button><button class="tab" data-p="dom">Call <b id="domCount">0</b></button><button class="tab" data-p="resources">Attachments <b id="resCount">0</b></button><button class="tab" data-p="audit">Errors <b id="auditCount">0</b></button></div>
-<div class="filters"><input id="q" type="search" placeholder="搜索 URL / 状态 / 文本 / Header / Body"><select id="timeMode" title="时间过滤"><option value="window">当前 ±1s</option><option value="upto">截至当前</option><option value="all">全部</option></select><select id="methodFilter" class="net-only" title="Method"><option value="">全部 Method</option></select><select id="statusFilter" class="net-only" title="Status"><option value="">全部状态</option><option value="2xx">2xx</option><option value="3xx">3xx</option><option value="4xx">4xx</option><option value="5xx">5xx</option><option value="0">未捕获/0</option></select><select id="typeFilter" class="net-only" title="Type"><option value="">全部类型</option></select><label class="net-only"><input id="unreachableOnly" type="checkbox"> 仅未捕获</label><select id="levelFilter" class="con-only" title="Level"><option value="">全部级别</option><option value="error">error</option><option value="warn">warn</option><option value="log">log</option><option value="info">info</option></select><button id="copyRows" title="复制当前过滤结果为 TSV">复制列表</button><span class="info" id="resultInfo"></span></div>
-<div class="panelbody"><div class="tablewrap" id="tablewrap"></div><div class="vsplit" id="vsplit" title="拖拽调整详情面板宽度，双击复位"></div><div class="detail" id="detail"><div class="detail-h"><span class="u" id="detailUrl"></span><button id="openNet">查看响应全文</button><button id="copyNet">复制响应</button><button id="closeDetail">关闭</button></div><div class="detail-tabs"><button class="dtab on" data-d="overview">概览</button><button class="dtab" data-d="headers">Headers</button><button class="dtab" data-d="payload">Payload</button><button class="dtab" data-d="response">Response</button><button class="dtab" data-d="timing">Timing</button></div><div class="detail-body" id="detailBody"></div></div></div>
+<div class="filters"><input id="q" type="search" placeholder="搜索 URL / 状态 / 文本 / Header / Body"><select id="timeMode" title="时间过滤"><option value="window">当前 ±1s</option><option value="upto">截至当前</option><option value="all">全部</option></select><select id="methodFilter" class="net-only" title="Method"><option value="">全部 Method</option></select><select id="statusFilter" class="net-only" title="Status"><option value="">全部状态</option><option value="2xx">2xx</option><option value="3xx">3xx</option><option value="4xx">4xx</option><option value="5xx">5xx</option><option value="0">未捕获/0</option></select><select id="typeFilter" class="net-only" title="Type"><option value="">全部类型</option></select><label class="net-only"><input id="unreachableOnly" type="checkbox"> 仅未捕获</label><select id="levelFilter" class="con-only" title="Level"><option value="">全部级别</option><option value="error">error</option><option value="warn">warn</option><option value="log">log</option><option value="info">info</option></select><button id="copyRows" title="复制当前过滤结果为 TSV">复制列表</button><button id="exportHar" class="net-only" title="导出全部网络请求为 HAR 1.2（Charles / Postman / JMeter 可导入）">导出 HAR</button><span class="info" id="resultInfo"></span></div>
+<div class="panelbody"><div class="tablewrap" id="tablewrap"></div><div class="vsplit" id="vsplit" title="拖拽调整详情面板宽度，双击复位"></div><div class="detail" id="detail"><div class="detail-h"><span class="u" id="detailUrl"></span><button id="copyCurl" title="复制为 curl 命令（可粘贴到终端 / JMeter）">复制 curl</button><button id="openNet">查看响应全文</button><button id="copyNet">复制响应</button><button id="closeDetail">关闭</button></div><div class="detail-tabs"><button class="dtab on" data-d="overview">概览</button><button class="dtab" data-d="headers">Headers</button><button class="dtab" data-d="payload">Payload</button><button class="dtab" data-d="response">Response</button><button class="dtab" data-d="timing">Timing</button></div><div class="detail-body" id="detailBody"></div></div></div>
 </section>
 </div>
 <div class="immersive-ctl" id="iCtl"><button id="iPlay" title="播放/暂停">▶ 播放</button><button id="iExit" title="退出沉浸（Esc）">✕</button></div>
@@ -315,7 +404,7 @@ else acc.push(ev)
 return acc
 },[])
 var res=D.resources||{}
-var resMap=D._resources||{},audit=D.reconciliation||{}
+var resMap=D._resources||{},cssMap=D._css||{},audit=D.reconciliation||{}
 var meta=D.meta||{},maxT=Math.max(1,meta.durationMs||1)
 var KIND={click:'点击',input:'输入',change:'选择',submit:'提交'}
 var curFrame=-1,cursorT=0,selectedAction=-1,currentPane='network',viewMode='render'
@@ -331,7 +420,7 @@ $('consoleCount').textContent=cons.length
 $('networkCount').textContent=net.length
 $('domCount').textContent=doms.length
 $('resCount').textContent=(res.inline||[]).length+(res.external||[]).length+(res.skipped||[]).length
-$('auditCount').textContent=(audit.missing||[]).length+(res.skipped||[]).length+net.filter(function(r){return r.unreachable}).length
+$('auditCount').textContent=(audit.missing||[]).length+(res.skipped||[]).length+net.filter(function(r){return r.unreachable}).length+(meta.journalErrors||[]).length
 
 // ── 时间轴：分层概览（网络/Console 密度、操作、快照），支持滚轮缩放与拖拽平移 ──
 var lanes=$('lanes'),top=$('ticksTop'),bottom=$('ticksBottom'),cursor=null
@@ -470,18 +559,42 @@ function closestFrameIndex(t){if(!snaps.length)return -1;var best=0,bestD=Math.a
 // 短页面（几十字节的完整 DOM）也是有效帧；旧阈值 >200 会把它们全判无效，
 // 导致 actionBeforeAfter 找不到 before/after。只要含 body 且不是空白页即可。
 function validSnap(s){return !!(s&&s.html&&s.html.length>40&&/<body\\b/i.test(s.html)&&!/^about:blank/i.test(s.url||''))}
+// 可见正文检测：只判断 body 里是否有非标签文本，不猜图片/Canvas 内容。
+// 空白回放时给出明确原因，而不是让用户对着白屏猜「是不是没录上」。
+function visibleTextOf(s){
+if(!s)return ''
+if(s._visibleText!=null)return s._visibleText
+var h=String(s.html||''),m=/<body\\b[^>]*>([\\s\\S]*?)<\\/body\\s*>/i.exec(h)
+var body=m?m[1]:h
+s._visibleText=body.replace(/<[^>]+>/g,' ').replace(/&nbsp;/g,' ').replace(/\\s+/g,' ').replace(/\[Shadow DOM\]/g,' ').replace(/\[未捕获\]/g,' ').replace(/\\s+/g,' ').trim()
+return s._visibleText
+}
+// 空壳帧：body 里有标签但没有正文/媒体。SPA 首帧常是 <div id="app"></div>，
+// 默认选中它就会白屏；有正文或媒体的帧才是用户想看的画面。
+function hasVisibleContent(s){
+if(!s||!s.html)return false
+if(s._hasContent!=null)return s._hasContent
+s._hasContent=!!(visibleTextOf(s)||/<(?:img|svg|video|canvas|iframe)\\b/i.test(s.html))
+return s._hasContent
+}
 function closestValidFrame(t){
 if(!snaps.length)return -1
 var best=-1,bestD=Infinity
 for(var i=0;i<snaps.length;i++){
 if(!validSnap(snaps[i]))continue
 var d=Math.abs((snaps[i].t||0)-t)
+// 同时刻的空壳帧与有内容帧：优先有内容的。时间差超过 150ms 仍以时间为准。
+if(hasVisibleContent(snaps[i]))d=Math.max(0,d-150)
 if(d<bestD){bestD=d;best=i}
 }
 return best
 }
 function initialFrameIndex(){
-// 首帧常是 about:blank 或只有样式没有正文；默认跳到第一帧真正有页面内容的快照。
+// 首帧常是 about:blank 或 SPA 未渲染的空壳；默认跳到第一帧真正有内容的快照。
+// 只按时间最近会选中 <div id="app"></div> 这类空帧，用户看到的就是白屏。
+for(var i=0;i<snaps.length;i++){
+if(validSnap(snaps[i])&&hasVisibleContent(snaps[i]))return i
+}
 var idx=closestValidFrame(0)
 return idx>=0?idx:(snaps.length?snaps.length-1:-1)
 }
@@ -591,7 +704,11 @@ return style+html
 }
 function snapshotHtml(s){
 if(!s)return ''
-var html=s.html||''
+// 快照只存绝对 URL，data URI 统一放 _resources：渲染这一帧时才替换，
+// 同一批资源在文件里只存一份（旧实现逐帧内联把单文件撑到几百 MB）。
+var html=inlineResourceUrls(s.html||'',resMap)
+// CSS 占位标记 → 真实样式（每份 CSS 只在文件里存一次）。
+if(Object.keys(cssMap).length){for(var ck in cssMap)if(html.indexOf(ck)>=0)html=html.split(ck).join(cssMap[ck])}
 if(plainMode&&s.truncated){
 if(!s._plain){
 var h=stripStylesForReplay(html)
@@ -689,6 +806,7 @@ var hasBody=/<body\\b/i.test(s.html||'')
 var hiddenCss=/<textarea\\b[^>]*display\\s*:\\s*none[^>]*>[\\s\\S]{20000,}/i.test(s.html||'')
 var notes=[]
 if(!hasBody||(hiddenCss&&s.truncated))notes.push('旧版体积保护截断：只存下样式与隐藏 CSS 文本，可见正文未录入')
+if(hasBody&&!visibleTextOf(s)&&!/data-ck-(?:unsupported|shadow)=/.test(s.html||''))notes.push('该帧没有可见正文：内容可能由脚本动态生成、位于 Shadow DOM，或录制时页面尚未渲染；可切「可读视图 / HTML」核对，必要时重新录制')
 else if(s.truncated)notes.push('样式或后半段 DOM 未捕获')
 if(s.hiddenBlocksDropped)notes.push('隐藏 CSS 文本 '+s.hiddenBlocksDropped+' 段已省略')
 if(s.stylesDropped)notes.push(s.stylesDropped+' 段样式已省略')
@@ -989,6 +1107,20 @@ showModal(r.method+' '+r.url,inner,text)
 $('copyNet').onclick=function(){
 if(!selectedNet)return
 copyText(pretty(selectedNet.responseBody||selectedNet.requestBody||'')||selectedNet.url||'').then(function(){flash($('copyNet'),'已复制')})
+}
+$('copyCurl').onclick=function(){
+if(!selectedNet)return
+var cmd=buildCurlCommand(selectedNet)
+copyText(cmd).then(function(){flash($('copyCurl'),'已复制 curl')})
+}
+// HAR 1.2 导出：全量 network + meta，脱敏后的请求体即导出内容，Charles/Postman/JMeter 可直接导入。
+$('exportHar').onclick=function(){
+var har=buildHar(net,meta)
+var blob=new Blob([JSON.stringify(har,null,2)],{type:'application/json'})
+var href=URL.createObjectURL(blob)
+var a=document.createElement('a');a.href=href;a.download=(meta.id||'recording')+'.har';document.body.appendChild(a);a.click();a.remove()
+setTimeout(function(){URL.revokeObjectURL(href)},2000)
+flash($('exportHar'),'已导出 '+har.log.entries.length+' 条')
 }
 
 // ── 启动 ───────────────────────────────────────────────

@@ -5,9 +5,10 @@
 
 import { CdpClient, NetworkTracker, launchBrowser, requestKey } from './cdp.js'
 import { parseBlockRules, toCdpBlockedUrls } from './requestFilter.js'
+import { createLiveStore } from './liveStore.js'
 import {
-  absolutizeHtmlUrls, absolutizeUrl, decodeResponseBody, guardHtmlSize, inlineResourceUrls,
-  inlineStylesheets, isInlineableResource, maskBody, maskConsoleText, maskHeaders,
+  absolutizeCssUrls, absolutizeHtmlUrls, absolutizeUrl, decodeResponseBody, guardHtmlSize,
+  inlineStylesheets, isInlineableResource, isVideoMediaResource, maskBody, maskConsoleText, maskHeaders,
   networkType, normalizeTargetUrl, planResources, reconcileEvents, SNAPSHOT_MAX_BYTES,
   SNAPSHOT_FALLBACK_MAX_BYTES, slimResponseBody, toDataUri, unreachableRecord
 } from './transform.js'
@@ -63,11 +64,13 @@ const INJECT_SCRIPT = `
   // 让回放端在只读容器里还原结构。改为「变化驱动 + 内容比对」：只在内容真正变化时
   // 才新增一帧；内容一致的时刻回放时间轴会复用同一帧，不再按固定间隔刷重复帧。
   var lastHtml = ''
-  // 保留 STYLE（回放端只读容器里样式安全且必要）；iframe/object 跨域内容无法序列化，显式剔除。
+  // 保留 STYLE（回放端只读容器里样式安全且必要）；object/embed 无法序列化，显式剔除。
+  // 同源 iframe 可以序列化：把 contentDocument 写进克隆节点的 srcdoc，回放端 srcdoc 天然支持嵌套。
+  // 跨域 iframe 访问 contentDocument 抛 SecurityError → 保持占位（现状）。
   var STRIP = { SCRIPT:1, NOSCRIPT:1, TEMPLATE:1 }
-  var UNSUPPORTED = { IFRAME:1, OBJECT:1, EMBED:1 }
+  var UNSUPPORTED = { OBJECT:1, EMBED:1 }
   var ON_ATTR = /^on/i
-  var snapStats = { scripts: 0, unsupported: 0, images: 0 }
+  var snapStats = { scripts: 0, unsupported: 0, images: 0, frames: 0, shadows: 0 }
   // 用户键入的是 value property，cloneNode 只复制属性 → 输入前后 outerHTML 一样。
   // 从原节点读当前值写回克隆节点，Before/After 才能真的看到输入差异；密码框跳过，避免泄露。
   function syncFormValues(src, dst) {
@@ -93,11 +96,82 @@ const INJECT_SCRIPT = `
       }
     }
   }
+  // 把同源 iframe 的文档序列化进 srcdoc 前先做安全清理：清 script / on* / object / embed，
+  // 避免回放 sandbox（allow-scripts）执行被录站点的脚本。srcdoc 内的嵌套 iframe 无标记 → 占位。
+  function sanitizeFrameHtml(html) {
+    try {
+      var doc = new DOMParser().parseFromString(html, 'text/html')
+      var rootNode = doc && doc.documentElement
+      if (!rootNode) return ''
+      cleanNode(rootNode)
+      return '<!DOCTYPE html>' + rootNode.outerHTML
+    } catch (e) { return '' }
+  }
+  // 在 clone 之后、cleanNode 之前配对原始/克隆 iframe：同源把 contentDocument 写进克隆节点 srcdoc
+  // 并打标记；跨域访问抛 SecurityError → 无标记，cleanNode 会替换为占位。
+  function injectFrames(srcRoot, dstRoot) {
+    var a = srcRoot.querySelectorAll('iframe')
+    var b = dstRoot.querySelectorAll('iframe')
+    for (var i = 0; i < a.length && i < b.length; i++) {
+      var doc = null
+      try { doc = a[i].contentDocument } catch (e) { doc = null }
+      if (!doc || !doc.documentElement) continue
+      var safe = sanitizeFrameHtml('<!DOCTYPE html>' + doc.documentElement.outerHTML)
+      if (!safe) continue
+      b[i].setAttribute('srcdoc', safe)
+      b[i].setAttribute('data-ck-frame', '1')
+    }
+  }
+  // Shadow DOM：组件内容挂在 shadowRoot 里，outerHTML 只剩一个空标签，回放就会是一片空白。
+  // 序列化成带 data-ck-shadow 标记的子节点塞进克隆体，回放端按普通 DOM 渲染。
+  // 只处理一层（嵌套 shadow 的内层不再展开），避免递归把整页结构放大。
+  function injectShadows(srcRoot, dstRoot) {
+    var a = srcRoot.querySelectorAll('*')
+    var b = dstRoot.querySelectorAll('*')
+    for (var i = 0; i < a.length && i < b.length; i++) {
+      var sr = a[i].shadowRoot
+      if (!sr) continue
+      try {
+        var inner = document.createElement('div')
+        inner.innerHTML = sr.innerHTML
+        cleanNode(inner)
+        var mark = document.createElement('div')
+        mark.setAttribute('data-ck-shadow', String(a[i].tagName || '').toLowerCase())
+        var label = document.createElement('div')
+        label.setAttribute('data-ck-shadow-label', '')
+        label.textContent = '[Shadow DOM] ' + String(a[i].tagName || '').toLowerCase()
+        mark.appendChild(label)
+        while (inner.firstChild) mark.appendChild(inner.firstChild)
+        b[i].appendChild(mark)
+        snapStats.shadows = (snapStats.shadows || 0) + 1
+      } catch (e) { /* 闭式 shadowRoot 无法访问，保持空壳并计入未捕获 */ }
+    }
+  }
   function cleanNode(node) {
     if (!node || node.nodeType !== 1) return
     var tag = node.tagName.toUpperCase()
     if (tag === 'SCRIPT') snapStats.scripts++
     if (tag === 'IMG') snapStats.images++
+    if (tag === 'IFRAME') {
+      if (node.getAttribute && node.getAttribute('data-ck-frame') === '1') {
+        snapStats.frames++
+        // 保留 srcdoc，删 src（避免回放端重发真实请求）与 on* 属性；srcdoc 已在注入时清理。
+        var fa = node.attributes || []
+        for (var q = fa.length - 1; q >= 0; q--) {
+          var fn = fa[q].name
+          if (ON_ATTR.test(fn) || fn === 'src') node.removeAttribute(fn)
+        }
+        return
+      }
+      // 跨域 iframe：保持占位（与旧版一致）。
+      snapStats.unsupported++
+      var isrc = node.getAttribute && (node.getAttribute('src') || '') || ''
+      var imark = document.createElement('div')
+      imark.setAttribute('data-ck-unsupported', '')
+      imark.textContent = '[未捕获] iframe · 跨域' + (isrc ? ' · ' + isrc : '')
+      node.parentNode && node.parentNode.replaceChild(imark, node)
+      return
+    }
     if (UNSUPPORTED[tag]) {
       snapStats.unsupported++
       var src = node.getAttribute && (node.getAttribute('src') || node.getAttribute('data')) || ''
@@ -123,9 +197,11 @@ const INJECT_SCRIPT = `
     try {
       var root = document.documentElement
       if (!root) return
-      snapStats = { scripts: 0, unsupported: 0, images: 0 }
+      snapStats = { scripts: 0, unsupported: 0, images: 0, frames: 0, shadows: 0 }
       var clone = root.cloneNode(true)
       syncFormValues(root, clone)
+      injectFrames(root, clone)
+      injectShadows(root, clone)
       cleanNode(clone)
       var html = '<!DOCTYPE html>' + clone.outerHTML
       if (html === lastHtml) return
@@ -165,11 +241,16 @@ export async function startSession(options) {
     userDataDir: opts.userDataDir || ''
   })
   const tracker = new NetworkTracker()
+  // 边录边落盘：快照 HTML 与网络 body 在事件到达时就写进临时 journal，
+  // 停止只做一次汇总，不再逐个向 CDP 回取响应体（旧实现长录制会卡几十秒）。
+  const live = createLiveStore()
+  const bodies = new Map()       // rec.requestId -> Network.getResponseBody 原始结果
+  const bodyFailures = new Map() // rec.requestId -> 失败原因（显式标注未捕获）
 
   const state = {
     id: 'rec-' + startedAt.toString(36) + '-' + Math.random().toString(36).slice(2, 7),
     status: 'running', startedAt,
-    actions: [], domChanges: [], snapshots: [], console: [], requests: new Map(),
+    actions: [], domChanges: [], snapshotCount: 0, console: [], requests: new Map(),
     rawRequestIds: [], pageUrl: normalizeTargetUrl(opts.url), navigations: [],
     targets: new Map(), primaryTargetId: '',
     // 最近一个「可能触发页面导航」的 action：点击后等 loadEventFired 回填真实耗时。
@@ -210,6 +291,27 @@ export async function startSession(options) {
       action.durationMs = Math.max(0, Math.round(finishT - action.firstT))
     }
     state.pendingNavAction = null
+  }
+
+  /**
+   * 请求完成时立刻取 body 并落盘，不等停止。
+   * CDP 只保留最近若干响应体，停止时再回取会大面积失败且串行很慢；
+   * 这里对每个 finished 请求只取一次，结果进 journal，导出端直接复用。
+   */
+  async function prefetchBody(rec) {
+    if (!rec || rec.bodyCaptureStarted) return
+    rec.bodyCaptureStarted = true
+    const key = rec.requestId
+    try {
+      const owner = rec.client || primaryClient
+      const raw = await owner.send('Network.getResponseBody', { requestId: rec.rawRequestId || rec.requestId })
+      bodies.set(key, raw)
+      live.append('body', { key, raw })
+    } catch (e) {
+      const reason = String((e && e.message) || 'unknown')
+      bodyFailures.set(key, reason)
+      live.append('bodyError', { key, reason })
+    }
   }
 
   /** 给每个页面 target 挂同一套事件，所有标签页合并进一条时间轴。 */
@@ -262,8 +364,10 @@ export async function startSession(options) {
         else if (msg.type === 'snapshot') {
           // item.t 用到达时间覆盖，保证与操作/网络/console 同一时间轴
           item.t = Date.now() - recordStart
-          state.snapshots.push(item)
-          if (state.snapshots.length > MAX_SNAPSHOTS) state.snapshots.shift()
+          // 完整 HTML 只写 journal，不在内存留第二份；快照上限仍用于状态栏提示。
+          live.append('snapshot', item)
+          state.snapshotCount++
+          if (state.snapshotCount > MAX_SNAPSHOTS) state.snapshotCount = MAX_SNAPSHOTS
         }
         if (opts.onEvent) opts.onEvent(msg.type, item)
       } catch (e) { /* 坏 payload 忽略，不吞没有效事件 */ }
@@ -276,7 +380,11 @@ export async function startSession(options) {
     client.on('Network.requestWillBeSentExtraInfo', (p) => tracker.onExtraInfo(p, meta))
     client.on('Network.responseReceivedExtraInfo', (p) => tracker.onExtraInfo(p, meta))
     client.on('Network.responseReceived', (p) => tracker.onResponseReceived(p, meta))
-    client.on('Network.loadingFinished', (p) => tracker.onLoadingFinished(p, meta))
+    client.on('Network.loadingFinished', (p) => {
+      tracker.onLoadingFinished(p, meta)
+      const rec = tracker.records.get(requestKey(targetId, p && p.requestId))
+      if (rec) prefetchBody(rec).catch(() => {})
+    })
     client.on('Network.loadingFailed', (p) => tracker.onLoadingFailed(p, meta))
 
     // console：Runtime 与 Log 双通道，避免漏网络错误 / 安全警告；按开关脱敏
@@ -461,31 +569,45 @@ export async function startSession(options) {
     const base = state.pageUrl && state.pageUrl !== 'about:blank' ? state.pageUrl : 'http://localhost/'
     const mask = !!opts.maskSensitive
     const inlineOn = opts.inlineMedia !== false
+    // 视频/音频类媒体默认不内联：体积大，内联会显著撑大单文件；需显式开启。
+    const inlineVideoOn = opts.inlineVideo === true
     // 完整快照默认开启：不按体积截断 DOM；关闭时保留旧的 3MB 保护。
     const snapshotFull = opts.snapshotFull !== false
     const snapshotMaxBytes = snapshotFull ? SNAPSHOT_MAX_BYTES : SNAPSHOT_FALLBACK_MAX_BYTES
     const maxBytes = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : 2 * 1024 * 1024
     const records = tracker.snapshot()
+    const journal = live.read()
+    const snapEvents = journal.events.filter((e) => e.type === 'snapshot').map((e) => e.payload)
     const requests = []
     const resourceList = []
     // 每条请求只取一次 body：文本（JSON 展示）+ 原始 CDP 结果（base64 内联）共用。
+    // 正常情况下 body 已在 loadingFinished 时落盘，这里只读 Map，不再串行回取。
     const rawByRequest = new Map()
 
     for (const rec of records) {
-      let rawResult = null
-      let body = ''
-      if (rec.finished && !rec.failed) {
+      let rawResult = bodies.get(rec.requestId)
+      let failure = bodyFailures.get(rec.requestId)
+      // 收尾窗口：刚完成但 prefetch 尚未回写的请求，兜底取一次；失败显式标注。
+      if (!rawResult && !failure && rec.finished && !rec.failed) {
         try {
-          // requestId 只在单个 target 内唯一；必须回到发起请求的标签页连接取 body。
           const owner = rec.client || primaryClient
-          const requestId = rec.rawRequestId || rec.requestId
-          rawResult = await owner.send('Network.getResponseBody', { requestId })
-          rawByRequest.set(rec.requestId, rawResult)
-          body = decodeResponseBody(rawResult)
+          rawResult = await owner.send('Network.getResponseBody', { requestId: rec.rawRequestId || rec.requestId })
+          bodies.set(rec.requestId, rawResult)
+          live.append('body', { key: rec.requestId, raw: rawResult })
         } catch (e) {
-          rec.unreachable = true
-          rec.reason = 'body 获取失败：' + (e.message || 'unknown')
+          failure = String((e && e.message) || 'unknown')
+          bodyFailures.set(rec.requestId, failure)
+          live.append('bodyError', { key: rec.requestId, reason: failure })
         }
+      }
+      let body = ''
+      if (rawResult) {
+        rawByRequest.set(rec.requestId, rawResult)
+        body = decodeResponseBody(rawResult)
+      }
+      if (failure) {
+        rec.unreachable = true
+        rec.reason = 'body 获取失败：' + failure
       }
       const url = absolutizeUrl(rec.url, base)
       // 回放不执行脚本/不解码图片，超大文本与二进制响应体只留预览，避免单 HTML 膨胀；
@@ -520,7 +642,7 @@ export async function startSession(options) {
     }
 
     const plan = planResources(resourceList, {
-      inline: inlineOn, exclude: opts.excludePatterns || [], maxBytes
+      inline: inlineOn, inlineVideo: inlineVideoOn, exclude: opts.excludePatterns || [], maxBytes
     })
     for (const skip of plan.skipped) {
       requests.push(unreachableRecord('res-' + skip.url, skip.url, skip.reason))
@@ -529,7 +651,8 @@ export async function startSession(options) {
     // 构建内联映射。CSS 始终内联（DOM 渲染保真需要），图片/字体/媒体按 plan.inline 决定。
     const inlineSet = new Set(plan.inline)
     const resourceMap = {} // url -> data URI（给 img src 替换）
-    const cssMap = {}       // url -> CSS 文本（给 <link> 转 <style>）
+    const cssMap = {}       // url -> CSS 占位标记（<link> 转 <style>；正文只留占位，CSS 存一份）
+    const cssContent = {}   // 占位标记 -> CSS 文本（回放端渲染时还原）
     const excludedSet = new Set(plan.external)
     for (const r of resourceList) {
       const isCss = /css/i.test(r.mimeType) || /\.css(\?|$)/i.test(r.url)
@@ -538,18 +661,26 @@ export async function startSession(options) {
       if (excludedSet.has(r.url) && !isCss) continue
       const rawResult = rawByRequest.get(r.requestId)
       if (!rawResult) continue
-      if (isCss) cssMap[r.url] = decodeResponseBody(rawResult)
+      if (isCss) {
+        // 同一份 CSS 逐帧内联会让单文件膨胀（百度录制 1.4MB/帧 × 117 帧）。
+        // 这里只写占位标记，真实 CSS 单独存一份，回放端渲染时还原。
+        const key = '__CK_CSS_' + Object.keys(cssContent).length + '__'
+        cssContent[key] = absolutizeCssUrls(decodeResponseBody(rawResult), r.url)
+        cssMap[r.url] = key
+      }
       else {
         const uri = toDataUri(rawResult, r.mimeType)
         if (uri) resourceMap[r.url] = uri
       }
     }
 
-    // 快照后处理：绝对化 URL → 注入内联 CSS → 图片换 data URI → 体积保护。
-    const snapshots = state.snapshots.map((s) => {
+    // 快照后处理：绝对化 URL → 注入内联 CSS → 体积保护。
+    // 图片/字体不再逐帧写 data URI：同一批资源在 100+ 帧里重复内联会把单文件撑到几百 MB。
+    // 快照只保留绝对 URL，回放端用 _resources 按需还原（画面不变，体积降到一份资源）。
+    // 正文来自边录边写的 journal，不在内存里保存第二份完整 HTML。
+    const snapshots = snapEvents.slice(-MAX_SNAPSHOTS).map((s) => {
       let html = absolutizeHtmlUrls(s.html || '', s.url || base)
       html = inlineStylesheets(html, cssMap)
-      if (inlineOn) html = inlineResourceUrls(html, resourceMap)
       const guarded = guardHtmlSize(html, snapshotMaxBytes)
       return {
         t: s.t, url: s.url || '', targetId: s.targetId || 'main', tabUrl: s.tabUrl || s.url || '',
@@ -565,7 +696,9 @@ export async function startSession(options) {
       meta: {
         id: state.id, url: state.pageUrl, startedAt,
         durationMs: Date.now() - recordStart,
-        masked: mask, inlineMedia: inlineOn, snapshotFull,
+        masked: mask, inlineMedia: inlineOn, inlineVideo: inlineVideoOn, snapshotFull,
+        // journal 坏行不静默吞：显式带出，回放端会在诊断区显示。
+        journalErrors: journal.errors,
         pages: [...new Set(state.navigations.map((n) => n.url).filter((u) => u && u !== 'about:blank'))]
       },
       actions: state.actions,
@@ -591,7 +724,8 @@ export async function startSession(options) {
       }),
       reconciliation,
       resources: { inline: plan.inline, external: plan.external, skipped: plan.skipped },
-      _resourcesContent: resourceMap
+      _resourcesContent: resourceMap,
+      _cssContent: cssContent
     }
     return data
   }
@@ -602,7 +736,7 @@ export async function startSession(options) {
     snapshot: () => ({
       id: state.id, status: state.status,
       actions: state.actions.length, console: state.console.length,
-      snapshots: state.snapshots.length,
+      snapshots: state.snapshotCount,
       requests: state.rawRequestIds.length, tabs: state.targets.size, browserPort: browser.port,
       persistent: browser.ownsUserDataDir === false,
       userDataDir: browser.ownsUserDataDir === false ? String(browser.userDataDir || '') : '',
@@ -635,13 +769,16 @@ export async function startSession(options) {
       }
       // 等 binding 回传到达（通常几毫秒，留足窗口；不是定时采样，只是一次收尾等待）。
       await new Promise((r) => setTimeout(r, 120))
-      const data = await buildExport()
+      let data
+      try { data = await buildExport() }
+      finally { live.dispose() }
       state.status = 'stopped'
       closeAll()
       return data
     },
     async abort() {
       state.status = 'aborted'
+      live.dispose()
       closeAll()
     }
   }

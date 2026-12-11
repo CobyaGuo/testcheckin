@@ -143,6 +143,8 @@ export function slimResponseBody(body, mimeType) {
 export function planResources(resources, options) {
   const opts = options || {}
   const inline = opts.inline !== false
+  // 视频/音频默认内联以保持旧行为；上层录制会话默认传 false（选项默认关闭）。
+  const inlineVideo = opts.inlineVideo !== false
   const maxBytes = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : 2 * 1024 * 1024
   const exclude = (opts.exclude || []).map((p) => {
     try { return new RegExp(p, 'i') } catch (e) { return null }
@@ -152,7 +154,13 @@ export function planResources(resources, options) {
     const url = typeof r === 'string' ? r : r && r.url
     if (!url) continue
     const size = typeof r === 'object' ? Number(r.size) || 0 : 0
+    const mime = typeof r === 'object' ? r.mimeType || '' : ''
     if (!inline) { out.external.push(url); continue }
+    // 视频/音频单独开关：关闭时归入 external（正常跳过，不算未捕获问题），占用体积为零。
+    if (!inlineVideo && isVideoMediaResource(url, mime)) {
+      out.external.push(url)
+      continue
+    }
     if (exclude.some((re) => re.test(url))) { out.external.push(url); continue }
     if (size > maxBytes) { out.skipped.push({ url, reason: 'body 超过内联阈值，已标注未捕获' }); continue }
     out.inline.push(url)
@@ -303,6 +311,38 @@ export function inlineStylesheets(html, cssMap) {
 }
 
 /**
+ * 跨帧提取重复的内联 <style>，让同一份 CSS 在导出文件里只存一份。
+ * 动态页面的每帧快照都会带上整站样式（百度录制 1.4MB/帧 × 117 帧），
+ * 逐帧保存是单文件膨胀的主因之一。这里按 CSS 正文哈希去重，替换为占位标记，
+ * 回放端渲染时由 _css 还原；带 data-ck-replay 的注入样式跳过（体积很小且各帧一致）。
+ * @returns {{ snapshots: Array, cssStore: Object<string,string> }}
+ */
+export function extractCommonStyles(snapshots, minChars) {
+  const threshold = Number(minChars) > 0 ? Number(minChars) : 1024
+  const cssStore = {}
+  const byHash = new Map()
+  const out = (snapshots || []).map((s) => {
+    const html = String((s && s.html) || '')
+    if (!html) return s
+    const replaced = html.replace(/<style\b([^>]*)>([\s\S]*?)<\/style\s*>/gi, (tag, attrs, css) => {
+      if (/\bdata-ck-replay\b/i.test(attrs)) return tag
+      if (!css || css.length < threshold) return tag
+      // 已在导出端换成占位的（__CK_CSS_n__）不重复包裹。
+      if (/__CK_CSS_\d+__/.test(css) && css.length < threshold * 2) return tag
+      let key = byHash.get(css)
+      if (!key) {
+        key = '__CK_CSS_' + Object.keys(cssStore).length + '__'
+        cssStore[key] = css
+        byHash.set(css, key)
+      }
+      return tag.replace(/(<style\b[^>]*>)[\s\S]*?(<\/style\s*>)/i, (all, open, close) => open + key + close)
+    })
+    return replaced === html ? s : Object.assign({}, s, { html: replaced })
+  })
+  return { snapshots: out, cssStore }
+}
+
+/**
  * 快照体积保护：先丢弃体积最大的内联样式，再结构化截断正文。
  * 不能像以前那样按字节直切——会切断 <style>/<head>，导致 <body> 解析不出来，回放整页空白。
  * 所有省略都显式标注，遵守「宁可标注未捕获，绝不静默吞没」。
@@ -407,6 +447,16 @@ export function isInlineableResource(url, mimeType) {
 }
 
 /**
+ * 是否为视频/音频类媒体资源（受独立开关 inlineVideo 控制，默认不内联）。
+ * 这类资源体积大、内联会显著撑大单文件；图片/字体仍由 inlineMedia 控制。
+ */
+export function isVideoMediaResource(url, mimeType) {
+  const m = String(mimeType || '').toLowerCase()
+  if (/^(video|audio)\//.test(m)) return true
+  return /\.(mp4|m4v|mov|webm|ogv|ogg|avi|mkv|flv|wmv|mp3|wav|m4a|aac|flac|opus)(\?|$)/i.test(String(url || ''))
+}
+
+/**
  * 回放前给快照补 base 与少量「可见性兜底」样式。
  * 站点脚本已被剔除，很多页面依赖 JS 才移除隐藏样式；回放器默认让内容可见，
  * 同时把 img/svg/video 限宽，避免横向撑满导致看起来像空白页。
@@ -503,8 +553,10 @@ export function filterNetworkRecords(records, options) {
  * 重复属性选择器是为了提高优先级，盖过 prepareSnapshotForReplay 的显示兜底样式。
  */
 export function hideUncapturedStyle() {
+  // 同源 iframe 已序列化到 srcdoc 并带 data-ck-frame，属于已捕获内容，不能被隐藏。
+  // 仅隐藏未捕获占位块、未带捕获标记的残留 iframe/object/embed/frame。
   return '<style data-ck-hide-uncaptured="1">' +
-    '[data-ck-unsupported][data-ck-unsupported],iframe,object,embed,frame{display:none!important}' +
+    '[data-ck-unsupported][data-ck-unsupported],iframe:not([data-ck-frame]),object,embed,frame{display:none!important}' +
     '</style>'
 }
 

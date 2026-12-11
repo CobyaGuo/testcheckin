@@ -5,12 +5,14 @@
 // 不落业务库、不进审计、不上传。
 //
 // 两套方案共存，由 config.engine / start.options.engine 选择：
-//   playwright-trace（默认）：Playwright 官方 trace，边操作边实时写盘，官方 Trace Viewer 回放。
-//   cdp-html               ：原生 CDP 录制桥（不依赖 Playwright），停止后导出单文件 HTML，离线可回放。
+//   cdp-html（默认）       ：原生 CDP 录制桥（不依赖 Playwright），录制中即落盘，停止后导出单文件 HTML，离线可回放。
+//   playwright-trace       ：Playwright 官方 trace，边操作边实时写盘，官方 Trace Viewer 回放。
 // 这是两套独立实现，互不干扰：切到 cdp-html 不会用到 playwright，反之亦然。
 
 import fs from 'node:fs'
 import net from 'node:net'
+import os from 'node:os'
+import nodePath from 'node:path'
 import { createSession, detectChannels, openTraceViewer } from './playwrightSession.js'
 import { startSession } from './session.js'
 import { DEFAULT_BROWSER_PATHS } from './cdp.js'
@@ -20,7 +22,11 @@ import { seedLoginState } from './profileClone.js'
 import { COMMON_BLOCK_RULES } from './requestFilter.js'
 
 const ENGINES = ['playwright-trace', 'cdp-html']
-const DEFAULT_ENGINE = 'playwright-trace'
+// 默认走原生 CDP：单文件离线回放、不依赖 Playwright viewer 版本（公司禁装 / 版本错位环境友好）。
+const DEFAULT_ENGINE = 'cdp-html'
+// 前端据此识别旧进程：旧版服务没有 engines/cdp 字段，会「收下 cdp-html 配置却仍按 trace 录制」，
+// 停止后前端按 CDP 生成 export 链接 → 404。版本号一并回显，便于长期兼容判断。
+const API_VERSION = 2
 
 function engineOf(value) {
   return value === 'cdp-html' ? 'cdp-html' : DEFAULT_ENGINE
@@ -39,12 +45,14 @@ function browserStatus() {
   return { edge: has(/edge/i), chrome: has(/chrome|chromium/i) }
 }
 
-/** data 带 _resourcesContent（url->dataURI）；传给模板后从 payload 剔除，避免重复内联。 */
+/** data 带 _resourcesContent（url->dataURI）与 _cssContent（占位->CSS）；传给模板后剔除，避免重复内联。 */
 function renderExport(data) {
   const resources = data && data._resourcesContent || {}
+  const css = data && data._cssContent || {}
   const clean = Object.assign({}, data)
   delete clean._resourcesContent
-  return buildReplayHtml(clean, resources)
+  delete clean._cssContent
+  return buildReplayHtml(clean, resources, css)
 }
 
 /** 取一个空闲端口，便于把 viewer 地址明确返回给前端。 */
@@ -60,7 +68,8 @@ function freePort() {
 }
 
 const sessions = new Map() // sessionId -> { engine, session }
-const exports = new Map()  // cdp-html 停止后缓存单文件 HTML，供下载 / 回放
+const exports = new Map()  // cdp-html 停止后缓存单文件路径（HTML 落盘，不再整份留内存）
+const exportDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'ck-export-'))
 const viewers = new Map()  // sessionId -> viewer child，避免重复启动
 
 // show-trace 冷启动耗时不稳定：本机实测 view 固定 sleep(600ms) 返回时端口仍 ECONNREFUSED，
@@ -91,7 +100,7 @@ let configStore = {
   useUserDataDir: false, userDataDir: '',
   // 请求过滤（双引擎共用）：每行一条规则，支持子串 / * 通配符；默认空=不过滤。
   blockPatterns: '',
-  maskSensitive: false, inlineMedia: true, snapshotFull: true,
+  maskSensitive: false, inlineMedia: true, inlineVideo: false, snapshotFull: true,
   excludePatterns: '', maxBytes: 2 * 1024 * 1024
 }
 
@@ -101,9 +110,34 @@ function json(res, status, obj) {
   res.end(body)
 }
 
-function html(res, body) {
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-cache' })
-  res.end(body)
+function html(res, body, status = 200, headOnly = false) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-cache' })
+  res.end(headOnly ? undefined : body)
+}
+
+/** 从磁盘流式返回已生成的单文件 HTML；HEAD 只回长度。 */
+function sendFile(res, file, headOnly) {
+  const stat = fs.statSync(file)
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': stat.size,
+    'Cache-Control': 'no-cache'
+  })
+  if (headOnly) { res.end(); return }
+  fs.createReadStream(file).pipe(res)
+}
+
+/** 浏览器直接打开 export 链接失败时给可读页面，避免用户只看到裸 JSON「not found」。 */
+function replayMissingHtml() {
+  return '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1"><title>回放不可用</title>' +
+    '<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#1e1e1e;color:#d4d4d4;' +
+    'font:14px/1.7 system-ui,sans-serif}main{max-width:560px;padding:32px}h1{margin:0 0 12px;font-size:18px;color:#fff}' +
+    'a{color:#4fc1ff}p{color:#9cdcfe}</style></head><body><main><h1>回放不存在或已过期</h1>' +
+    '<p>录制会话只保存在服务进程内存中。如果本地服务刚重启，之前的会话会清空，请重新录制一次。</p>' +
+    '<p>如果这次用的是 Playwright 方案，请到录制页用「官方 trace」入口打开 trace.zip（不是单文件 HTML）。</p>' +
+    '<p>如果刚更新过代码却仍在录制页面看到旧方案，请重启常驻 Node 服务：<code>npm run server:start</code>。</p>' +
+    '<a href="/recorder.html">返回录制页</a></main></body></html>'
 }
 
 async function readJson(req) {
@@ -148,7 +182,8 @@ export async function handleRecorderApi(req, res, url) {
       const pw = detectChannels()
       return json(res, 200, {
         ok: true, service: 'recorder', engine: configStore.engine, engines: ENGINES,
-        browsers: Object.assign({}, pw, browserStatus()), cdp: true,
+        apiVersion: API_VERSION, cdp: true,
+        browsers: Object.assign({}, pw, browserStatus()),
         // UI 据此预填 user data dir 输入框（默认系统 profile 路径，按当前 channel）。
         defaultUserDataDir: systemDefaultUserDataDir(configStore.channel || 'msedge'),
         // 双引擎都要用：前端切换 Edge/Chrome 时按当前通道重算预填值。
@@ -161,7 +196,7 @@ export async function handleRecorderApi(req, res, url) {
       })
     }
     if (rel === 'config' && method === 'GET') return json(res, 200, {
-      ok: true, config: configStore,
+      ok: true, apiVersion: API_VERSION, engines: ENGINES, config: configStore,
       defaultUserDataDir: systemDefaultUserDataDir(configStore.channel || 'msedge'),
       userDataDirs: {
         msedge: systemDefaultUserDataDir('msedge'),
@@ -170,8 +205,12 @@ export async function handleRecorderApi(req, res, url) {
     })
     if (rel === 'config' && method === 'POST') {
       const body = await readJson(req)
-      configStore = Object.assign({}, configStore, body.config || {})
-      return json(res, 200, { ok: true, config: configStore })
+      const patch = Object.assign({}, body.config || {})
+      // 旧进程会「收下 cdp-html 却不实现」；新服务只接受自己真正支持的引擎，
+      // 避免把非法值回写给前端造成界面与服务端再次错配。
+      if (patch.engine !== undefined && !ENGINES.includes(patch.engine)) delete patch.engine
+      configStore = Object.assign({}, configStore, patch)
+      return json(res, 200, { ok: true, apiVersion: API_VERSION, engines: ENGINES, config: configStore })
     }
     if (rel === 'start' && method === 'POST') {
       const body = await readJson(req)
@@ -197,7 +236,7 @@ export async function handleRecorderApi(req, res, url) {
       }
       let session
       if (engine === 'cdp-html') {
-        // 老方案：原生 CDP 连本机 Edge/Chrome，停止时汇总 DOM 快照 / 网络 / console 导出单 HTML。
+        // 默认方案：原生 CDP 连本机 Edge/Chrome，全程不用 Playwright；事件/响应体边录边落盘。
         session = await startSession({
           url: body.url || cfg.url || 'about:blank',
           executablePath: cfg.executablePath || browserPathFor(cfg.channel),
@@ -206,6 +245,7 @@ export async function handleRecorderApi(req, res, url) {
           userDataDir,
           maskSensitive: !!cfg.maskSensitive,
           inlineMedia: cfg.inlineMedia !== false,
+          inlineVideo: cfg.inlineVideo === true,
           snapshotFull: cfg.snapshotFull !== false,
           excludePatterns: String(cfg.excludePatterns || '').split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
           maxBytes: Number(cfg.maxBytes) || 2 * 1024 * 1024,
@@ -258,10 +298,14 @@ export async function handleRecorderApi(req, res, url) {
       const data = await entry.session.stop()
       if (entry.engine === 'cdp-html') {
         if (!data) return json(res, 500, { ok: false, error: '会话已停止，没有可导出的数据' })
-        exports.set(id, renderExport(data))
+        // 单文件直接写盘：既避免大 HTML 常驻内存，也便于用户自行保存/二次打开。
+        const file = nodePath.join(exportDir, id.replace(/[^a-zA-Z0-9_-]/g, '_') + '.html')
+        fs.writeFileSync(file, renderExport(data), 'utf8')
+        exports.set(id, file)
         // 与 playwright-trace 保持一致：停止后会话仍留在表里，view 才能返回回放地址。
         const clean = Object.assign({}, data)
         delete clean._resourcesContent
+        delete clean._cssContent
         return json(res, 200, {
           ok: true, engine: entry.engine, data: clean,
           snapshot: withEngine({ id, status: 'stopped' }, entry.engine)
@@ -334,16 +378,27 @@ export async function handleRecorderApi(req, res, url) {
     }
     // 下载 / 打开 cdp-html 的单文件回放 HTML。
     const em = rel.match(/^export\/(.+)$/)
-    if (em && method === 'GET') {
+    if (em && (method === 'GET' || method === 'HEAD')) {
       const key = decodeURIComponent(em[1])
+      const headOnly = method === 'HEAD' // 链接预检只回头，不传整份 HTML
       const cached = exports.get(key)
-      if (cached) return html(res, cached)
+      if (cached && fs.existsSync(cached)) return sendFile(res, cached, headOnly)
       const entry = sessions.get(key)
       if (entry && entry.engine === 'cdp-html') {
+        // 兜底：会话在但停止时未缓存（历史路径），此时才现算一次。
         const data = await entry.session.buildExport()
-        return html(res, renderExport(data))
+        const body = renderExport(data)
+        const file = nodePath.join(exportDir, key.replace(/[^a-zA-Z0-9_-]/g, '_') + '.html')
+        fs.writeFileSync(file, body, 'utf8')
+        exports.set(key, file)
+        return sendFile(res, file, headOnly)
       }
-      return json(res, 404, { ok: false, error: 'replay not ready（playwright-trace 方案请用 trace 接口）' })
+      const tip = '回放不存在或已过期（本地服务可能刚重启，内存会话已清空；playwright-trace 方案请用 trace 接口）'
+      // 浏览器直接点「在新标签打开回放」时给可读页面，不再甩一坨裸 JSON。
+      if (String((req.headers || {}).accept || '').includes('text/html')) {
+        return html(res, replayMissingHtml(), 404)
+      }
+      return json(res, 404, { ok: false, error: tip })
     }
     // 启动/返回回放地址。
     // playwright-trace：官方 Trace Viewer 经本机 HTTP URL 加载 trace（而非本地文件绝对路径）。
