@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import {
   decodeHtmlEntities, escapeHtmlAttribute, extractCommonStyles, filterNetworkRecords, formatDuration,
   hideUncapturedStyle, inlineResourceUrls, networkType, prepareSnapshotForReplay,
+  stripNonRenderingBlocks,
   stripStylesForReplay, repairTruncatedSnapshot, slimResponseBody
 } from './transform.js'
 
@@ -130,33 +131,52 @@ export function dedupeSnapshots(snapshots) {
 }
 
 /**
- * 近似帧折叠：只差几十字节（时间戳、随机 id）的连续帧共用一份正文。
- * 保留每帧自身的 t/url/kind 与统计，正文指向基准帧的 htmlRef，折叠处显式标注，
- * 不删事件、不伪造内容。返回 { snapshots, folded }，folded 为被折叠的帧数。
+ * 骨架指纹：只取「标签序列 + 可见文本」，忽略属性、内联样式、script / style / textarea
+ * 正文与 HTML 注释。动态页面每帧都带随机 token、时间戳、渲染成本、展开态 class，
+ * 字节级几乎全不同（百度录制 101 帧无一相同），但用户看到的结构与文字高度重复。
+ * 指纹相同即视为同一骨架，可共用一份正文；保留 url 维度避免跨页误并。
  */
-export function foldSimilarSnapshots(snapshots) {
-  // 归一化只针对「明显的运行时抖动」：inline style 数值、时间戳、长随机 id。
-  // 保留标签结构、文本、class 与链接，确保正文真正变化不会被误折叠。
-  const norm = (html) => String(html || '')
-    .replace(/\s+style="[^"]*"/gi, '')
-    .replace(/[?&]_?t=\d+/gi, '?t=')
-    .replace(/\b\d{5,}\b/g, '#N#')
-    .replace(/\b[0-9a-f]{16,}\b/gi, '#H#')
-  const byNorm = new Map()
+export function skeletonFingerprint(html, url) {
+  const stripped = String(html || '')
+    .replace(/<(script|style|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+  if (!stripped) return ''
+  const core = stripped.replace(/<[^>]*>/g, (tag) => {
+    const m = /^<\s*(\/?)\s*([a-zA-Z0-9]+)/.exec(tag)
+    return m ? ' ' + (m[1] ? '/' : '') + m[2].toLowerCase() + ' ' : ' '
+  }).replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim()
+    .replace(/\bhead \/head\b/g, '')  // 只含被剥离样式/脚本的空 head 不算结构差异
+    .replace(/\s+/g, ' ').trim()
+  if (!core) return ''
+  const norm = core.replace(/\b\d{4,}\b/g, '#N').replace(/\b[0-9a-f]{10,}\b/gi, '#H')
+  return String(url || '') + '\u0000' + norm
+}
+
+/**
+ * 骨架级近似帧折叠：同指纹（标签序列 + 可见文本一致）的帧共用一份完整正文。
+ * 保留每帧自身的 t/url/kind 与统计，折叠帧正文指向基准帧的 htmlRef 并显式标注，
+ * 不删事件、不伪造内容。
+ * @param protect 索引集合（Set<number>）：这些帧保留独立正文，不折叠进别的帧。
+ *   用于保住点击/输入操作的前后帧，回放的 Before/After 仍能对比出真实变化。
+ * @returns {{ snapshots: Array, folded: number }}
+ */
+export function foldSimilarSnapshots(snapshots, protect) {
+  const excluded = protect instanceof Set ? protect : null
+  const byFingerprint = new Map()
   let folded = 0
-  const list = (snapshots || []).map((s) => {
+  const list = (snapshots || []).map((s, i) => {
     const html = String((s && s.html) || '')
-    if (!html) return s
+    if (!html || (excluded && excluded.has(i))) return s
     const page = String(s.url || '') + '|' + String(s.tabUrl || '')
-    const n = page + '\u0000' + norm(html)
-    const hit = byNorm.get(n)
-    // 只折叠同一页面、归一化后一致、且原始长度差 < 3% 的帧，避免跨页或真实内容变更被误并。
-    if (hit && Math.abs(hit.len - html.length) / Math.max(1, hit.len) < 0.03) {
+    const key0 = skeletonFingerprint(html, page)
+    if (!key0) return s
+    const hit = byFingerprint.get(key0)
+    if (hit) {
       folded++
-      return Object.assign({}, s, { html: '', htmlRef: hit.key, foldedFrom: true })
+      return Object.assign({}, s, { html: '', htmlRef: hit, foldedFrom: true })
     }
     const key = createHash('sha1').update(html).digest('hex').slice(0, 20)
-    byNorm.set(n, { key, len: html.length })
+    byFingerprint.set(key0, key)
     return s
   })
   return { snapshots: list, folded }
@@ -188,15 +208,40 @@ export function buildReplayHtml(data, resourcesContent, cssContent) {
       // 旧版按字节截断的快照可能停在未闭合 RAWTEXT 元素里；先补全再注入兜底样式，
       // 保住已录 DOM 与站点 CSS，默认按原样式渲染（纯文本仅作切换备用）。
       const fixed = repairTruncatedSnapshot(s.html)
+      // 死重量剥离必须在 prepareSnapshotForReplay 之前：隐藏 textarea 与注释不会渲染，
+      // 也不该进入 htmlStore / CSS 抽取；计数写回快照，回放端显式提示。
+      const slim = stripNonRenderingBlocks(fixed.html)
       return Object.assign({}, s, {
-        html: prepareSnapshotForReplay(fixed.html, s.url || base),
-        repairedTags: fixed.repairedTags || []
+        html: prepareSnapshotForReplay(slim.html, s.url || base),
+        repairedTags: fixed.repairedTags || [],
+        hiddenBlocksDropped: (Number(s.hiddenBlocksDropped) || 0) + slim.hiddenBlocksDropped,
+        commentsDropped: slim.commentsDropped
       })
     })
   })
   // 跨帧相同的内联 <style> 只留一份（站点 CSS 通常在每帧重复几十万字符），再折叠/去重。
   const styles = extractCommonStyles(clean.snapshots)
-  const folded = foldSimilarSnapshots(styles.snapshots)
+  // 操作帧（及其相邻帧）保留独立正文：回放点某条 action 要看 Before/After 对比，
+  // 若这两帧被折叠成同一骨架，输入前后的差异就看不见了。按 action 时刻就近取帧。
+  const protect = new Set()
+  const actions = (clean.actions || [])
+  if (actions.length) {
+    const times = clean.snapshots.map((s) => Number(s.t) || 0)
+    actions.forEach((a) => {
+      const at = Number(a && a.t)
+      if (!isFinite(at)) return
+      let best = -1, bestD = Infinity
+      for (let i = 0; i < times.length; i++) {
+        const d = Math.abs(times[i] - at)
+        if (d < bestD) { bestD = d; best = i }
+      }
+      if (best < 0) return
+      protect.add(best)
+      if (best > 0) protect.add(best - 1)
+      if (best < times.length - 1) protect.add(best + 1)
+    })
+  }
+  const folded = foldSimilarSnapshots(styles.snapshots, protect)
   const deduped = dedupeSnapshots(folded.snapshots)
   const mergedCss = Object.assign({}, cssContent || {}, styles.cssStore)
   const payload = inlineJson(Object.assign({}, clean, {
@@ -283,16 +328,23 @@ a{color:var(--link)}
 .act.on{background:var(--sel);color:var(--selFg)}
 .act.on .a1 .k,.act.on .a2,.act.on .a1 time{color:var(--selFg)}
 .stage{grid-column:2;grid-row:1;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg)}
+/* 渲染区顶部对齐 Playwright Trace Viewer：靶心 Pick locator + Action/Before/After 三 tab */
+.snap-tabs{display:flex;align-items:center;gap:2px;padding:0 8px;background:var(--panel);border-bottom:1px solid var(--line);min-height:32px;flex:none}
+.snap-tabs .t{flex:1;color:var(--fg);font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-left:6px}
+.snap-tabs #frameKind{color:var(--muted);font-size:11px}
+.pick-btn{border:1px solid var(--line2);background:var(--bg);border-radius:3px;width:24px;height:24px;padding:0;font-size:15px;line-height:1;display:inline-flex;align-items:center;justify-content:center;margin-right:6px}
+.stab{border:none;border-bottom:2px solid transparent;background:none;color:var(--muted);padding:6px 12px;border-radius:0;font-size:12px;min-height:31px}
+.stab:hover{background:var(--panel2)}
+.stab.on{color:var(--fg);border-bottom-color:var(--accent);font-weight:600}
+.locator-tip{position:fixed;right:16px;top:86px;z-index:46;display:none;max-width:360px;padding:6px 10px;background:var(--panel);border:1px solid var(--accent);border-radius:3px;box-shadow:var(--shadow);color:var(--fg);font:12px/1.5 monospace;word-break:break-all}
+.locator-tip.show{display:block}
+body.inspecting .viewport iframe{cursor:crosshair}
 .stage-h{display:flex;align-items:center;gap:6px;padding:4px 8px;background:var(--panel);border-bottom:1px solid var(--line);font-size:11px;color:var(--muted);min-height:28px}
 .stage-h .t{flex:1;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .stage-h button{padding:2px 8px;font-size:11px;min-height:21px}
 .viewport{flex:1;min-height:0;overflow:auto;background:var(--bg);position:relative;padding:12px}
 .snap-scale{transform-origin:top left}
 /* 双缓冲：新帧在隐藏层先加载完，再淡入盖掉旧层，避免切帧时 iframe 重建的白屏闪烁（贴近官方 viewer 平滑过渡）。 */
-.snap-pair{display:flex;gap:12px;align-items:flex-start}
-.snap-pair>.snap-col{flex:1;min-width:0}
-.snap-tag{display:inline-block;margin:0 0 5px;padding:1px 8px;border-radius:9px;background:var(--panel2);color:var(--muted);font:11px/18px system-ui}
-.snap-tag.after{background:var(--sel);color:var(--selFg)}
 .snap-stack{position:relative;min-height:940px}
 .snap-stack>.snap-layer{position:absolute;top:0;left:0;opacity:1;transition:opacity .14s ease}
 .snap-stack>.snap-layer.hidden{opacity:0}
@@ -373,7 +425,7 @@ body.immersive .immersive-hint{display:block}</style></head><body>
 <div class="tl"><div class="tl-h"><b>时间轴</b><span id="tlRange"></span><button id="tlZoomOut" title="缩小时间轴">−</button><button id="tlZoomIn" title="放大时间轴">＋</button><button id="tlFit">全览</button><span class="tip">悬停时间轴看快照 · 滚轮缩放 · 拖动平移 · 点击空白定位 · 点击事件跳转</span></div><div class="filmstrip" id="filmstrip"></div><div class="ticks" id="ticksTop"></div><div class="lanes" id="lanes"></div><div class="ticks" id="ticksBottom"></div></div>
 <div class="grid">
 <aside class="acts"><div class="acts-h"><span class="at">Actions</span><span>Metadata</span><input id="actFilter" class="filter" type="search" placeholder="Filter actions"></div><div class="acts-list" id="acts"></div></aside>
-<section class="stage"><div class="stage-h"><span class="t" id="frameTitle"></span><span id="frameKind"></span><button data-v="render" class="on">渲染</button><button data-v="text">可读视图</button><button data-v="html">HTML</button><button data-v="resources">资源</button><button id="plainToggle" title="切换：去站点样式只保留正文，用于样式撑破布局时">纯文本兜底</button><button id="hideUncaptured" title="隐藏未捕获内容：iframe / object / embed 占位及残留标签，再点恢复显示">隐藏未捕获</button><button id="copySnap">复制 HTML</button><button id="zoomOut">−</button><button id="zoomFit">适应</button><button id="zoomIn">＋</button></div><div class="viewport" id="viewport"></div></section>
+<section class="stage"><div class="snap-tabs"><button id="pickLocator" class="pick-btn" title="Pick locator：点选元素查看其定位路径">◎</button><button class="stab" data-st="action" title="动作发生瞬间的快照">Action</button><button class="stab" data-st="before" title="动作发生前的快照">Before</button><button class="stab on" data-st="after" title="动作发生后的快照">After</button><span class="t" id="frameTitle"></span><span id="frameKind"></span></div><div class="stage-h"><button data-v="render" class="on">渲染</button><button data-v="text">可读视图</button><button data-v="html">HTML</button><button data-v="resources">资源</button><button id="plainToggle" title="切换：去站点样式只保留正文，用于样式撑破布局时">纯文本兜底</button><button id="hideUncaptured" title="隐藏未捕获内容：iframe / object / embed 占位及残留标签，再点恢复显示">隐藏未捕获</button><button id="copySnap">复制 HTML</button><button id="zoomOut">−</button><button id="zoomFit">适应</button><button id="zoomIn">＋</button></div><div class="viewport" id="viewport"></div></section>
 <div class="splitter" id="splitter" title="拖拽调整面板高度"></div>
 <section class="bottom"><div class="tabs"><button class="tab" data-p="console">Console <b id="consoleCount">0</b></button><button class="tab on" data-p="network">Network <b id="networkCount">0</b></button><button class="tab" data-p="dom">Call <b id="domCount">0</b></button><button class="tab" data-p="resources">Attachments <b id="resCount">0</b></button><button class="tab" data-p="audit">Errors <b id="auditCount">0</b></button></div>
 <div class="filters"><input id="q" type="search" placeholder="搜索 URL / 状态 / 文本 / Header / Body"><select id="timeMode" title="时间过滤"><option value="window">当前 ±1s</option><option value="upto">截至当前</option><option value="all">全部</option></select><select id="methodFilter" class="net-only" title="Method"><option value="">全部 Method</option></select><select id="statusFilter" class="net-only" title="Status"><option value="">全部状态</option><option value="2xx">2xx</option><option value="3xx">3xx</option><option value="4xx">4xx</option><option value="5xx">5xx</option><option value="0">未捕获/0</option></select><select id="typeFilter" class="net-only" title="Type"><option value="">全部类型</option></select><label class="net-only"><input id="unreachableOnly" type="checkbox"> 仅未捕获</label><select id="levelFilter" class="con-only" title="Level"><option value="">全部级别</option><option value="error">error</option><option value="warn">warn</option><option value="log">log</option><option value="info">info</option></select><button id="copyRows" title="复制当前过滤结果为 TSV">复制列表</button><button id="exportHar" class="net-only" title="导出全部网络请求为 HAR 1.2（Charles / Postman / JMeter 可导入）">导出 HAR</button><span class="info" id="resultInfo"></span></div>
@@ -384,6 +436,7 @@ body.immersive .immersive-hint{display:block}</style></head><body>
 <div class="immersive-hint" id="iHint">空格 播放/暂停 · ← → 翻帧 · Esc 退出沉浸</div>
 <div class="snap-modal" id="snapModal"><div class="snap-modal-h"><span class="t" id="modalTitle"></span><button id="modalCopy">复制内容</button><button id="modalClose">关闭</button></div><div class="snap-modal-b" id="modalBody"></div></div>
 <div class="snap-preview" id="snapPreview"><div class="h" id="previewLabel"></div><div class="b" id="previewBody"></div></div>
+<div class="locator-tip" id="locatorTip"></div>
 </div>
 <script id="trace" type="application/json">${payload}</script>
 <script>
@@ -407,7 +460,10 @@ var res=D.resources||{}
 var resMap=D._resources||{},cssMap=D._css||{},audit=D.reconciliation||{}
 var meta=D.meta||{},maxT=Math.max(1,meta.durationMs||1)
 var KIND={click:'点击',input:'输入',change:'选择',submit:'提交'}
+// 对齐 Playwright Trace Viewer：渲染区 Action/Before/After 三 tab，同一时刻只渲染一帧。
+// snapTab 记当前 tab；actionFrames 为选中 action 的三帧（真实采集帧，不伪造）。
 var curFrame=-1,cursorT=0,selectedAction=-1,currentPane='network',viewMode='render'
+var snapTab='after',actionFrames=null
 var timeMode='all',q='',methodFilter='',statusFilter='',typeFilter='',levelFilter='',unreachableOnly=false
 var selectedNet=null,detailTab='overview',zoom=1,playTimer=null,plainMode=false,hideUncaptured=false
 var lastRenderedHtml='',lastRenderedFrame=-1,previewIdx=-1
@@ -727,7 +783,7 @@ function setCursor(t){cursorT=t;updateTimelineCursor()}
 // 停在某一帧后再补一次 renderBottom，兼顾流畅与时间过滤正确。
 function selectFrame(idx,mode,skipBottom){
 if(!snaps.length){renderStage();renderBottom();return}
-idx=Math.max(0,Math.min(snaps.length-1,idx));curFrame=idx;selectedAction=-1
+idx=Math.max(0,Math.min(snaps.length-1,idx));curFrame=idx;selectedAction=-1;actionFrames=null
 setCursor(snaps[idx].t||0)
 if(mode){timeMode=mode;$('timeMode').value=mode}
 renderStage();highlightAction();highlightFilm()
@@ -735,14 +791,36 @@ if(!skipBottom)renderBottom()
 }
 function selectAction(i){
 var a=acts[i];if(!a)return
-// 选中 action 就是看渲染前后对比；若停在文本/HTML/资源视图，先切回渲染视图，
-// 否则 Before/After 面板永远不会出现。
+// 选中 action 就进入它的三帧快照；若停在文本/HTML/资源视图，先切回渲染视图。
 if(viewMode!=='render'){viewMode='render';lastRenderedHtml=''}
-selectedAction=i;setCursor(a.t||0);curFrame=closestValidFrame(a.t||0)
+selectedAction=i;setCursor(a.t||0)
+actionFrames=actionBeforeAfter(i)
+// 三 tab 只渲染当前选中的一帧；默认跟随 snapTab（Action 为动作时刻、Before/After 为前后帧）。
+curFrame=frameOfTab(actionFrames,snapTab,a.t)
 if(curFrame<0)curFrame=initialFrameIndex()
 timeMode='upto';$('timeMode').value='upto'
-renderStage();highlightAction();highlightFilm();renderBottom()
+renderStage();highlightAction();highlightFilm();highlightSnapTabs();renderBottom()
 }
+// 按 tab 取真实采集帧：动作时刻帧优先 kind 匹配的强制帧，Before/After 为动作前后最后/最先有效帧。
+// 没有 action 上下文（播放/时间轴点击）时三 tab 退化为当前帧，绝不伪造快照。
+function frameOfTab(frames,tab,at){
+if(!frames)return closestValidFrame(at==null?cursorT:at)
+if(tab==='before')return frames.before>=0?frames.before:frames.after
+if(tab==='action')return frames.action>=0?frames.action:frames.after
+return frames.after>=0?frames.after:frames.before
+}
+function highlightSnapTabs(){
+document.querySelectorAll('.stab').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-st')===snapTab)})
+}
+function showSnapTab(tab){
+snapTab=tab
+if(selectedAction>=0&&actionFrames){
+curFrame=frameOfTab(actionFrames,tab,acts[selectedAction]&&acts[selectedAction].t)
+if(curFrame>=0){setCursor(snaps[curFrame].t||0);renderStage();highlightFilm()}
+}
+highlightSnapTabs();renderBottom()
+}
+document.querySelectorAll('.stab').forEach(function(b){b.onclick=function(){showSnapTab(b.getAttribute('data-st'))}})
 
 // ── 快照舞台 ───────────────────────────────────────────
 // 与 Playwright Trace Viewer 一样：选中 action 后给出 Before / After 两帧，
@@ -750,22 +828,38 @@ renderStage();highlightAction();highlightFilm();renderBottom()
 // after 取动作后第一个有效快照；没有后置帧时退化为同一帧。
 function actionBeforeAfter(i){
 var a=acts[i];if(!a)return null
-var t=Number(a.t)||0,before=-1,after=-1,afterKind=-1
-for(var k=0;k<snaps.length;k++){
-var st=Number(snaps[k].t)||0
+var t=Number(a.t)||0,k,st,best=-1,bestD=Infinity
+// Action 帧：优先 kind 匹配的强制帧（离动作时刻最近）；缺帧时退化为最近有效帧，不伪造快照。
+for(k=0;k<snaps.length;k++){
 if(!validSnap(snaps[k]))continue
-if(st<=t)before=k
-else{
-if(after<0)after=k
-// action 强制帧带 kind（click/input/change/submit），优先用它当 after，
-// 避免被其后的无关自动帧抢走，导致看起来「没有变化」。
-if(afterKind<0&&snaps[k].kind===a.kind)afterKind=k
+st=Number(snaps[k].t)||0
+var d=Math.abs(st-t)
+if(snaps[k].kind===a.kind&&d<bestD){bestD=d;best=k}
 }
+var action=best
+if(action<0){
+for(k=0;k<snaps.length;k++){
+if(!validSnap(snaps[k]))continue
+st=Number(snaps[k].t)||0
+d=Math.abs(st-t)
+if(d<bestD){bestD=d;best=k}
 }
-if(before<0)before=initialFrameIndex()
-if(afterKind>=0)after=afterKind
-if(after<0)after=before
-return {before:before,after:after}
+action=best
+}
+if(action<0)action=initialFrameIndex()
+var at=Number(snaps[action]&&snaps[action].t)||t
+// Before/After 严格以 Action 帧时刻为界：动作强制帧不能同时算作 Before 或 After，
+// 否则三 tab 会指向同一帧，看起来像「切换无效」。
+var before=-1,after=-1
+for(k=0;k<snaps.length;k++){
+if(!validSnap(snaps[k]))continue
+st=Number(snaps[k].t)||0
+if(st<at&&(before<0||st>=Number(snaps[before].t)||0))before=k
+if(st>at&&(after<0||st<=Number(snaps[after].t)||0))after=k
+}
+if(before<0)before=action
+if(after<0)after=action
+return {before:before,action:action,after:after}
 }
 function makeSnapLayer(s){
 var layer=document.createElement('div');layer.className='snap-layer hidden'
@@ -789,6 +883,7 @@ var olds=[].slice.call(host.querySelectorAll('.snap-layer:not(.hidden)'))
 olds.forEach(function(o){if(o!==layer)o.classList.add('hidden')})
 layer.classList.remove('hidden')
 applyZoom()
+if(inspectMode)bindInspect(frame)
 setTimeout(function(){olds.forEach(function(o){if(o.parentNode)o.parentNode.removeChild(o)})},180)
 }
 frame.addEventListener('load',finalize)
@@ -809,8 +904,9 @@ if(!hasBody||(hiddenCss&&s.truncated))notes.push('旧版体积保护截断：只
 if(hasBody&&!visibleTextOf(s)&&!/data-ck-(?:unsupported|shadow)=/.test(s.html||''))notes.push('该帧没有可见正文：内容可能由脚本动态生成、位于 Shadow DOM，或录制时页面尚未渲染；可切「可读视图 / HTML」核对，必要时重新录制')
 else if(s.truncated)notes.push('样式或后半段 DOM 未捕获')
 if(s.hiddenBlocksDropped)notes.push('隐藏 CSS 文本 '+s.hiddenBlocksDropped+' 段已省略')
+if(s.commentsDropped)notes.push('HTML 注释 '+s.commentsDropped+' 段已省略（不参与渲染）')
 if(s.stylesDropped)notes.push(s.stylesDropped+' 段样式已省略')
-title.textContent='快照 '+(curFrame+1)+' / '+snaps.length+' · '+formatDuration(s.t||0)+(shortTab(s.tabUrl||s.url||'')?' · '+shortTab(s.tabUrl||s.url||''):'')+(s.foldedFrom?' · 近似帧共用正文':(s.htmlRef?' · 重复帧共用正文':''))+(s.truncated?' · 已截断'+(plainMode&&s.truncated?' · 纯文本兜底':''):'')
+title.textContent=(selectedAction>=0&&actionFrames?('['+snapTab.toUpperCase()+'] '):'')+'快照 '+(curFrame+1)+' / '+snaps.length+' · '+formatDuration(s.t||0)+(shortTab(s.tabUrl||s.url||'')?' · '+shortTab(s.tabUrl||s.url||''):'')+(s.foldedFrom?' · 近似帧共用正文':(s.htmlRef?' · 重复帧共用正文':''))+(s.truncated?' · 已截断'+(plainMode&&s.truncated?' · 纯文本兜底':''):'')
 kind.textContent=(s.kind||'auto')+(s.stats&&s.stats.unsupported?' · 未捕获 ' + s.stats.unsupported:'')
 document.querySelectorAll('.stage-h [data-v]').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-v')===viewMode)})
 if(viewMode==='html'){
@@ -828,41 +924,23 @@ vp.innerHTML=banner+'<pre class="readview">'+esc(text)+'</pre>'
 return
 }
 // 重复帧不反复重建大 iframe，避免左侧列表连续点击时卡住。
-var pair=selectedAction>=0?actionBeforeAfter(selectedAction):null
-var pairKey=pair?(pair.before+','+pair.after):''
-var key=viewMode+'|'+curFrame+'|'+pairKey+'|'+plainMode+'|'+(hideUncaptured?'hide':'show')+'|'+(s.htmlRef||'')
+// Before / After 不并排显示：选中 action 只落在动作后的一帧，播放时按时间轴逐帧连续出现。
+var key=viewMode+'|'+curFrame+'|'+plainMode+'|'+(hideUncaptured?'hide':'show')+'|'+(s.htmlRef||'')
 if(key===lastRenderedHtml&&vp.querySelector('.snap-layer:not(.hidden) iframe')&&(hasBody||!banner)){applyZoom();return}
 lastRenderedHtml=key
-if(pair&&pair.before!==pair.after)title.textContent+=' · Before '+formatDuration(snaps[pair.before].t||0)+' / After '+formatDuration(snaps[pair.after].t||0)
 // banner 独立维护：切换帧不重建它，避免顶栏闪动。
 var bannerEl=vp.querySelector('.snap-banner')
 if(banner){if(!bannerEl){bannerEl=document.createElement('div');bannerEl.className='snap-banner';vp.insertBefore(bannerEl,vp.firstChild)}bannerEl.innerHTML=banner}
 else if(bannerEl)bannerEl.remove()
-if(pair&&pair.before!==pair.after){
-var wrap=vp.querySelector('.snap-pair')
-if(!wrap){wrap=document.createElement('div');wrap.className='snap-pair';vp.appendChild(wrap)}
-wrap.innerHTML=''
-;[['Before',pair.before,false],['After',pair.after,true]].forEach(function(item){
-var col=document.createElement('div');col.className='snap-col'
-var tag=document.createElement('span');tag.className='snap-tag'+(item[2]?' after':'')
-tag.textContent=item[0]+' · '+formatDuration(snaps[item[1]].t||0)
-col.appendChild(tag)
-var host=snapHost();col.appendChild(host);wrap.appendChild(col)
-mountSnap(host,snaps[item[1]])
-})
-var single=vp.querySelector(':scope > .snap-stack')
-if(single)single.remove()
-}else{
 var wrapOld=vp.querySelector('.snap-pair')
 if(wrapOld)wrapOld.remove()
 var stack=vp.querySelector(':scope > .snap-stack')
 if(!stack){stack=snapHost();vp.appendChild(stack)}
 mountSnap(stack,s)
-}
 applyZoom()
 }
 function applyZoom(){[].forEach.call($('viewport').querySelectorAll('.snap-scale'),function(s){s.style.transform='scale('+zoom+')'})}
-function fitZoom(){var vp=$('viewport');var cols=vp.querySelector('.snap-pair')?2:1;zoom=Math.max(0.2,Math.min(1,(vp.clientWidth-12*(cols+1))/1280/cols));applyZoom()}
+function fitZoom(){var vp=$('viewport');zoom=Math.max(0.2,Math.min(1,(vp.clientWidth-24)/1280));applyZoom()}
 function renderResourceView(){
 var rows=[]
 function add(title,list,cls){rows.push('<div class="res-row"><b>'+esc(title)+'</b></div>');(list||[]).forEach(function(x){var url=typeof x==='string'?x:(x&&x.url)||'';var reason=typeof x==='string'?'':(x&&x.reason)||'';rows.push('<div class="res-row '+cls+'"><a href="'+esc(resMap[url]||url)+'" target="_blank" rel="noreferrer">'+esc(url)+'</a>'+(reason?' · '+esc(reason):'')+'</div>')})}
@@ -888,6 +966,53 @@ document.body.appendChild(ta);ta.select();try{document.execCommand('copy')}catch
 return Promise.resolve()
 }
 function flash(btn,text){var old=btn.textContent;btn.textContent=text;setTimeout(function(){btn.textContent=old},1200)}
+// ── Pick locator（靶心）───────────────────────────────────
+// 对齐 Trace Viewer：进入检视态后在 iframe 内移动高亮元素，点击复制定位路径。
+// 只读 DOM 上挂监听，不改快照正文；切帧重绑、关闭清理。
+var inspectMode=false,inspectFrame=null,inspectPrev=null
+function inspectPath(el){
+var parts=[]
+while(el&&el.nodeType===1&&parts.length<6){
+var s=String(el.tagName||'').toLowerCase()
+if(el.id)s+='#'+el.id
+var cls=typeof el.className==='string'?el.className.trim().split(/\\s+/).slice(0,2).join('.'):''
+if(cls)s+='.'+cls
+parts.unshift(s);el=el.parentElement
+}
+return parts.join(' > ')
+}
+function clearInspect(){
+if(inspectPrev&&inspectPrev.el){try{inspectPrev.el.style.outline=inspectPrev.outline;inspectPrev.el.style.outlineOffset=inspectPrev.offset}catch(e){}}
+inspectPrev=null;$('locatorTip').classList.remove('show')
+}
+function bindInspect(frame){
+if(!inspectMode||!frame)return
+var doc;try{doc=frame.contentDocument}catch(e){return}
+if(!doc||!doc.body||doc.__ckInspectBound)return
+doc.__ckInspectBound=true
+doc.addEventListener('mousemove',function(e){
+var el=e.target;if(!el||el.nodeType!==1)return
+if(inspectPrev&&inspectPrev.el===el)return
+clearInspect()
+try{inspectPrev={el:el,outline:el.style.outline||'',offset:el.style.outlineOffset||''};el.style.outline='2px solid #0060c0';el.style.outlineOffset='-2px'}catch(err){}
+var tip=$('locatorTip');tip.textContent=inspectPath(el);tip.classList.add('show')
+},true)
+doc.addEventListener('click',function(e){
+var el=e.target;if(!el||el.nodeType!==1)return
+e.preventDefault();e.stopPropagation()
+var path=inspectPath(el)
+copyText(path).then(function(){var tip=$('locatorTip');tip.textContent=path+'　已复制';tip.classList.add('show');flash($('pickLocator'),'已复制')})
+},true)
+doc.addEventListener('mouseleave',clearInspect,true)
+}
+$('pickLocator').onclick=function(){
+inspectMode=!inspectMode
+this.classList.toggle('on',inspectMode)
+document.body.classList.toggle('inspecting',inspectMode)
+if(!inspectMode){clearInspect();return}
+var f=$('viewport').querySelector('.snap-layer:not(.hidden) iframe')
+if(f)bindInspect(f)
+}
 function showModal(title,html,text){
 modalContent=String(text==null?'':text)
 $('modalTitle').textContent=title||''
@@ -941,7 +1066,7 @@ if(playing){stopPlay();return}
 if(!snaps.length)return
 playing=true;setPlayUI(true)
 // 播放回到「单个时间帧」视图，不再停留在选中 action 的 Before/After 对比。
-selectedAction=-1;highlightAction()
+selectedAction=-1;actionFrames=null;highlightAction()
 timeMode='upto';$('timeMode').value='upto'
 // 播放游标必须单调：从当前位置起算，绝不能被帧时间戳拉回。
 // 旧实现每次跨帧都调 selectFrame → 内部 setCursor(snaps[idx].t)，
@@ -1130,7 +1255,7 @@ renderFilmstrip()
 var first=initialFrameIndex()
 // 旧截断帧按原样式渲染只会得到错位的图标，默认先给可读文本，用户可手动切回渲染。
 if(first>=0&&(snaps[first].truncated||!/<body\\b/i.test(snaps[first].html||'')))viewMode='text'
-renderLanes();selectFrame(first,'all')
+renderLanes();selectFrame(first,'all');highlightSnapTabs()
 })();
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 </script></body></html>`

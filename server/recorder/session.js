@@ -15,6 +15,13 @@ import {
 
 /** 单场录制最多保留的 DOM 快照帧数；超出后丢最早的，避免单文件 HTML 膨胀。 */
 const MAX_SNAPSHOTS = 120
+// 官方 Trace Viewer 的时间轴缩略图（filmstrip）读 pages[].screencastFrames，
+// CDP 原生录制改用 Page.startScreencast 补采：限帧率/限尺寸/限总数，避免单 HTML 膨胀。
+const SCREENCAST_MIN_INTERVAL_MS = 200
+const SCREENCAST_MAX_FRAMES = 180
+const SCREENCAST_QUALITY = 45
+const SCREENCAST_MAX_WIDTH = 800
+const SCREENCAST_MAX_HEIGHT = 450
 
 /** 注入页面的采集脚本：操作、DOM 变化、console 对象展开。 */
 const INJECT_SCRIPT = `
@@ -193,10 +200,13 @@ const INJECT_SCRIPT = `
   // 所有帧统一按内容比对：与上一帧完全一致就不新增，回放时间轴复用同一帧。
   // 输入类操作靠 syncFormValues 把 value property 写回克隆节点，值变了 HTML 就变了，
   // 因此不再需要 force 绕过去重（绕过去重正是重复帧和「点击无变化也存帧」的来源）。
-  function captureSnapshot(kind) {
+  function captureSnapshot(kind, minText) {
     try {
       var root = document.documentElement
       if (!root) return
+      // 主动补采的首屏帧要求正文已渲染：导航刚落地的空壳 <div id=app></div> 不含可见文字，
+      // 采了只会占用 120 帧名额还把时间轴开头变成白屏。真人操作/变化帧不设此门槛。
+      if (minText && !/\S/.test((document.body && document.body.innerText || '').trim())) return
       snapStats = { scripts: 0, unsupported: 0, images: 0, frames: 0, shadows: 0 }
       var clone = root.cloneNode(true)
       syncFormValues(root, clone)
@@ -219,6 +229,8 @@ const INJECT_SCRIPT = `
   if (document.readyState === 'complete') captureSnapshot('init')
   // 暴露给录制端：停止前补采一帧，兜住「最后一个操作后立刻停止」漏帧。
   window.__ckRecorderSnap = captureSnapshot
+  // 主动首屏补采：要求已有可见正文，避免导航落地的空壳帧占名额。
+  window.__ckRecorderFirstFrame = function () { captureSnapshot('load', true) }
   // console 由 CDP 的 Runtime.consoleAPICalled / exceptionThrown / Log.entryAdded 统一捕获，
   // 不在注入脚本里重复包装，避免同一条日志出现两次。
   window.__ckRecorderReady = true
@@ -251,6 +263,7 @@ export async function startSession(options) {
     id: 'rec-' + startedAt.toString(36) + '-' + Math.random().toString(36).slice(2, 7),
     status: 'running', startedAt,
     actions: [], domChanges: [], snapshotCount: 0, console: [], requests: new Map(),
+    screencastCount: 0,
     rawRequestIds: [], pageUrl: normalizeTargetUrl(opts.url), navigations: [],
     targets: new Map(), primaryTargetId: '',
     // 最近一个「可能触发页面导航」的 action：点击后等 loadEventFired 回填真实耗时。
@@ -265,6 +278,7 @@ export async function startSession(options) {
   // 工作电脑上冷启动可达数十秒，若用 startedAt 会让所有 action 显示成 60s/70s/80s。
   // 在 discoverTargets 成功后设为 Date.now()，未设置前暂用 startedAt。
   let recordStart = startedAt
+  const screencastLastT = new Map() // targetId -> 上一帧落盘时刻（ms，相对 recordStart）
   const tabUrl = (targetId) => {
     const t = state.targets.get(targetId)
     return t ? t.url : ''
@@ -317,6 +331,27 @@ export async function startSession(options) {
   /** 给每个页面 target 挂同一套事件，所有标签页合并进一条时间轴。 */
   function wirePageClient(client, targetId) {
     const meta = { client, targetId }
+    // 官方 viewer 时间轴缩略图的数据源。CDP 每帧都要求 ACK，否则后续帧停止推送；
+    // 节流只影响落盘，ACK 必须逐帧回复。总帧数设上限，防止长录制把单 HTML 撑爆。
+    client.on('Page.screencastFrame', (p) => {
+      if (!p) return
+      if (p.sessionId != null) client.send('Page.screencastFrameAck', { sessionId: p.sessionId }).catch(() => {})
+      const t = Date.now() - recordStart
+      const lastT = screencastLastT.get(targetId)
+      if (lastT != null && t - lastT < SCREENCAST_MIN_INTERVAL_MS) return
+      if (state.screencastCount >= SCREENCAST_MAX_FRAMES || !p.data) return
+      screencastLastT.set(targetId, t)
+      state.screencastCount++
+      const md = p.metadata || {}
+      live.append('screencast', {
+        t,
+        targetId,
+        data: p.data,
+        width: Number(p.deviceWidth || md.deviceWidth) || 0,
+        height: Number(p.deviceHeight || md.deviceHeight) || 0,
+        wallTime: startedAt + t
+      })
+    })
     client.on('Runtime.bindingCalled', (p) => {
       if (p.name !== '__ckRecorderPush') return
       try {
@@ -413,6 +448,11 @@ export async function startSession(options) {
     client.on('Page.loadEventFired', () => {
       const t = Date.now() - recordStart
       state.lastLoadT.set(targetId, t)
+      // 导航完成即主动补采首屏：页面 load 监听器可能注册晚于本次事件，
+      // 靠它自己会漏掉起始页这一帧（录制开头 15 秒空白）。去重交给 captureSnapshot。
+      client.send('Runtime.evaluate', {
+        expression: 'location.href !== "about:blank" && window.__ckRecorderFirstFrame && window.__ckRecorderFirstFrame()'
+      }).catch(() => {})
       if (state.pendingNavAction && state.pendingNavAction.targetId === targetId) {
         state.pendingNavAction.durationMs = Math.max(0, Math.round(t - state.pendingNavAction.firstT))
         state.pendingNavAction = null
@@ -446,11 +486,26 @@ export async function startSession(options) {
     }
     await client.send('Log.enable')
     await client.send('Runtime.addBinding', { name: '__ckRecorderPush' })
+    // 时间轴快照帧：只在内容变化时由 CDP 推送，默认关；这里显式开启并限尺寸。
+    try {
+      await client.send('Page.startScreencast', {
+        format: 'jpeg', quality: SCREENCAST_QUALITY,
+        maxWidth: SCREENCAST_MAX_WIDTH, maxHeight: SCREENCAST_MAX_HEIGHT,
+        everyNthFrame: 2
+      })
+    } catch (e) { /* 某些 target 不支持截屏时不影响其余采集 */ }
   }
 
   async function inject(client) {
     await client.send('Page.addScriptToEvaluateOnNewDocument', { source: INJECT_SCRIPT })
     await client.send('Runtime.evaluate', { expression: INJECT_SCRIPT, includeCommandLineAPI: false })
+    // 脚本可能晚于页面 load 才注入，此时 load 监听永远不会再触发、init 也早已错过。
+    // 主动补采一帧起始画面，保证时间轴 0 秒起就有内容（captureSnapshot 内部按 HTML 去重）。
+    try {
+      await client.send('Runtime.evaluate', {
+        expression: 'location.href !== "about:blank" && window.__ckRecorderFirstFrame && window.__ckRecorderFirstFrame()'
+      })
+    } catch (e) { /* 页面可能正在导航，忽略；loadEventFired 后会再补一次 */ }
   }
 
   function isRecordableTarget(target) {
@@ -578,6 +633,9 @@ export async function startSession(options) {
     const records = tracker.snapshot()
     const journal = live.read()
     const snapEvents = journal.events.filter((e) => e.type === 'snapshot').map((e) => e.payload)
+    // screencast 帧已在录制中逐帧写 journal：官方 Trace Viewer 的 filmstrip 直接读这些图片。
+    const screencast = journal.events.filter((e) => e.type === 'screencast').map((e) => e.payload)
+      .sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0))
     const requests = []
     const resourceList = []
     // 每条请求只取一次 body：文本（JSON 展示）+ 原始 CDP 结果（base64 内联）共用。
@@ -704,6 +762,7 @@ export async function startSession(options) {
       actions: state.actions,
       domChanges: state.domChanges,
       snapshots,
+      screencast,
       navigations: state.navigations,
       console: state.console,
       // CDP 的 wallTime 是 epoch 毫秒，必须换成相对录制开始的时刻，

@@ -457,6 +457,32 @@ export function isVideoMediaResource(url, mimeType) {
 }
 
 /**
+ * 剥离快照里不参与渲染的死重量：隐藏的大 <textarea> 文本（站点把 CSS/JSON 塞进去）
+ * 与 HTML 注释。两者都不会显示在 iframe 里，却可能占到单帧体积的一半以上。
+ * 只删「明确隐藏或超大」的 textarea，普通输入框内容一律保留；注释里若出现
+ * data-ck 标记（回放占位依赖）则保留。返回计数，导出端显式标注，绝不静默吞没。
+ */
+export function stripNonRenderingBlocks(html) {
+  let hiddenBlocksDropped = 0
+  let commentsDropped = 0
+  const out = String(html == null ? '' : html)
+    .replace(/<textarea\b([^>]*)>([\s\S]*?)<\/textarea\s*>/gi, (tag, attrs, content) => {
+      const hidden = /display\s*:\s*none|visibility\s*:\s*hidden|\bhidden\b/i.test(attrs)
+      if (content.length > 8 * 1024 && (hidden || content.length > 50 * 1024)) {
+        hiddenBlocksDropped++
+        return '<textarea' + attrs + '><!-- 隐藏文本已省略：不参与渲染 --></textarea>'
+      }
+      return tag
+    })
+    .replace(/<!--[\s\S]*?-->/g, (comment) => {
+      if (/data-ck-|已省略/i.test(comment)) return comment
+      commentsDropped++
+      return ''
+    })
+  return { html: out, hiddenBlocksDropped, commentsDropped }
+}
+
+/**
  * 回放前给快照补 base 与少量「可见性兜底」样式。
  * 站点脚本已被剔除，很多页面依赖 JS 才移除隐藏样式；回放器默认让内容可见，
  * 同时把 img/svg/video 限宽，避免横向撑满导致看起来像空白页。

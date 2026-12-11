@@ -4,10 +4,12 @@
 // 这是本机工具接口。会话只存内存，trace.zip / 单文件回放 HTML 存临时目录或内存，
 // 不落业务库、不进审计、不上传。
 //
-// 两套方案共存，由 config.engine / start.options.engine 选择：
+// 两套录制方案共存，由 config.engine / start.options.engine 选择：
 //   cdp-html（默认）       ：原生 CDP 录制桥（不依赖 Playwright），录制中即落盘，停止后导出单文件 HTML，离线可回放。
 //   playwright-trace       ：Playwright 官方 trace，边操作边实时写盘，官方 Trace Viewer 回放。
-// 这是两套独立实现，互不干扰：切到 cdp-html 不会用到 playwright，反之亦然。
+// 回放统一使用打包进产物的官方 Trace Viewer 内核：CDP 录制数据先转成官方 contextEntries，
+// 再由 offlineViewer.js 组装成单 HTML；自研回放器仅保留 /recorder/export-legacy/<id> 作为兼容入口。
+// 录制与回放内核相互独立：默认录制不依赖本机 Playwright，回放也不需要外部 Viewer 服务。
 
 import fs from 'node:fs'
 import net from 'node:net'
@@ -17,12 +19,14 @@ import { createSession, detectChannels, openTraceViewer } from './playwrightSess
 import { startSession } from './session.js'
 import { DEFAULT_BROWSER_PATHS } from './cdp.js'
 import { buildReplayHtml } from './exportHtml.js'
+import { buildOfficialReplayHtml, buildOfficialHtmlFromZip } from './offlineViewer.js'
 import { systemDefaultUserDataDir, effectiveUserDataDir } from './profileDir.js'
 import { seedLoginState } from './profileClone.js'
 import { COMMON_BLOCK_RULES } from './requestFilter.js'
 
 const ENGINES = ['playwright-trace', 'cdp-html']
-// 默认走原生 CDP：单文件离线回放、不依赖 Playwright viewer 版本（公司禁装 / 版本错位环境友好）。
+// 录制默认走原生 CDP；回放默认用随产物打包的官方 Trace Viewer 内核生成单 HTML，
+// 不依赖本机安装的 Playwright 版本（公司禁装 / 版本错位环境友好）。
 const DEFAULT_ENGINE = 'cdp-html'
 // 前端据此识别旧进程：旧版服务没有 engines/cdp 字段，会「收下 cdp-html 配置却仍按 trace 录制」，
 // 停止后前端按 CDP 生成 export 链接 → 404。版本号一并回显，便于长期兼容判断。
@@ -68,7 +72,8 @@ function freePort() {
 }
 
 const sessions = new Map() // sessionId -> { engine, session }
-const exports = new Map()  // cdp-html 停止后缓存单文件路径（HTML 落盘，不再整份留内存）
+const officialExports = new Map() // 默认回放：官方 Trace Viewer 内核单文件（停止后即写盘）
+const exports = new Map()  // 兼容回放：自研 renderer 单文件，仅 /recorder/export-legacy 使用
 const exportDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'ck-export-'))
 const viewers = new Map()  // sessionId -> viewer child，避免重复启动
 
@@ -150,6 +155,19 @@ async function readJson(req) {
   }
   if (!chunks.length) return {}
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+}
+
+// 读原始二进制 body（zip 上传可达数十 MB，不能走 readJson 的 2MB 限制）
+async function readBytes(req, maxBytes) {
+  const chunks = []
+  let size = 0
+  const limit = maxBytes || 200 * 1024 * 1024
+  for await (const c of req) {
+    size += c.length
+    if (size > limit) throw new Error('上传文件过大（上限 ' + Math.round(limit / 1024 / 1024) + 'MB）')
+    chunks.push(c)
+  }
+  return Buffer.concat(chunks)
 }
 
 function withEngine(snapshot, engine) {
@@ -298,10 +316,11 @@ export async function handleRecorderApi(req, res, url) {
       const data = await entry.session.stop()
       if (entry.engine === 'cdp-html') {
         if (!data) return json(res, 500, { ok: false, error: '会话已停止，没有可导出的数据' })
-        // 单文件直接写盘：既避免大 HTML 常驻内存，也便于用户自行保存/二次打开。
-        const file = nodePath.join(exportDir, id.replace(/[^a-zA-Z0-9_-]/g, '_') + '.html')
-        fs.writeFileSync(file, renderExport(data), 'utf8')
-        exports.set(id, file)
+        entry.lastExport = data // 官方回放与自研兼容回放都复用这份，避免重复 buildExport 造成数据漂移
+        // 停止时就生成官方内核单文件并写盘：避免大 HTML 常驻内存，停止后点链接即可秒开。
+        const file = nodePath.join(exportDir, id.replace(/[^a-zA-Z0-9_-]/g, '_') + '-official.html')
+        fs.writeFileSync(file, await buildOfficialReplayHtml(data), 'utf8')
+        officialExports.set(id, file)
         // 与 playwright-trace 保持一致：停止后会话仍留在表里，view 才能返回回放地址。
         const clean = Object.assign({}, data)
         delete clean._resourcesContent
@@ -376,11 +395,60 @@ export async function handleRecorderApi(req, res, url) {
       fs.createReadStream(p).pipe(res)
       return true
     }
-    // 下载 / 打开 cdp-html 的单文件回放 HTML。
-    const em = rel.match(/^export\/(.+)$/)
-    if (em && (method === 'GET' || method === 'HEAD')) {
-      const key = decodeURIComponent(em[1])
+    // 把 Playwright 原生 trace.zip 转成单文件离线 HTML。
+    // POST body 是 zip 原始字节，响应直接是可双击打开的单 HTML（零外部依赖）。
+    if (rel === 'import-zip' && method === 'POST') {
+      let zipBytes
+      try { zipBytes = await readBytes(req) } catch (e) { return json(res, 413, { ok: false, error: e.message }) }
+      if (!zipBytes || zipBytes.length < 4) return json(res, 400, { ok: false, error: '上传内容为空' })
+      // ZIP 本地文件头固定以 PK\x03\x04 开头（空归档为 PK\x05\x06）
+      const sig = zipBytes.subarray(0, 2).toString('latin1')
+      if (sig !== 'PK') return json(res, 400, { ok: false, error: '不是有效的 zip 文件（缺少 PK 头）' })
+      let body
+      try {
+        const label = String((req.headers || {})['x-trace-name'] || 'trace.zip').slice(0, 120)
+        body = buildOfficialHtmlFromZip(zipBytes, label)
+      } catch (e) { return json(res, 400, { ok: false, error: '解析 trace.zip 失败：' + e.message }) }
+      const id = 'zip-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+      const file = nodePath.join(exportDir, id.replace(/[^a-zA-Z0-9_-]/g, '_') + '.html')
+      fs.writeFileSync(file, body, 'utf8')
+      officialExports.set(id, file)
+      return json(res, 200, {
+        ok: true, id,
+        url: '/recorder/export-official/' + encodeURIComponent(id),
+        size: Buffer.byteLength(body)
+      })
+    }
+    // 下载 / 打开单文件离线回放 HTML：默认且唯一对外的入口，内核为官方 Trace Viewer。
+    // /export 保留旧路径语义（历史书签继续可用），实际内容与 /export-official 完全一致。
+    const om = rel.match(/^(?:export|export-official)\/(.+)$/)
+    if (om && (method === 'GET' || method === 'HEAD')) {
+      const key = decodeURIComponent(om[1])
       const headOnly = method === 'HEAD' // 链接预检只回头，不传整份 HTML
+      const cached = officialExports.get(key)
+      if (cached && fs.existsSync(cached)) return sendFile(res, cached, headOnly)
+      const entry = sessions.get(key)
+      if (entry && entry.engine === 'cdp-html') {
+        const data = entry.lastExport || await entry.session.buildExport()
+        entry.lastExport = data
+        const body = await buildOfficialReplayHtml(data)
+        const file = nodePath.join(exportDir, key.replace(/[^a-zA-Z0-9_-]/g, '_') + '-official.html')
+        fs.writeFileSync(file, body, 'utf8')
+        officialExports.set(key, file)
+        return sendFile(res, file, headOnly)
+      }
+      const tip = '回放不存在或已过期（本地服务可能刚重启，内存会话已清空；playwright-trace 方案请用 trace 接口）'
+      // 浏览器直接点「在新标签打开回放」时给可读页面，不再甩一坨裸 JSON。
+      if (String((req.headers || {}).accept || '').includes('text/html')) {
+        return html(res, replayMissingHtml(), 404)
+      }
+      return json(res, 404, { ok: false, error: tip })
+    }
+    // 自研回放器兼容入口：仅供排查对照，不再作为默认回放对外暴露。
+    const lm = rel.match(/^export-legacy\/(.+)$/)
+    if (lm && (method === 'GET' || method === 'HEAD')) {
+      const key = decodeURIComponent(lm[1])
+      const headOnly = method === 'HEAD'
       const cached = exports.get(key)
       if (cached && fs.existsSync(cached)) return sendFile(res, cached, headOnly)
       const entry = sessions.get(key)
@@ -393,28 +461,25 @@ export async function handleRecorderApi(req, res, url) {
         exports.set(key, file)
         return sendFile(res, file, headOnly)
       }
-      const tip = '回放不存在或已过期（本地服务可能刚重启，内存会话已清空；playwright-trace 方案请用 trace 接口）'
-      // 浏览器直接点「在新标签打开回放」时给可读页面，不再甩一坨裸 JSON。
-      if (String((req.headers || {}).accept || '').includes('text/html')) {
-        return html(res, replayMissingHtml(), 404)
-      }
-      return json(res, 404, { ok: false, error: tip })
+      return json(res, 404, { ok: false, error: '兼容回放不存在或会话已过期' })
     }
     // 启动/返回回放地址。
     // playwright-trace：官方 Trace Viewer 经本机 HTTP URL 加载 trace（而非本地文件绝对路径）。
     //   老的 `file?path=<绝对路径>` 方式依赖 service worker 读取本地文件，在部分浏览器/机器上会触发
     //   Local Network Access 限制而报 "Could not load trace from file?path=..."；HTTP 方式无此问题。
-    // cdp-html：回放就是一个单文件 HTML，直接给浏览器地址即可，无需 Viewer 子进程。
+    // cdp-html：回放是打包了官方 Trace Viewer 内核的单文件 HTML，直接给浏览器地址即可，无需 Viewer 子进程。
     const vm = rel.match(/^view\/(.+)$/)
     if (vm && method === 'POST') {
       const entry = sessions.get(decodeURIComponent(vm[1]))
       if (!entry) return json(res, 404, { ok: false, error: 'unknown session' })
       if (entry.engine === 'cdp-html') {
         const base = 'http://127.0.0.1' + (url.port ? ':' + url.port : '')
-        const replayUrl = base + '/recorder/export/' + encodeURIComponent(entry.session.id)
+        const officialUrl = base + '/recorder/export-official/' + encodeURIComponent(entry.session.id)
+        const legacyUrl = base + '/recorder/export-legacy/' + encodeURIComponent(entry.session.id)
         return json(res, 200, {
-          ok: true, engine: entry.engine, url: replayUrl,
-          hint: '单文件 HTML 回放已就绪，无需 Trace Viewer，离线也能打开'
+          ok: true, engine: entry.engine, url: officialUrl, officialUrl, legacyUrl,
+          kernel: 'playwright-official',
+          hint: '默认回放已使用 Playwright 官方 Trace Viewer 内核；Action / Before / After / Console / Network 等界面与操作均为官方实现，单文件离线可打开'
         })
       }
       const s = entry.session
