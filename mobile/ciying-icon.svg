@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#f6f2e7"/>
+  <rect x="28.16" y="28.16" width="455.68" height="455.68" rx="112.64" fill="#fffdf6" stroke="#1c5c4a" stroke-width="11.264"/>
+  <rect x="46.08" y="46.08" width="419.84000000000003" height="419.84000000000003" rx="84.48" fill="none" stroke="#b3402c" stroke-width="4.096" opacity=".38"/>
+  <text x="256" y="315.1872" font-size="174.08" font-weight="700" fill="#1c5c4a" text-anchor="middle" font-family="Georgia,'Times New Roman',serif" letter-spacing="-6.14">ABC</text>
+  <path d="M 122.88 363.9296 Q 256 375.1936 389.12 361.8816" fill="none" stroke="#b3402c" stroke-width="8.192" stroke-linecap="round"/>
+  <circle cx="401.91999999999996" cy="110.08000000000001" r="42.496" fill="#b3402c"/>
+  <text x="401.91999999999996" y="124.95360000000001" font-size="42.496" font-weight="700" fill="#fffdf6" text-anchor="middle" font-family="Georgia,serif">99</text>
+</svg>

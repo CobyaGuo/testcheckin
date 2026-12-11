@@ -1,0 +1,29 @@
+{
+  "id": "./ciying.html",
+  "name": "词营 · 99天精读背诵营",
+  "short_name": "词营",
+  "description": "点词查音标、原文精讲、跟读纠音、听写拼写、间隔复习；95天真实课程 + 4天原书跳号，全部内容离线可用。",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "start_url": "./ciying.html",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait",
+  "background_color": "#f6f2e7",
+  "theme_color": "#1c5c4a",
+  "categories": ["education", "productivity", "lifestyle"],
+  "launch_handler": { "client_mode": "navigate-existing" },
+  "shortcuts": [
+    { "name": "今日精读", "short_name": "精读", "description": "继续今天的学习计划", "url": "./ciying.html#/today", "icons": [{ "src": "./ciying-icon-192.20261211-230500-900.png", "sizes": "192x192" }] },
+    { "name": "间隔复习", "short_name": "复习", "description": "复习到期词与弱词", "url": "./ciying.html#/review", "icons": [{ "src": "./ciying-icon-192.20261211-230500-900.png", "sizes": "192x192" }] },
+    { "name": "我的生词本", "short_name": "生词本", "description": "查看收藏的单词", "url": "./ciying.html#/bank", "icons": [{ "src": "./ciying-icon-192.20261211-230500-900.png", "sizes": "192x192" }] },
+    { "name": "拼写测试", "short_name": "拼写", "description": "听发音写单词", "url": "./ciying.html#/spell", "icons": [{ "src": "./ciying-icon-192.20261211-230500-900.png", "sizes": "192x192" }] }
+  ],
+  "icons": [
+    { "src": "./ciying-icon-192.20261211-230500-900.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./ciying-icon-512.20261211-230500-900.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./ciying-maskable-512.20261211-230500-900.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "./ciying-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
