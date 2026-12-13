@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- MarkNote 图标真源：墨点游标。沿用 Focus 视觉语言——#6A77EF 圆角方底 + #111322 极简单色符号，
+       无渐变、无阴影拟物、无文字、无纸页意象。一枚墨点停在行首，两行文字向右延展，呼应落墨光标手感。
+       PNG 由 scripts/gen-marknote-icons.mjs 从本矢量渲染，maskable 版符号收进中心安全区。 -->
+  <rect x="0" y="0" width="512" height="512" rx="117" fill="#6A77EF"/>
+  <g fill="#111322">
+    <path d="M139 212 H278" fill="none" stroke="#111322" stroke-width="36.6" stroke-linecap="round"/>
+    <path d="M139 336 H380" fill="none" stroke="#111322" stroke-width="36.6" stroke-linecap="round"/>
+    <circle cx="183" cy="336" r="36.6"/>
+  </g>
+</svg>

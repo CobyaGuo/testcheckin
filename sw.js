@@ -9,8 +9,8 @@
 //    把 206 局部响应写进 cache.put 会抛 TypeError 并打断请求；缓存命中也没有
 //    Content-Range 语义，不能拿来答分片请求。
 //  · 数据层（IndexedDB/SQLite）本来就在本地，不归 SW 管。
-// 版本号由构建脚本注入（checkin-web-20261211-234404-571 占位 = 构建时间戳精确到毫秒，每次构建必不同）；
-// 图标文件名由构建注入版本号（["./mobile/icon.20261211-234404-571.svg","./mobile/icon-192.20261211-234404-571.png","./mobile/icon-512.20261211-234404-571.png","./mobile/maskable-512.20261211-234404-571.png"] 占位），不同构建不同名，不做同名覆盖。
+// 版本号由构建脚本注入（checkin-web-20261214-001715-988 占位 = 构建时间戳精确到毫秒，每次构建必不同）；
+// 图标文件名由构建注入版本号（["./mobile/icon.20261214-001715-988.svg","./mobile/icon-192.20261214-001715-988.png","./mobile/icon-512.20261214-001715-988.png","./mobile/maskable-512.20261214-001715-988.png"] 占位），不同构建不同名，不做同名覆盖。
 // 旧缓存于 activate 阶段自动清理（按当前缓存名动态比对，不写死旧名）+ clients.claim 立即接管。
 // 更新策略（2026-11-04 改为全自动）：新 SW 装好缓存后立即 skipWaiting 激活 + claim 接管，
 // activate 清完旧缓存后广播 SW_UPDATED；页面侧据此弹「点击立即生效」（reload 属用户主动，
@@ -22,22 +22,22 @@
 // task 工作台与自动化独立工作台同源 → 共用本根 SW（v3.16 起各台壳分布在
 // 各自目录，SW 仍在根 scope），
 // 但两套壳与图标各自独立预缓存；缓存版本号 = checkin-web-<主版本>-auto-<auto版本>，
-// auto 分量（auto-20261211-234409-335 占位 + ["./auto/auto-icon.20261211-234409-335.svg","./auto/auto-icon-192.20261211-234409-335.png","./auto/auto-icon-512.20261211-234409-335.png","./auto/auto-maskable-512.20261211-234409-335.png"] 图标清单）由 vite.auto.config.js
+// auto 分量（auto-20261214-001719-363 占位 + ["./auto/auto-icon.20261214-001719-363.svg","./auto/auto-icon-192.20261214-001719-363.png","./auto/auto-icon-512.20261214-001719-363.png","./auto/auto-maskable-512.20261214-001719-363.png"] 图标清单）由 vite.auto.config.js
 // 独立注入 —— 两套版本号各自随构建必变，互不覆盖。auto.html 导航兜底回 auto 壳（绝不
 // 回退成主应用壳）。auto.html 页面侧注入的注册脚本负责注册与「已更新」提示。
-const CACHE = 'checkin-web-20261211-234404-571' + '-auto-' + 'auto-20261211-234409-335' + '-perf-' + 'perf-20261211-234412-780' + '-marknote-' + '20261211-234419-228' + '-focus-' + '20261211-234421-765' + '-ciying-' + '20261211-230500-900'
+const CACHE = 'checkin-web-20261214-001715-988' + '-auto-' + 'auto-20261214-001719-363' + '-perf-' + 'perf-20261214-001723-042' + '-marknote-' + '20261214-001729-685' + '-focus-' + '20261214-001732-391' + '-ciying-' + '20261211-230500-900'
 // 构建期注入：版本化图标文件名数组（JSON），随构建变化 → 每次发版预缓存的都是新文件
-const ICON_FILES = ["./mobile/icon.20261211-234404-571.svg","./mobile/icon-192.20261211-234404-571.png","./mobile/icon-512.20261211-234404-571.png","./mobile/maskable-512.20261211-234404-571.png"]
+const ICON_FILES = ["./mobile/icon.20261214-001715-988.svg","./mobile/icon-192.20261214-001715-988.png","./mobile/icon-512.20261214-001715-988.png","./mobile/maskable-512.20261214-001715-988.png"]
 // 词营单文件子应用（scripts/build-ciying.mjs 构建，版本固定直至图标/内容更新）
 const CIYING_ICON_FILES = ["./mobile/ciying-icon.svg","./mobile/ciying-icon-192.20261211-230500-900.png","./mobile/ciying-icon-512.20261211-230500-900.png","./mobile/ciying-maskable-512.20261211-230500-900.png"]
 // 独立工作台 auto.html 的版本化图标（vite.auto.config.js 注入）
-const AUTO_ICON_FILES = ["./auto/auto-icon.20261211-234409-335.svg","./auto/auto-icon-192.20261211-234409-335.png","./auto/auto-icon-512.20261211-234409-335.png","./auto/auto-maskable-512.20261211-234409-335.png"]
+const AUTO_ICON_FILES = ["./auto/auto-icon.20261214-001719-363.svg","./auto/auto-icon-192.20261214-001719-363.png","./auto/auto-icon-512.20261214-001719-363.png","./auto/auto-maskable-512.20261214-001719-363.png"]
 // 独立工作台 perf.html 的版本化图标（vite.perf.config.js 注入）
-const PERF_ICON_FILES = ["./perf/perf-icon.20261211-234412-780.svg","./perf/perf-icon-192.20261211-234412-780.png","./perf/perf-icon-512.20261211-234412-780.png","./perf/perf-maskable-512.20261211-234412-780.png"]
+const PERF_ICON_FILES = ["./perf/perf-icon.20261214-001723-042.svg","./perf/perf-icon-192.20261214-001723-042.png","./perf/perf-icon-512.20261214-001723-042.png","./perf/perf-maskable-512.20261214-001723-042.png"]
 // 独立工作台 marknote.html 的版本化图标（vite.marknote.config.js 注入）
-const MARKNOTE_ICON_FILES = ["./marknote/marknote-notes-192.20261211-234419-228.png","./marknote/marknote-notes-512.20261211-234419-228.png","./marknote/marknote-notes-maskable-512.20261211-234419-228.png","./marknote/marknote-notes.20261211-234419-228.svg"]
+const MARKNOTE_ICON_FILES = ["./marknote/marknote-notes-192.20261214-001729-685.png","./marknote/marknote-notes-512.20261214-001729-685.png","./marknote/marknote-notes-maskable-512.20261214-001729-685.png","./marknote/marknote-notes.20261214-001729-685.svg"]
 // 独立工作台 focus.html 的版本化图标（vite.focus.config.js 注入）
-const FOCUS_ICON_FILES = ["./focus/focus-icon.20261211-234421-765.png","./focus/focus-icon-192.20261211-234421-765.png","./focus/focus-icon-512.20261211-234421-765.png","./focus/focus-maskable-512.20261211-234421-765.png","./focus/focus-icon.20261211-234421-765.svg"]
+const FOCUS_ICON_FILES = ["./focus/focus-icon.20261214-001732-391.png","./focus/focus-icon-192.20261214-001732-391.png","./focus/focus-icon-512.20261214-001732-391.png","./focus/focus-maskable-512.20261214-001732-391.png","./focus/focus-icon.20261214-001732-391.svg"]
 // v3.16：manifest 与版本化图标已下沉到各自应用目录；v3.16.1 起根目录不再有应用壳 index.html，
 // 五台应用壳只在 dist/<app>/index.html。预缓存路径相对根 SW：
 // 壳走 ./<app>/index.html，manifest 走 ./<app>/<name>-manifest.webmanifest，
@@ -124,7 +124,7 @@ async function shellFallback(req) {
   if (wantsMarknote) {
     return (await cache.match('./marknote/index.html'))
       || new Response(
-        '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MarkNote · 个人笔记本</title><p style="font-family:system-ui;padding:2rem">正在同步资源，请联网后刷新重试。</p>',
+        '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MarkNote</title><p style="font-family:system-ui;padding:2rem">正在同步资源，请联网后刷新重试。</p>',
         { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
       )
   }
