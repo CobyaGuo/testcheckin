@@ -37,8 +37,10 @@ except ImportError:                       # lib.filemap 顶层导入路径
 from . import icons
 try:
     from ..winapp import rebind_taskbar_icon as _winapp_rebind_icon
+    from ..winapp import set_window_hicon as _winapp_set_hicon
 except ImportError:                       # lib.filemap 顶层导入路径
     from winapp import rebind_taskbar_icon as _winapp_rebind_icon
+    from winapp import set_window_hicon as _winapp_set_hicon
 
 from . import config
 from . import shellnew
@@ -3679,6 +3681,14 @@ def main():
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
     win = MainWindow()
+    # 任务栏按钮在 show 那一刻抓窗口 HICON(ICON_BIG) 并缓存；Qt 在 winId 后
+    # 尚未把 QIcon 转成原生 HICON（此刻 ICON_BIG=0），抓到空值就固化成 pythonw
+    # 通用图标，移动窗口才重取。show 之前用产品 ico 同步注入原生 HICON，让按钮
+    # 首次抓取即为专用图标；AppID 注册表只影响跳转列表，不改变按钮图标。
+    try:
+        _winapp_set_hicon(int(win.winId()), os.path.join(_ASSETS, "filemap.ico"))
+    except Exception:
+        pass
     win.show()
     _register_window_handle(int(win.winId()))
     # 任务栏图标首次加载不出/过一会回退通用图标的根因是 Explorer 异步处理
@@ -3691,6 +3701,8 @@ def main():
             pass
         try:
             _ico = os.path.join(_ASSETS, "filemap.ico")
+            # Qt 首帧可能用 QIcon 重设 HICON，再同步注入产品图标兜底
+            _winapp_set_hicon(int(win.winId()), _ico)
             _winapp_rebind_icon("cobyg.desktools.filemap.v1", _ico, "FileMap")
         except Exception:
             pass

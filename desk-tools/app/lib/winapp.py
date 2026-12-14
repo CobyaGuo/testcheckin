@@ -100,6 +100,63 @@ def rebind_taskbar_icon(app_id, icon_path, display_name=None):
     return ok
 
 
+# 窗口 HICON：任务栏按钮（以及 Alt+Tab）在窗口 show 那一刻通过
+# WM_GETICON(ICON_BIG) 抓取窗口自己的 HICON 并缓存；那一刻窗口只有 Qt 的
+# QIcon（Qt 要到窗口首次绘制/事件循环才把它转成原生 HICON），抓到的是空值或
+# pythonw.exe 默认图标，之后被 Explorer 固化，移动/重开窗口才重取。AppID
+# 注册表 IconUri（register_app_id）只影响跳转列表/右键分组名，不改变按钮图标。
+# 因此必须在 show() 之前用原生 LoadImage + WM_SETICON 把 .ico 设成窗口 HICON。
+_WM_SETICON = 0x0080
+_ICON_BIG = 1
+_ICON_SMALL = 0
+_IMAGE_ICON = 1
+_LR_LOADFROMFILE = 0x0010
+
+
+def set_window_hicon(hwnd, icon_path):
+    """用 .ico 给窗口句柄同步设置 ICON_BIG / ICON_SMALL。
+
+    必须在 window.show() 之前调用：那时窗口原生句柄已由 winId() 创建，但事件
+    循环尚未把 Qt 的 QIcon 转成 HICON，正是任务栏按钮抓取图标的时刻。直接从
+    多尺寸 .ico 加载并 SendMessageW(WM_SETICON) 注入，同步完成，确保抓取时拿到
+    产品图标。用 WINFUNCTYPE 显式声明签名——64 位 HWND/HICON 若按默认 c_int
+    传参会被截断成无效句柄，静默失败。任何异常都吞掉，绝不影响程序启动。
+    返回是否两项都设置成功（非 Windows / 文件不存在均返回 False）。
+    """
+    if os.name != "nt" or not hwnd or not icon_path:
+        return False
+    icon_path = os.path.abspath(str(icon_path))
+    if not os.path.isfile(icon_path):
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        # 显式原型：HWND/HICON 都是指针宽（64 位），WPARAM/LPARAM 用 c_size_t
+        # 才是指针宽；用 c_int 会在 64 位进程把句柄高位截掉。
+        load_image = ctypes.WINFUNCTYPE(
+            ctypes.c_void_p,                       # HICON 返回
+            ctypes.c_void_p, ctypes.c_wchar_p,     # hInst, name
+            ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint  # type,cx,cy,flags
+        )(("LoadImageW", user32))
+        send_message = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t,                      # LRESULT
+            ctypes.c_void_p, ctypes.c_uint,        # HWND, Msg
+            ctypes.c_size_t, ctypes.c_void_p       # wParam, lParam
+        )(("SendMessageW", user32))
+        ok = True
+        for wparam, size in ((_ICON_BIG, 32), (_ICON_SMALL, 16)):
+            hicon = load_image(None, icon_path, _IMAGE_ICON, size, size,
+                               _LR_LOADFROMFILE)
+            if not hicon:
+                ok = False
+                continue
+            send_message(ctypes.c_void_p(int(hwnd)), _WM_SETICON,
+                         ctypes.c_size_t(wparam), ctypes.c_void_p(int(hicon)))
+        return ok
+    except Exception:
+        return False
+
+
 class _Guid(ctypes.Structure):
     _fields_ = (("data1", ctypes.c_ulong),
                 ("data2", ctypes.c_ushort),

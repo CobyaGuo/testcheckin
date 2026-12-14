@@ -13,8 +13,10 @@ from PySide6.QtCore import (QByteArray, QProcess, QProcessEnvironment,
                             QSize, Qt, QTimer)
 try:
     from ..winapp import rebind_taskbar_icon as _winapp_rebind_icon
+    from ..winapp import set_window_hicon as _winapp_set_hicon
 except ImportError:                       # 顶层 commandmap 导入路径
     from winapp import rebind_taskbar_icon as _winapp_rebind_icon
+    from winapp import set_window_hicon as _winapp_set_hicon
 from PySide6.QtGui import (QColor, QKeySequence, QShortcut)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
@@ -3532,6 +3534,16 @@ def main():
     saved_theme, saved_scale = _saved_access_state()
     apply_theme(app, saved_theme, saved_scale)   # 唯一一次全局样式设置
     window = CommandPanel()
+    # 关键：任务栏按钮在 show 那一刻抓窗口 HICON(ICON_BIG) 并缓存，那一刻
+    # Qt 还没把 QIcon 转成原生 HICON（winId 后 ICON_BIG 仍为 0），抓到空值就
+    # 固化成 pythonw 通用图标，移动窗口才重取。必须在 show 之前用产品 .ico
+    # 同步注入原生 HICON，让按钮首次抓取就是专用图标。AppID 注册表只影响
+    # 跳转列表，管不到按钮本身。失败静默，不影响启动。
+    try:
+        _winapp_set_hicon(int(window.winId()), os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "assets", "commandmap.ico"))
+    except Exception:
+        pass
     window.show()
     # 任务栏图标在窗口 show 那一刻按 AppID 查 Explorer 缓存：早期通知异步，
     # 首次启动可能还没处理完就固化成 pythonw 通用图标。显示后下一轮事件里
@@ -3544,6 +3556,8 @@ def main():
         try:
             _ico = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "assets", "commandmap.ico")
+            # Qt 首帧可能用 QIcon 重设 HICON，这里再同步注入一次产品图标兜底
+            _winapp_set_hicon(int(window.winId()), _ico)
             _winapp_rebind_icon("cobyg.desktools.commandmap", _ico, "CommandMap")
         except Exception:
             pass

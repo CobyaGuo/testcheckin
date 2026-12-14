@@ -27,8 +27,10 @@ from .dialogs import (
 )
 try:
     from ..winapp import rebind_taskbar_icon as _winapp_rebind_icon
+    from ..winapp import set_window_hicon as _winapp_set_hicon
 except ImportError:                       # 顶层 sshmap 导入路径
     from winapp import rebind_taskbar_icon as _winapp_rebind_icon
+    from winapp import set_window_hicon as _winapp_set_hicon
 
 def _safe_set_enabled(edit, enabled):
     """确认期间开关输入入口；桩对象/无控件时静默跳过，不影响高危结算。"""
@@ -3663,6 +3665,15 @@ def main():
     saved_theme, saved_scale = _saved_access_state()
     apply_theme(app, saved_theme, saved_scale)  # 唯一一次全局样式设置
     window = SSHMap()
+    # 任务栏按钮在 show 那一刻抓窗口 HICON(ICON_BIG) 并缓存；Qt 在 winId 后
+    # 尚未把 QIcon 转成原生 HICON（此刻 ICON_BIG=0），抓到空值就固化成 pythonw
+    # 通用图标，移动窗口才重取。show 之前用产品 ico 同步注入原生 HICON，让按钮
+    # 首次抓取即为专用图标；AppID 注册表只影响跳转列表，不改变按钮图标。
+    try:
+        _winapp_set_hicon(int(window.winId()), os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "assets", "sshmap.ico"))
+    except Exception:
+        pass
     window.show()
     # 任务栏图标首次加载不出/过一会回退通用图标的根因是 Explorer 异步处理
     # AppID 通知，任务栏按钮在窗口 show 时先固化成 pythonw 图标。显示后下一轮
@@ -3675,6 +3686,8 @@ def main():
         try:
             _ico = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "assets", "sshmap.ico")
+            # Qt 首帧可能用 QIcon 重设 HICON，再同步注入产品图标兜底
+            _winapp_set_hicon(int(window.winId()), _ico)
             _winapp_rebind_icon("cobyg.desktools.sshmap.v1", _ico, "SSHMap")
         except Exception:
             pass
