@@ -1,1 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#5E5CE6"/><path d="M256 196 C220 174 160 174 132 190 L132 326 C160 310 220 310 256 332 C292 310 352 310 380 326 L380 190 C352 174 292 174 256 196 Z" fill="none" stroke="#fff" stroke-width="30" stroke-linejoin="round"/><path d="M256 196 L256 332" fill="none" stroke="#fff" stroke-width="26" stroke-linecap="round"/><path d="M338 136 L346 162 L372 170 L346 178 L338 204 L330 178 L304 170 L330 162 Z" fill="#fff"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" data-tool="#5E5CE6"><defs>
+    <radialGradient id="halo" cx="50%" cy="16%" r="126%">
+      <stop offset="0%" stop-color="#3a3d8c"/>
+      <stop offset="42%" stop-color="#2d326b"/>
+      <stop offset="100%" stop-color="#0c1220"/>
+    </radialGradient>
+    <filter id="sh" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="9" stdDeviation="13" flood-color="#05070c" flood-opacity="0.45"/>
+    </filter>
+  </defs><rect width="512" height="512" rx="112" fill="url(#halo)"/><rect x="1.5" y="1.5" width="509" height="509" rx="110.5" fill="none" stroke="#ffffff" stroke-opacity="0.15" stroke-width="3"/><g filter="url(#sh)"><path d="M256 222 C224 200 172 200 144 216 L144 332 C172 316 224 316 256 338 C288 316 340 316 368 332 L368 216 C340 200 288 200 256 222 Z" fill="none" stroke="#fff" stroke-width="25" stroke-linejoin="round"/><path d="M256 226 V334" fill="none" stroke="#fff" stroke-width="21" stroke-linecap="round"/><path d="M336 126 C340 148 343 151 365 155 C343 159 340 162 336 184 C332 162 329 159 307 155 C329 151 332 148 336 126 Z" fill="#fff"/></g></svg>
