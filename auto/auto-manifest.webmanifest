@@ -15,9 +15,9 @@
   "theme_color": "#6366f1",
   "categories": ["developer", "productivity", "utilities"],
   "icons": [
-    { "src": "./auto-icon-192.20261216-231158-631.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "./auto-icon-512.20261216-231158-631.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "./auto-maskable-512.20261216-231158-631.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
-    { "src": "./auto-icon.20261216-231158-631.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+    { "src": "./auto-icon-192.20261217-085228-448.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./auto-icon-512.20261217-085228-448.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./auto-maskable-512.20261217-085228-448.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "./auto-icon.20261217-085228-448.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
   ]
 }

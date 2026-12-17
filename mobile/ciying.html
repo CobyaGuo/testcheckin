@@ -35,6 +35,10 @@
   --t1:.16s; --t2:.28s; --t3:.42s;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+/* 应用型 PWA：禁用 iOS 长按链接/图标弹出的「网页预览」菜单（不像原生 App）。
+   只影响长按 callout，不影响点词查音标/选词；输入框恢复默认以保留长按粘贴。 */
+body{-webkit-touch-callout:none}
+input,textarea,[contenteditable="true"]{-webkit-touch-callout:default}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;min-height:100vh;background:var(--paper-2);color:var(--ink);font-family:var(--sans);font-size:15px;line-height:1.55;display:flex;justify-content:center;background-image:linear-gradient(180deg,rgba(255,255,255,.35),rgba(0,0,0,0))}
 button,input,select,textarea{font:inherit;color:inherit}
@@ -310,7 +314,7 @@ select{max-width:52%;flex:none;border:1px solid var(--line-2);background:var(--p
 .pill.miss{background:var(--miss-soft);border-color:#e6c3bd;color:var(--miss)}.pill.warn{background:var(--warn-soft);border-color:#e6d5ab;color:#7a5712}.pill.ok{background:var(--ok-soft);border-color:#c4ddcb;color:var(--ok)}
 /* 底部导航 / toast / 查词卡：布局定位、safe-area、显隐 transform、滚动链等逻辑保留，
    视觉全部迁至文末「框架 UI 唯一真源」段。 */
-.tabbar{position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:100%;max-width:600px;height:calc(var(--nav-h) + env(safe-area-inset-bottom));padding-bottom:env(safe-area-inset-bottom);display:grid;grid-template-columns:repeat(4,1fr);align-items:center;z-index:40}
+.tabbar{position:fixed;bottom:0;left:0;right:0;width:100%;height:calc(var(--nav-h) + env(safe-area-inset-bottom));padding-bottom:env(safe-area-inset-bottom);display:grid;grid-template-columns:repeat(4,1fr);align-items:center;z-index:40}
 .tab{display:flex;flex-direction:column;align-items:center;gap:3px;height:100%;justify-content:center;cursor:pointer}
 /* toast */
 .toast{position:fixed;left:50%;bottom:calc(var(--nav-h) + 18px);transform:translate(-50%,12px);opacity:0;pointer-events:none;z-index:120;max-width:86vw;text-align:center}
@@ -596,19 +600,21 @@ h2{letter-spacing:-.02em!important;font-weight:750!important}
 .icon-btn[aria-pressed="true"]{color:var(--brand);background:var(--brand-soft);border-color:#cfe0d5}
 .back-btn{display:flex;align-items:center;gap:4px;height:36px;min-height:var(--ap-hit);padding:0 10px 0 6px;border-radius:12px;color:var(--ink-2);font-size:13px;font-weight:600;transition:transform var(--ap-fast) var(--ap-ease),background var(--ap-fast)}
 
-/* —— 底栏 · 悬浮胶囊 Dock（形态重构）：左右留边 + 底部悬浮 + 大圆角 + 悬浮投影 + 亮受光边 ——
-   定位逻辑（fixed / translateX 居中 / safe-area）保留在上方布局段，这里只改形态视觉。 */
+/* —— 底栏 · 贴底通栏（用户反馈胶囊留边铺不满难看）：居中列内铺满，无左右留边/底部悬浮/圆角 ——
+   定位逻辑（fixed / translateX 居中 / safe-area）保留在上方布局段，这里只改形态视觉。
+   高度仍为 --nav-h(64px) + 安全区，与 .fx-page/.view 的内容避让口径一致，不压内容。 */
 .tabbar{
-  left:50%;
-  width:calc(100% - 28px);max-width:572px;
-  height:calc(58px + env(safe-area-inset-bottom));padding-bottom:env(safe-area-inset-bottom);
-  bottom:calc(12px + env(safe-area-inset-bottom));
+  left:0;right:0;
+  width:100%;max-width:none;
+  transform:none;
+  height:calc(var(--nav-h) + env(safe-area-inset-bottom));padding-bottom:env(safe-area-inset-bottom);
+  bottom:0;
   box-sizing:border-box;
   background:var(--ap-glass-strong)!important;
   backdrop-filter:saturate(180%) blur(24px);-webkit-backdrop-filter:saturate(180%) blur(24px);
-  border:1px solid color-mix(in srgb,var(--line) 55%,transparent);
-  border-radius:22px;
-  box-shadow:inset 0 1px 0 var(--ap-edge),0 10px 36px rgba(43,38,26,.18),0 2px 8px rgba(43,38,26,.06);
+  border:0;border-top:1px solid color-mix(in srgb,var(--line) 55%,transparent);
+  border-radius:0;
+  box-shadow:inset 0 1px 0 var(--ap-edge);
 }
 .tab{min-height:var(--ap-hit);font-size:10.5px;font-weight:600;letter-spacing:.01em;position:relative;color:var(--ink-3);transition:color var(--ap-base) var(--ap-ease)}
 .tab svg{width:24px;height:24px;stroke-width:1.6;transition:transform var(--ap-base) var(--ap-spring)}
@@ -677,13 +683,14 @@ h2{letter-spacing:0;font-weight:650}
   --seal:#ff9f0a; --seal-soft:rgba(255,159,10,.14);
   --ok:#30d158; --warn:#ff9f0a; --miss:#ff453a;
   --ok-soft:rgba(48,209,88,.14); --warn-soft:rgba(255,159,10,.14); --miss-soft:rgba(255,69,58,.14);
-  --ft-move:#ff375f; --ft-exercise:#a3e635; --ft-stand:#0a84ff;
+  --ft-move:#ff5f6d; --ft-exercise:#7ed9a0; --ft-stand:#5b9dff;
   --ap-glass:color-mix(in srgb,#080b14 80%,transparent);
   --ap-glass-strong:color-mix(in srgb,#121826 90%,transparent);
   --ap-edge:rgba(255,255,255,.12); --ap-hl:rgba(255,255,255,.06);
 }
-html,body{background:var(--paper-2)!important}
-body{background-image:radial-gradient(circle at 18% -4%,rgba(10,132,255,.12),transparent 44%),radial-gradient(circle at 92% 8%,rgba(255,55,95,.10),transparent 40%)!important}
+/* Apple：单一冷色沉浸底，去掉红蓝撞色光斑，避免界面出现多余色相 */
+html,body{background:var(--paper)!important}
+body{background-image:none!important}
 .app{background:var(--paper)!important;box-shadow:none!important}
 /* 顶栏：极简沉浸、隐藏印章方块、大标题 */
 .topbar{background:color-mix(in srgb,var(--paper) 82%,transparent)!important;box-shadow:none!important;border-bottom-color:transparent!important}
@@ -718,59 +725,59 @@ body{background-image:radial-gradient(circle at 18% -4%,rgba(10,132,255,.12),tra
 .progress-line{background:var(--paper-2);border-color:var(--line)}
 .filter-row button.on{background:var(--ft-stand)!important;color:#fff!important;border-color:var(--ft-stand)!important}
 .seg button.on{color:var(--ft-stand)}
-/* ---------- 首页 · 健康风沉浸面板 ---------- */
-.fx-page{padding-top:6px}
+/* ---------- 首页 · Apple 沉浸式概览面板 ----------
+   收敛三色撞色为单一冷蓝进度环；大数字纯白 + 光学负字距；
+   材质走深空玻璃 + 亮受光边，不用彩色光斑堆砌。 */
+.fx-page{padding-top:6px;padding-bottom:calc(0.4rem + var(--nav-h))}
 .hero.fx-hero{
-  background:
-    radial-gradient(circle at 86% 10%,color-mix(in srgb,var(--ft-move) 34%,transparent),transparent 46%),
-    radial-gradient(circle at 6% 96%,color-mix(in srgb,var(--ft-stand) 30%,transparent),transparent 52%),
-    linear-gradient(155deg,#151d2e,#080b14)!important;
+  background:linear-gradient(158deg,#161f31 0%,#0d1421 55%,#0a101b 100%)!important;
   border-radius:26px;padding:22px 20px 20px;min-height:212px;color:#fff;
-  box-shadow:0 18px 44px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.08);position:relative;overflow:hidden;
+  box-shadow:0 18px 44px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.09);position:relative;overflow:hidden;
 }
-.fx-eyebrow{font-family:var(--mono);font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:rgba(255,255,255,.55)}
+.fx-eyebrow{font-family:var(--mono);font-size:10.5px;letter-spacing:.16em;text-transform:uppercase;color:rgba(255,255,255,.5)}
 .fx-big{display:flex;align-items:baseline;gap:10px;margin-top:8px}
-.fx-big b{font-family:var(--sans);font-size:74px;font-weight:800;letter-spacing:-.05em;line-height:.95;font-variant-numeric:tabular-nums;background:linear-gradient(135deg,#fff,color-mix(in srgb,var(--ft-stand) 60%,#fff));-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
-.fx-big span{font-size:14px;font-weight:600;color:rgba(255,255,255,.72)}
-/* 三色同心活动环（保留 .seal-round 供验收；radial-gradient 三色环） */
-.seal-round.fx-ring{
-  position:absolute;right:18px;top:26px;width:96px;height:96px;border:0;border-radius:50%;transform:none;animation:none;
-  background:radial-gradient(circle,
-    var(--paper) 0 30%,transparent 30% 33%,
-    var(--ft-stand) 33% 45%,transparent 45% 48%,
-    var(--ft-exercise) 48% 60%,transparent 60% 63%,
-    var(--ft-move) 63% 76%,transparent 76% 100%)!important;
-  display:grid;place-items:center;box-shadow:0 0 22px color-mix(in srgb,var(--ft-move) 30%,transparent);
+.fx-big b{font-family:var(--sans);font-size:76px;font-weight:750;letter-spacing:-.055em;line-height:.92;font-variant-numeric:tabular-nums;color:#fff}
+.fx-big span{font-size:14px;font-weight:600;color:rgba(255,255,255,.68)}
+/* 单一品牌蓝进度环（保留 .seal-round 供验收）；conic-gradient 精确表达掌握百分比。
+   旧版三色环规则带 !important，此处同权重 + !important 覆盖。 */
+.hero .seal-round.fx-ring{
+  position:absolute!important;right:20px!important;top:28px!important;width:92px!important;height:92px!important;border:0!important;border-radius:50%!important;transform:none!important;animation:none!important;
+  background:conic-gradient(var(--ft-stand) calc(var(--pct,0)*1%),rgba(255,255,255,.10) 0)!important;
+  box-shadow:none!important;display:grid!important;place-items:center!important;
 }
-.fx-ring-c{width:56px;height:56px;border-radius:50%;background:rgba(8,11,20,.72);display:flex;flex-direction:column;align-items:center;justify-content:center;backdrop-filter:blur(4px)}
-.fx-ring-c b{font-family:var(--sans);font-size:19px;font-weight:800;color:#fff;line-height:1}
-.fx-ring-c span{font-size:9px;color:rgba(255,255,255,.6);margin-top:2px}
+.hero .seal-round.fx-ring>div.fx-ring-c{
+  width:74px!important;height:74px!important;border-radius:50%!important;background:#101725!important;
+  display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;
+}
+.hero .seal-round.fx-ring b{font-family:var(--sans)!important;font-size:21px!important;font-weight:750!important;color:#fff!important;line-height:1!important}
+.hero .seal-round.fx-ring span{font-size:9px!important;color:rgba(255,255,255,.55)!important;margin-top:3px!important;letter-spacing:.04em!important}
 .fx-metrics.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;background:transparent;border:0;border-radius:0;margin-top:20px;overflow:visible}
-.stat.fx-metric{background:rgba(255,255,255,.07)!important;border:1px solid rgba(255,255,255,.10)!important;border-radius:16px;padding:12px 8px;text-align:center}
-.fx-metric b{font-family:var(--sans)!important;font-size:30px!important;font-weight:800!important;letter-spacing:-.03em;color:#fff!important}
-.fx-metric:nth-child(2) b{color:var(--ft-exercise)!important}
-.fx-metric span{font-size:11px;color:rgba(255,255,255,.6);font-weight:600}
-/* 沉浸精读卡 */
+.stat.fx-metric{background:rgba(255,255,255,.055)!important;border:1px solid rgba(255,255,255,.10)!important;border-radius:16px;padding:13px 8px 12px;text-align:center;box-shadow:inset 0 1px 0 rgba(255,255,255,.07)}
+.fx-metric b{font-family:var(--sans)!important;font-size:30px!important;font-weight:750!important;letter-spacing:-.04em;color:#fff!important}
+.fx-metric span{font-size:11px;color:rgba(255,255,255,.55);font-weight:600;letter-spacing:.02em}
+/* 沉浸精读卡：深空玻璃 + 亮受光边；播放键褪为单一冷蓝 */
 .fx-feature{display:block;position:relative;overflow:hidden;border-radius:22px;padding:20px;margin-top:14px;text-decoration:none;
-  background:linear-gradient(135deg,color-mix(in srgb,var(--ft-stand) 20%,var(--surface)),var(--surface));
-  border:1px solid rgba(255,255,255,.10);box-shadow:0 10px 30px rgba(0,0,0,.28);transition:transform .16s var(--ease)}
+  background:linear-gradient(150deg,color-mix(in srgb,var(--ft-stand) 12%,var(--surface)),var(--surface));
+  border:1px solid rgba(255,255,255,.10);box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 10px 30px rgba(0,0,0,.26);transition:transform .16s var(--ease)}
 .fx-feature:active{transform:scale(.985)}
 .fx-feature-tag{font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;color:var(--ft-stand);text-transform:uppercase}
-.fx-feature-title{font-size:22px;font-weight:800;letter-spacing:-.02em;color:var(--ink);margin-top:8px;max-width:80%;line-height:1.2}
+.fx-feature-title{font-size:21px;font-weight:760;letter-spacing:-.025em;color:var(--ink);margin-top:8px;max-width:80%;line-height:1.18}
 .fx-feature-sub{font-size:12px;color:var(--ink-2);margin-top:8px}
-.fx-feature-play{position:absolute;right:20px;top:50%;transform:translateY(-50%);width:52px;height:52px;border-radius:50%;background:linear-gradient(135deg,var(--ft-move),var(--ft-stand));display:grid;place-items:center;color:#fff;font-size:18px;padding-left:3px;box-shadow:0 8px 20px rgba(10,132,255,.4)}
-/* 三个彩色圆形动作按钮 */
-.fx-actions{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:16px}
-.fx-act{display:flex;flex-direction:column;align-items:center;gap:8px;cursor:pointer;transition:transform .16s var(--ease)}
+.fx-feature-play{position:absolute;right:20px;top:50%;transform:translateY(-50%);width:48px;height:48px;border-radius:50%;background:linear-gradient(145deg,color-mix(in srgb,var(--ft-stand) 82%,#fff),var(--ft-stand));display:grid;place-items:center;color:#fff;font-size:16px;padding-left:2px;box-shadow:0 6px 18px rgba(10,132,255,.28)}
+/* 三个动作按钮：统一玻璃圆钮 + 语义色描边，取代粉绿蓝撞色渐变 */
+.fx-actions{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:18px}
+.fx-act{display:flex;flex-direction:column;align-items:center;gap:9px;cursor:pointer;transition:transform .16s var(--ease)}
 .fx-act:active{transform:scale(.94)}
-.fx-act-ic{width:66px;height:66px;border-radius:50%;display:grid;place-items:center;font-size:24px;font-weight:700;color:#fff;box-shadow:0 10px 24px rgba(0,0,0,.3)}
-.fx-act-read .fx-act-ic{background:linear-gradient(135deg,#ff5e7e,#ff375f);box-shadow:0 10px 24px color-mix(in srgb,var(--ft-move) 40%,transparent)}
-.fx-act-listen .fx-act-ic{background:linear-gradient(135deg,#b8f34a,#7ac91b);color:#0a1400;box-shadow:0 10px 24px color-mix(in srgb,var(--ft-exercise) 34%,transparent)}
-.fx-act-recall .fx-act-ic{background:linear-gradient(135deg,#4aa8ff,#0a84ff);box-shadow:0 10px 24px color-mix(in srgb,var(--ft-stand) 40%,transparent)}
-.fx-act b{font-size:12.5px;font-weight:700;color:var(--ink)}
+.fx-act-ic{width:62px;height:62px;border-radius:50%;display:grid;place-items:center;font-size:22px;font-weight:600;color:#fff;
+  background:linear-gradient(150deg,rgba(255,255,255,.10),rgba(255,255,255,.03));border:1px solid rgba(255,255,255,.14);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.12),0 8px 20px rgba(0,0,0,.22)}
+.fx-act-read .fx-act-ic{border-color:color-mix(in srgb,var(--ft-move) 55%,transparent);color:color-mix(in srgb,var(--ft-move) 65%,#fff)}
+.fx-act-listen .fx-act-ic{border-color:color-mix(in srgb,var(--ft-exercise) 55%,transparent);color:color-mix(in srgb,var(--ft-exercise) 70%,#fff)}
+.fx-act-recall .fx-act-ic{border-color:color-mix(in srgb,var(--ft-stand) 60%,transparent);color:color-mix(in srgb,var(--ft-stand) 70%,#fff)}
+.fx-act b{font-size:12px;font-weight:600;color:var(--ink-2);letter-spacing:.01em}
 /* 分区标题 */
-.fx-sec{display:flex;align-items:baseline;justify-content:space-between;margin:22px 2px 10px}
-.fx-sec span:first-child{font-size:15px;font-weight:800;color:var(--ink);letter-spacing:-.01em}
+.fx-sec{display:flex;align-items:baseline;justify-content:space-between;margin:24px 2px 11px}
+.fx-sec span:first-child{font-size:15px;font-weight:700;color:var(--ink);letter-spacing:-.015em}
 .fx-sec a,.fx-sec span:last-child{font-size:11px;color:var(--ft-stand);font-weight:600}
 /* 今日计划深色列表 */
 .plan.fx-plan{background:var(--surface)!important;border-color:var(--line)!important;border-radius:18px}
@@ -929,6 +936,8 @@ function finishLearn(){touchStreak();lastResult={label:learnLabel,total:(bankMod
 
 /* ==================== 拼写 ==================== */
 let sList=[],sIdx=0,sAns='';
+/* 首页「原文跟读」深链：指定课程日进入时默认落在的 tab（content/notes/shadow/quiz），消费后即清空。 */
+let unitInitialTab='';
 function buildSpellList(){const studied=ALL.filter(w=>S.prog[w.id]);const pool=weakWords().length?weakWords():(studied.length?studied:ALL.filter(w=>currentDay().words.some(x=>x.wid===w.id)).slice(0,10));sList=[...pool].sort(()=>Math.random()-.5).slice(0,8);return sList.length>0;}
 function startSpell(){if(!buildSpellList()){toast('暂无可测试单词');return;}sIdx=0;location.hash='#/spell';}
 function showSpell(){const w=sList[sIdx];sAns=w.w.toLowerCase();$('#spMean').textContent=w.m+'（'+(w.pos||'')+'）';$('#spIpa').textContent='['+w.ipa+']';$('#spCounter').textContent=(sIdx+1)+'/'+sList.length;$('#spBar').style.width=(sIdx/sList.length*100)+'%';$('#spInput').value='';$('#spInput').className='spell-input';$('#spFb').textContent='';$('#spDiff').innerHTML='';setTimeout(()=>speak(w.w,true),250);}
@@ -951,7 +960,7 @@ function renderToday(){
     '<section class="hero fx-hero">'+
       '<div class="fx-eyebrow">Intensive Reading · '+TOTAL_DAYS+' Days</div>'+
       '<div class="fx-big"><b>'+TOTAL_DAYS+'</b><span>天精读营</span></div>'+
-      '<div class="seal-round fx-ring"><div class="fx-ring-c"><b>'+pct+'%</b><span>掌握</span></div></div>'+
+      '<div class="seal-round fx-ring" style="--pct:'+pct+'"><div class="fx-ring-c"><b>'+pct+'%</b><span>掌握</span></div></div>'+
       '<div class="fx-metrics stats">'+
         '<div class="stat fx-metric"><b>'+learned+'</b><span>已掌握</span></div>'+
         '<div class="stat fx-metric"><b>'+due+'</b><span>待复习</span></div>'+
@@ -965,17 +974,18 @@ function renderToday(){
       '<span class="fx-feature-play">▶</span>'+
     '</a>'+
     '<div class="fx-actions">'+
-      '<button class="fx-act fx-act-read" id="heroNew"><span class="fx-act-ic">读</span><b>精读原文</b></button>'+
-      '<button class="fx-act fx-act-listen" id="heroListen"><span class="fx-act-ic">听</span><b>跟读纠音</b></button>'+
-      '<button class="fx-act fx-act-recall" id="heroReview"><span class="fx-act-ic">背</span><b>背诵复习</b></button>'+
+      '<button class="fx-act fx-act-read" id="heroNew"><span class="fx-act-ic">词</span><b>读单词</b></button>'+
+      '<button class="fx-act fx-act-listen" id="heroListen"><span class="fx-act-ic">读</span><b>原文跟读</b></button>'+
+      '<button class="fx-act fx-act-recall" id="heroReview"><span class="fx-act-ic">背</span><b>复习单词</b></button>'+
     '</div>'+
     '<div class="fx-sec"><span>今日进度 · Day '+d.day+'</span><span>'+(doneAll?'已完成':'进行中')+'</span></div>'+
     '<div class="progress-line"><i style="width:'+(p.total?p.done/p.total*100:0)+'%"></i></div><div class="progress-meta"><span>课文学习</span><span>'+p.done+' / '+p.total+'</span></div>'+
     '<div class="fx-sec"><span>课程速览</span><a href="#/course">全部 '+TOTAL_DAYS+' 天 →</a></div><div class="unit-grid fx-grid" id="miniGrid"></div>'+
   '</div>';
-  $('#heroReview').onclick=()=>{const ids=ALL.filter(isDue).map(w=>w.id);if(!ids.length){toast('暂无到期词，先学新词吧');return;}bankMode=false;queue=ids.slice();qIdx=0;round={again:0,hard:0,good:0};learnLabel='间隔复习';location.hash='#/learn';};
+  $('#heroReview').onclick=()=>{const ids=ALL.filter(isDue).map(w=>w.id);if(!ids.length){toast('暂无到期词，先读单词吧');return;}bankMode=false;queue=ids.slice();qIdx=0;round={again:0,hard:0,good:0};learnLabel='间隔复习';location.hash='#/learn';};
   $('#heroNew').onclick=()=>startLearn(d.words.map(w=>w.wid||norm0(w.w)),'Day '+d.day+' · 背诵');
-  $('#heroListen').onclick=()=>{location.hash='#/course/'+d.day;};
+  // 原文跟读：进入当天课程并直接落在「跟读」tab（原文阅读 + 跟音纠错），不是读单词卡。
+  $('#heroListen').onclick=()=>{unitInitialTab='shadow';location.hash='#/course/'+d.day;};
   const g=$('#miniGrid');DAYS.slice(0,8).forEach(x=>{const pp=dayProgress(x);const c=document.createElement('div');c.className='unit-cell'+(pp.done===pp.total&&pp.total>0?' full':'');c.innerHTML='<b>DAY '+String(x.day).padStart(2,'0')+'</b><div class="t">'+esc(x.title)+'</div><div class="bar"><i style="width:'+(pp.total?pp.done/pp.total*100:0)+'%"></i></div>';c.onclick=()=>location.hash='#/course/'+x.day;g.appendChild(c);});
 }
 function planRow(done,title,sub,href){const ck='<svg viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg>';return '<a class="plan-row'+(done?' done':'')+'" href="'+href+'"><span class="ic">'+ck+'</span><span class="txt"><b>'+esc(title)+'</b><small>'+esc(sub)+'</small></span><span class="go">'+(done?'DONE':'GO →')+'</span></a>';}
@@ -1010,7 +1020,7 @@ function renderUnit(day){
     '<div id="uBody"></div></div>';
   $('#uLearn').onclick=()=>startLearn(d.words.map(w=>w.wid||norm0(w.w)),'Day '+d.day+' · 背诵');
   $('#uSpell').onclick=()=>startSpell();
-  let tab='content',noteChip='vocab',cnShown=true,readMode='both';
+  let tab=unitInitialTab||'content',noteChip='vocab',cnShown=true,readMode='both';unitInitialTab='';
   function draw(){
     $$('#uTabs button').forEach((b,i)=>b.classList.toggle('on',b.dataset.t===tab));
     const tabs=['content','notes','shadow','quiz'].filter(t=>t==='content'||t==='notes'||(rich.shadow||[]).length||(rich.quizVocab||[]).length||(rich.quizC||[]).length||(rich.quizTrans||[]).length);
