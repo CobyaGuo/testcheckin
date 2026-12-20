@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""SSHMap：SSH 会话层（去 Qt 版）。
+"""SSHMap：SSH 会话层（纯 Python）。
 
-旧 Qt 版的简化 VT TerminalView（SGR 颜色 / \\r 覆盖 / 清屏）已删除：
-pywebview 版由前端 xterm.js 原生处理全部终端转义序列，后端只负责收发字节。
+终端转义序列由前端 xterm.js 原生处理（SGR 颜色 / \\r 覆盖 / 清屏等），后端只负责收发字节。
 
 Session 是纯 Python：读线程收到字节后通过注入的 emit 回调推给 Api → 前端。
 known_hosts 采用进程内互斥 + 同目录临时文件原子替换，多会话并发不互相截断。

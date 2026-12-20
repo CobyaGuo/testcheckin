@@ -28,8 +28,8 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-echo [2/4] 安装运行依赖（app\requirements.txt）...
-%PY% -m pip install -r app\requirements.txt
+echo [2/4] 安装运行依赖（requirements.txt）...
+%PY% -m pip install -r requirements.txt
 if %errorlevel% neq 0 (
     echo [错误] 依赖安装失败
     exit /b 1
@@ -55,6 +55,6 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-echo 完成。在本目录运行 FileMap.pyw / CommandMap.pyw / SSHMap.pyw 启动工具。
+echo 完成。在上级目录（desk-tools）运行 FileMap.pyw / CommandMap.pyw / SSHMap.pyw 启动工具。
 echo 回归测试：在仓库根目录运行 py -3 .workbuddy\run_regression.py
 endlocal

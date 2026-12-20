@@ -63,7 +63,7 @@ def _enable_dpi_awareness():
 
     pywebview 的 edgechromium 后端基于 WinForms，默认不带 DPI 感知清单；在
     200% 等缩放下 Windows 会把整个窗口当位图放大，文字先按 96 DPI 栅格化再被
-    拉伸，就会出现锯齿/断续/发虚（QtWebEngine 版因 Qt 默认 DPI 感知而无此问题）。
+    拉伸，就会出现锯齿/断续/发虚。
     必须在任何窗口/WinForms 初始化之前调用；只调一次。
     """
     if os.name != "nt":

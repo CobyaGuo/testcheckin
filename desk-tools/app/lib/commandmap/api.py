@@ -10,7 +10,7 @@
 - 为兼容既有调用点，保留 @Slot 装饰器（no-op）与 Signal.emit/.connect 语义：
   connect 供本地测试订阅，emit 同时触发本地订阅 + 注入的前端回调。
 
-数据层完全复用 Qt 版的纯 Python 模块：config / runner / common / exportdoc；
+数据层使用纯 Python 模块：config / runner / common / exportdoc；
 模块内不 import 任何 PySide6 / shiboken 符号。
 """
 import base64
@@ -137,7 +137,7 @@ def _call(fn, *args, **kwargs):
 
 
 class _Run:
-    """一次命令执行的运行态（替代 Qt 版 RunState/QProcess）。"""
+    """一次命令执行的运行态。"""
 
     def __init__(self, rid, cmd, skip_timeout):
         self.rid = rid

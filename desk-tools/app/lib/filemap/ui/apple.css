@@ -1,0 +1,527 @@
+/* FileMap · Apple 风格皮肤（可选层）
+   设计参考：filemap_ui_redesign_proposal.html + Apple HIG / WWDC《Designing Fluid Interfaces》
+   原则：只改视觉，不改 DOM 结构 / 布局尺寸 / 交互逻辑。
+   启用条件：<html data-skin="apple">；与 data-theme="light|dark" 正交，两套配色都支持。
+   加载顺序：theme.css -> style.css -> apple.css（本文件最后覆盖令牌与材质）。 */
+
+/* ---------- 1. 令牌：Apple 配色（浅色 / 深色） ----------
+   沿用语义令牌名，只替换取值，所有既有规则零改动即获得 Apple 观感。 */
+html[data-skin="apple"][data-theme="light"] {
+  color-scheme: light;
+  --bg: #e9e9ee;         --bg-2: #f5f5f7;
+  --panel: #ffffff;      --panel-2: #f5f5f7;   --panel-3: #ececf1;
+  --line: rgba(60,60,67,.12);  --line-soft: rgba(60,60,67,.07);  --line-strong: rgba(60,60,67,.2);
+  --text: #1d1d1f;       --text-2: #5b5b61;    --text-3: #86868b;
+  --accent: #4a4f57;     --accent-hover: #33383f; --accent-soft: rgba(74,79,87,.10);
+  --accent-line: rgba(74,79,87,.32); --accent-text: #fff;
+  --green: #4a7a5c;      --amber: #8a6638;     --red: #a8493f;   --purple: #6f5f80;
+  --green-soft: rgba(74,122,92,.12);  --amber-soft: rgba(138,102,56,.13);
+  --red-soft: rgba(168,73,63,.11);    --purple-soft: rgba(111,95,128,.12);
+  --shadow-pop: 0 18px 55px rgba(0,0,0,.16), 0 2px 8px rgba(0,0,0,.06);
+  --shadow-sm: 0 2px 8px rgba(0,0,0,.08);
+  --overlay: rgba(0,0,0,.26);
+  --radius: 9px;         --radius-lg: 13px;
+}
+html[data-skin="apple"][data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #151517;         --bg-2: #1e1e20;
+  --panel: #232325;      --panel-2: #2a2a2d;   --panel-3: #333337;
+  --line: rgba(255,255,255,.11); --line-soft: rgba(255,255,255,.06); --line-strong: rgba(255,255,255,.18);
+  --text: #f5f5f7;       --text-2: #b8b8bd;    --text-3: #8e8e93;
+  --accent: #9aa2ad;     --accent-hover: #b6bdc6; --accent-soft: rgba(154,162,173,.18);
+  --accent-line: rgba(154,162,173,.46); --accent-text: #1b1e23;
+  --green: #6f9c7d;      --amber: #b0925f;     --red: #b56a61;   --purple: #9486a6;
+  --green-soft: rgba(111,156,125,.18);  --amber-soft: rgba(176,146,95,.18);
+  --red-soft: rgba(181,106,97,.18);    --purple-soft: rgba(148,134,166,.18);
+  --shadow-pop: 0 18px 55px rgba(0,0,0,.45), 0 2px 8px rgba(0,0,0,.3);
+  --shadow-sm: 0 2px 8px rgba(0,0,0,.28);
+  --overlay: rgba(0,0,0,.5);
+  --radius: 9px;         --radius-lg: 13px;
+}
+
+/* ---------- 2. 字体：系统字体栈，光学尺寸自动 ---------- */
+html[data-skin="apple"] body,
+html[data-skin="apple"] button,
+html[data-skin="apple"] input,
+html[data-skin="apple"] textarea {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+               "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-optical-sizing: auto;
+}
+
+/* ---------- 3. 材质：毛玻璃浮层（菜单栏 / 侧栏 / 状态栏 / 标签栏） ----------
+   遵循「大表面读起来更厚」：栏位用更强模糊，浮层用更重投影。 */
+html[data-skin="apple"] .menubar,
+html[data-skin="apple"] .sidebar,
+html[data-skin="apple"] .statusbar,
+html[data-skin="apple"] .tabbar,
+html[data-skin="apple"] .list-head,
+html[data-skin="apple"] .pane-status {
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+}
+html[data-skin="apple"][data-theme="light"] .menubar { background: rgba(246,246,248,.72); }
+html[data-skin="apple"][data-theme="dark"]  .menubar { background: rgba(44,44,46,.62); }
+html[data-skin="apple"][data-theme="light"] .sidebar { background: rgba(242,242,247,.72); }
+html[data-skin="apple"][data-theme="dark"]  .sidebar { background: rgba(38,38,41,.72); }
+html[data-skin="apple"][data-theme="light"] .statusbar { background: rgba(246,246,248,.72); }
+html[data-skin="apple"][data-theme="dark"]  .statusbar { background: rgba(44,44,46,.62); }
+html[data-skin="apple"][data-theme="light"] .tabbar,
+html[data-skin="apple"][data-theme="light"] .list-head,
+html[data-skin="apple"][data-theme="light"] .pane-status { background: rgba(245,245,247,.82); }
+html[data-skin="apple"][data-theme="dark"]  .tabbar,
+html[data-skin="apple"][data-theme="dark"]  .list-head,
+html[data-skin="apple"][data-theme="dark"]  .pane-status { background: rgba(42,42,45,.82); }
+
+/* 浮层：右键菜单 / 对话框 / toast / 信息卡 */
+html[data-skin="apple"] .context-menu,
+html[data-skin="apple"] .submenu,
+html[data-skin="apple"] .dialog,
+html[data-skin="apple"] .tree-tip,
+html[data-skin="apple"] .toast {
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  backdrop-filter: blur(30px) saturate(180%);
+  box-shadow: var(--shadow-pop);
+  border-radius: var(--radius-lg);
+}
+html[data-skin="apple"][data-theme="light"] .context-menu,
+html[data-skin="apple"][data-theme="light"] .submenu,
+html[data-skin="apple"][data-theme="light"] .tree-tip,
+html[data-skin="apple"][data-theme="light"] .toast { background: rgba(250,250,252,.86); }
+html[data-skin="apple"][data-theme="dark"]  .context-menu,
+html[data-skin="apple"][data-theme="dark"]  .submenu,
+html[data-skin="apple"][data-theme="dark"]  .tree-tip,
+html[data-skin="apple"][data-theme="dark"]  .toast { background: rgba(44,44,47,.9); }
+html[data-skin="apple"] .context-menu { border-color: var(--line); }
+html[data-skin="apple"] .mi:hover,
+html[data-skin="apple"] .submenu .mi.active-hover { animation: fm-apple-pop .14s var(--apple-ease); }
+
+/* ---------- 4. 反馈：pointer-down 即时响应 + 轻微弹性（可打断） ---------- */
+html[data-skin="apple"] {
+  --apple-ease: cubic-bezier(.2, .9, .25, 1);
+}
+html[data-skin="apple"] .icon-btn,
+html[data-skin="apple"] .tbtn,
+html[data-skin="apple"] .nav-btn,
+html[data-skin="apple"] .addr-btn,
+html[data-skin="apple"] .quick-chip,
+html[data-skin="apple"] .tab,
+html[data-skin="apple"] .menu-top {
+  transition: background 140ms var(--apple-ease), color 140ms var(--apple-ease),
+              transform 140ms var(--apple-ease), border-color 140ms var(--apple-ease);
+}
+html[data-skin="apple"] .icon-btn:active,
+html[data-skin="apple"] .tbtn:active,
+html[data-skin="apple"] .nav-btn:active,
+html[data-skin="apple"] .addr-btn:active,
+html[data-skin="apple"] .quick-chip:active,
+html[data-skin="apple"] .tab:active { transform: scale(.94); }
+
+/* 选中项：Apple 蓝的胶囊高亮，比方形实底更柔和 */
+html[data-skin="apple"] .row.selected { border-radius: 6px; }
+html[data-skin="apple"] .tree-node.active { border-radius: 5px; }
+html[data-skin="apple"] .quick-chip.active,
+html[data-skin="apple"] .tree-switch-btn.active { border-radius: 6px; }
+
+/* 对话框进入：blur + scale 同步「实体化」，而非单纯淡入 */
+html[data-skin="apple"] .dialog { animation: fm-apple-material .2s var(--apple-ease); }
+@keyframes fm-apple-pop { from { transform: scale(.97); } to { transform: none; } }
+@keyframes fm-apple-material {
+  from { opacity: 0; transform: scale(.96) translateY(6px); -webkit-backdrop-filter: blur(0); backdrop-filter: blur(0); }
+  to   { opacity: 1; transform: none; }
+}
+
+/* 滚动条：Apple 细条 */
+html[data-skin="apple"] .file-list::-webkit-scrollbar,
+html[data-skin="apple"] .sidebar-scroll::-webkit-scrollbar { width: 8px; }
+html[data-skin="apple"] .file-list::-webkit-scrollbar-thumb,
+html[data-skin="apple"] .sidebar-scroll::-webkit-scrollbar-thumb {
+  background: var(--line-strong); border-radius: 999px;
+  border: 2px solid transparent; background-clip: padding-box;
+}
+
+/* ---------- 5. 可访问性：减弱动效 / 减弱透明 / 高对比 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  html[data-skin="apple"] * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+  html[data-skin="apple"] .icon-btn:active,
+  html[data-skin="apple"] .tbtn:active,
+  html[data-skin="apple"] .nav-btn:active,
+  html[data-skin="apple"] .addr-btn:active,
+  html[data-skin="apple"] .quick-chip:active,
+  html[data-skin="apple"] .tab:active { transform: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  html[data-skin="apple"] .menubar,
+  html[data-skin="apple"] .sidebar,
+  html[data-skin="apple"] .statusbar,
+  html[data-skin="apple"] .tabbar,
+  html[data-skin="apple"] .list-head,
+  html[data-skin="apple"] .pane-status,
+  html[data-skin="apple"] .context-menu,
+  html[data-skin="apple"] .submenu,
+  html[data-skin="apple"] .dialog,
+  html[data-skin="apple"] .tree-tip,
+  html[data-skin="apple"] .toast { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  html[data-skin="apple"][data-theme="light"] .menubar,
+  html[data-skin="apple"][data-theme="light"] .sidebar,
+  html[data-skin="apple"][data-theme="light"] .statusbar { background: var(--panel); }
+  html[data-skin="apple"][data-theme="dark"]  .menubar,
+  html[data-skin="apple"][data-theme="dark"]  .sidebar,
+  html[data-skin="apple"][data-theme="dark"]  .statusbar { background: var(--panel); }
+}
+
+/* ============================================================
+   6. 菜单：macOS 原生菜单质感（菜单栏 / 下拉 / 右键 / 子菜单 / 选择器）
+   仅作用于 data-skin=apple，不改变 DOM 结构与菜单定位逻辑。
+   ============================================================ */
+/* 菜单栏稍高一点、标题项字重更接近 Finder */
+html[data-skin="apple"] .menubar { height: 30px; }
+html[data-skin="apple"] .menu-top {
+  border-radius: 6px; font-weight: 500; letter-spacing: .005em;
+}
+html[data-skin="apple"] .menu-top:hover { background: var(--panel-3); color: var(--text); }
+html[data-skin="apple"] .menu-top.open,
+html[data-skin="apple"] .menu-top.open:hover { background: var(--accent); color: var(--accent-text); }
+
+/* 品牌图标：macOS 圆角方块 + 克制石墨渐变 + 内高光，像一枚 app icon */
+html[data-skin="apple"] .menubar .brand-mark {
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, .16);
+  background: linear-gradient(160deg, var(--accent-hover), var(--accent));
+  color: var(--accent-text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .3), 0 1px 2px rgba(0, 0, 0, .18);
+}
+html[data-skin="apple"] .menubar .brand-mark .ic svg {
+  width: 17px; height: 17px; stroke-width: 2;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .16));
+}
+
+/* 弹出容器：更大圆角 + 亮边高光 + 从触发点 materialize 展开。
+   元素从 display:none→block 时 animation 自动重播，placeMenu 逻辑不变。 */
+html[data-skin="apple"] .context-menu {
+  padding: 5px; border-radius: 11px;
+  animation: fm-apple-menu-in .18s var(--apple-ease);
+  transform-origin: top left;
+}
+html[data-skin="apple"][data-theme="light"] .context-menu { border-color: rgba(0, 0, 0, .08); }
+html[data-skin="apple"][data-theme="dark"]  .context-menu { border-color: rgba(255, 255, 255, .13); }
+@keyframes fm-apple-menu-in {
+  from { opacity: 0; transform: scale(.95) translateY(-3px); }
+  to   { opacity: 1; transform: none; }
+}
+
+/* 菜单项：圆角胶囊 hover、pointer-down 即反馈、快捷键右对齐淡灰 */
+html[data-skin="apple"] .mi {
+  height: 27px; padding: 0 9px; border-radius: 6px; gap: 9px;
+  font-weight: 500;
+}
+html[data-skin="apple"] .mi:hover,
+html[data-skin="apple"] .submenu .mi.active-hover {
+  background: var(--accent); color: var(--accent-text);
+}
+html[data-skin="apple"] .mi:active { transform: scale(.985); }
+html[data-skin="apple"] .mi .mk {
+  color: var(--text-3); font-weight: 400; letter-spacing: .01em;
+}
+html[data-skin="apple"] .mi:hover .mk { color: var(--accent-text); opacity: .82; }
+html[data-skin="apple"] .mi.danger { color: var(--red); }
+html[data-skin="apple"] .mi.danger:hover { background: var(--red); color: #fff; }
+html[data-skin="apple"] .mi.has-sub::after { font-size: 16px; }
+
+/* 菜单图标槽：统一宽度、次级灰度、hover 随文字转白 */
+html[data-skin="apple"] .mi .mi-ic,
+html[data-skin="apple"] .mi .mi-ic-space { width: 17px; flex-basis: 17px; }
+html[data-skin="apple"] .mi .mi-ic { color: var(--text-2); }
+html[data-skin="apple"] .mi:hover .mi-ic { color: var(--accent-text); }
+
+/* 分隔线：两端渐隐的细线，比实心横线轻 */
+html[data-skin="apple"] .msep {
+  height: 1px; margin: 5px 8px;
+  background: linear-gradient(90deg, transparent, var(--line-strong) 12%, var(--line-strong) 88%, transparent);
+}
+
+/* 子菜单 / 点击式选择器：圆角与控件统一 */
+html[data-skin="apple"] .submenu,
+html[data-skin="apple"] .tag-menu,
+html[data-skin="apple"] .swatch-menu { border-radius: 11px; }
+html[data-skin="apple"] .picker-row,
+html[data-skin="apple"] .picker-done { border-radius: 6px; }
+html[data-skin="apple"] .picker-search { border-radius: 7px; }
+html[data-skin="apple"] .picker-x { border-radius: 5px; }
+html[data-skin="apple"] .picker-row:hover { background: var(--accent); color: var(--accent-text); }
+html[data-skin="apple"] .picker-row.on { color: var(--accent); }
+html[data-skin="apple"] .picker-done { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+html[data-skin="apple"] .picker-done:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+
+/* ============================================================
+   7. 图标：SF Symbols 观感（仅视觉，路径/DOM 不变）
+   CSS 的 stroke-width 覆盖 SVG 的 presentation attribute，
+   让线性图标更饱满、端点更圆，贴近 SF Symbols 的 Regular 权重。
+   ============================================================ */
+html[data-skin="apple"] .ic svg {
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* 语义色分级：目录/文档=蓝，链接=紫，图片/视频=红，音乐=紫 */
+html[data-skin="apple"] .fico.dir,
+html[data-skin="apple"] .fico.doc { color: var(--accent); }
+html[data-skin="apple"] .fico.link { color: var(--purple); }
+html[data-skin="apple"] .fico.image,
+html[data-skin="apple"] .fico.video { color: var(--red); }
+html[data-skin="apple"] .fico.music { color: var(--purple); }
+
+/* Finder 式文件夹：克制石墨渐变胶囊 + 内高光，浅色图标 */
+html[data-skin="apple"] .fico.dir {
+  background: linear-gradient(160deg, var(--accent-hover), var(--accent));
+  color: var(--accent-text); border-radius: 5px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .3), 0 1px 2px rgba(0, 0, 0, .14);
+}
+html[data-skin="apple"] .fico.dir .ic svg { stroke-width: 2; }
+/* 选中行上是实底，胶囊改为半透明前景，避免同色压叠 */
+html[data-skin="apple"] .row.selected .fico.dir { background: var(--accent-text); opacity: .2; box-shadow: none; }
+
+/* 选中态图标随文字转白（继承 currentColor，无需逐图标指定） */
+html[data-skin="apple"] .row.selected .fico,
+html[data-skin="apple"] .tree-node.active .tn-ic,
+html[data-skin="apple"] .side-item.on .ic,
+html[data-skin="apple"] .quick-chip.active .ic { color: var(--accent-text); }
+
+/* 侧栏/快捷入口图标：激活态轻微提亮，非激活态次级灰 */
+html[data-skin="apple"] .sidebar .tn-ic .ic,
+html[data-skin="apple"] .quickbar .pic { color: var(--text-2); }
+
+/* ============================================================
+   8. 控件细部：按钮 / 输入框 / 标签页的 Apple 收口
+   ============================================================ */
+html[data-skin="apple"] .tbtn,
+html[data-skin="apple"] .icon-btn,
+html[data-skin="apple"] .nav-btn { border-radius: 7px; }
+html[data-skin="apple"] .tab { border-radius: 7px 7px 0 0; }
+html[data-skin="apple"] .sidebar-search,
+html[data-skin="apple"] .tb-search,
+html[data-skin="apple"] .picker-search { border-radius: 8px; }
+html[data-skin="apple"] .type-badge { border-radius: 5px; }
+
+/* ============================================================
+   9. 全面 Apple 化：顶栏 / 侧栏分组 / 目录树 / 标签页 / 面包屑 /
+      导航按钮 / 过滤框 / 列头 / 文件行 / 徽章 / 输入框 / 对话框。
+      全部仅改视觉（颜色/圆角/阴影/字重），不动 DOM 与布局尺寸。
+   ============================================================ */
+
+/* --- 顶栏：菜单栏图标与主题按钮的柔和胶囊 hover --- */
+html[data-skin="apple"] #themeBtn,
+html[data-skin="apple"] .menubar .icon-btn {
+  border-radius: 6px; color: var(--text-2);
+}
+html[data-skin="apple"] #themeBtn:hover,
+html[data-skin="apple"] .menubar .icon-btn:hover { background: var(--panel-3); color: var(--accent); }
+html[data-skin="apple"] .theme-glyph { color: var(--accent); }
+
+/* --- 快捷入口：盘符/位置胶囊更饱满，激活态石墨底 + 反色字 --- */
+html[data-skin="apple"] .quickbar { background: var(--bg-2); }
+html[data-skin="apple"] .quick-chip {
+  border-radius: 8px; color: var(--text-2);
+}
+html[data-skin="apple"] .quick-chip.active,
+html[data-skin="apple"] .quick-chip.place-chip.is-drive.active {
+  background: var(--accent); border-color: var(--accent); color: var(--accent-text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .14);
+}
+html[data-skin="apple"] .quick-chip.active .ic,
+html[data-skin="apple"] .quick-chip.active .pic,
+html[data-skin="apple"] .quick-chip.active .drive-letter { color: var(--accent-text); }
+html[data-skin="apple"] .quick-sep { background: var(--line); border-radius: 1px; }
+
+/* --- 侧栏分组标题：小号大写感的分组头 + 圆形计数徽章 --- */
+html[data-skin="apple"] .sidebar-label {
+  border-radius: 6px; font-weight: 600; color: var(--text-2);
+}
+html[data-skin="apple"] .sidebar-label .lb-ic { color: var(--accent); }
+html[data-skin="apple"] .sec-num {
+  background: var(--panel-3); border-radius: 999px;
+  padding: 0 5px; min-width: 16px; color: var(--text-2); font-weight: 600;
+}
+html[data-skin="apple"] .sec-add { border-radius: 6px; color: var(--text-3); }
+html[data-skin="apple"] .sec-add:hover { background: var(--accent); color: var(--accent-text); }
+
+/* --- 目录树/收藏树节点：圆角行、激活石墨胶囊、展开箭头圆润 --- */
+html[data-skin="apple"] .tree-node {
+  border-radius: 6px;
+}
+html[data-skin="apple"] .tree-node.active {
+  background: var(--accent); color: var(--accent-text); font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .12);
+}
+html[data-skin="apple"] .tree-node.active .tn-ic { color: var(--accent-text); }
+html[data-skin="apple"] .tree-node:hover:not(.active) { background: var(--panel-3); }
+html[data-skin="apple"] .side-item.on { border-radius: 6px; }
+html[data-skin="apple"] .tree-group .tn-label { color: var(--text-2); font-weight: 500; }
+
+/* --- 磁盘信息条：圆角进度条 --- */
+html[data-skin="apple"] .disk-info { color: var(--text-3); }
+html[data-skin="apple"] .disk-bar,
+html[data-skin="apple"] .disk-bar > i { border-radius: 999px; }
+
+/* --- 标签页：Finder 式胶囊标签，激活态上抬高亮 --- */
+html[data-skin="apple"] .tabbar { background: var(--bg-2); }
+html[data-skin="apple"] .tab {
+  border-radius: 8px 8px 0 0; color: var(--text-2);
+}
+html[data-skin="apple"] .tab.active {
+  background: var(--panel); color: var(--text);
+  box-shadow: 0 -1px 4px rgba(0, 0, 0, .05);
+}
+html[data-skin="apple"] .tab .tab-dot { box-shadow: 0 0 0 2px var(--panel); }
+html[data-skin="apple"] .tab-add {
+  border-radius: 8px 8px 0 0; color: var(--text-3);
+}
+html[data-skin="apple"] .tab-add:hover { background: var(--accent-soft); color: var(--accent); }
+
+/* --- 地址栏/面包屑：段与段之间柔和分隔，当前段加粗，下拉箭头圆润 --- */
+html[data-skin="apple"] .pane-addr { background: var(--panel); }
+html[data-skin="apple"] .pathbar {
+  background: var(--bg-2); border-radius: 8px; border-color: var(--line);
+}
+html[data-skin="apple"] .crumb { border-radius: 5px; color: var(--text-2); }
+html[data-skin="apple"] .crumb:hover { background: var(--panel-3); }
+html[data-skin="apple"] .crumb:last-of-type { color: var(--accent); font-weight: 600; }
+html[data-skin="apple"] .crumb-caret { border-radius: 5px; }
+html[data-skin="apple"] .crumb-caret:hover { background: var(--accent-soft); color: var(--accent); }
+html[data-skin="apple"] .crumb-sep { opacity: .5; }
+html[data-skin="apple"] .addr-btn { border-radius: 7px; color: var(--accent); }
+html[data-skin="apple"] .addr-btn:hover { background: var(--accent-soft); color: var(--accent-hover); }
+
+/* --- 导航按钮：圆角胶囊，禁用态更淡 --- */
+html[data-skin="apple"] .nav-btn { border-radius: 7px; color: var(--text-2); }
+html[data-skin="apple"] .nav-btn:hover { background: var(--panel-3); color: var(--accent); }
+html[data-skin="apple"] .nav-divider { background: var(--line); border-radius: 1px; }
+
+/* --- 过滤框：macOS 搜索框圆角，聚焦淡蓝描边 --- */
+html[data-skin="apple"] .filter-box {
+  background: var(--bg-2); border-radius: 8px; border-color: var(--line);
+}
+html[data-skin="apple"] .filter-box:focus-within {
+  border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft);
+}
+html[data-skin="apple"] .filter-ic { color: var(--accent); }
+html[data-skin="apple"] .filter-scope,
+html[data-skin="apple"] .clear-filter { border-radius: 5px; color: var(--text-3); }
+html[data-skin="apple"] .filter-scope:hover,
+html[data-skin="apple"] .clear-filter:hover { background: var(--panel-3); color: var(--accent); }
+html[data-skin="apple"] .filter-scope.on { background: var(--accent); color: var(--accent-text); }
+
+/* --- 列头：字距收敛，排序箭头用强调色 --- */
+html[data-skin="apple"] .list-head { color: var(--text-3); font-weight: 600; letter-spacing: .04em; }
+html[data-skin="apple"] .list-head [data-sort-key]::after { color: var(--accent); }
+
+/* --- 文件行：hover 淡底，选中石墨胶囊 + 反色字（Finder 点击态） --- */
+html[data-skin="apple"] .row { border-radius: 7px; }
+html[data-skin="apple"] .row:hover { background: var(--panel-3); }
+html[data-skin="apple"] .row.selected,
+html[data-skin="apple"] .row.selected:hover {
+  background: var(--accent); color: var(--accent-text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .13);
+}
+html[data-skin="apple"] .row.selected .r-name .label,
+html[data-skin="apple"] .row.selected .r-size,
+html[data-skin="apple"] .row.selected .r-time { color: var(--accent-text); }
+html[data-skin="apple"] .row.drop-target { border-radius: 7px; }
+html[data-skin="apple"] .list-more { border-radius: 8px; }
+
+/* --- 文件图标：SF 语义色更饱和，选中行白化避免蓝压蓝 --- */
+html[data-skin="apple"] .fico.doc { color: var(--accent); }
+html[data-skin="apple"] .fico.image { color: var(--red); }
+html[data-skin="apple"] .fico.video { color: var(--red); }
+html[data-skin="apple"] .fico.music { color: var(--purple); }
+html[data-skin="apple"] .fico.link { color: var(--purple); }
+html[data-skin="apple"] .fico.text { color: var(--text-2); }
+html[data-skin="apple"] .row.selected .fico { color: var(--accent-text); }
+html[data-skin="apple"] .row.selected .fico.dir { background: var(--accent-text); opacity: .22; }
+html[data-skin="apple"] .row.selected .type-badge {
+  background: var(--accent-text); border-color: var(--accent-text); color: var(--accent);
+}
+html[data-skin="apple"] .type-badge { color: var(--text-2); }
+
+/* --- 状态栏：细字 + 圆角 --- */
+html[data-skin="apple"] .pane-status,
+html[data-skin="apple"] .statusbar { color: var(--text-3); }
+
+/* --- 对话框：输入/下拉圆角，动作按钮主次分明 --- */
+html[data-skin="apple"] .dialog input,
+html[data-skin="apple"] .dialog textarea,
+html[data-skin="apple"] .dialog select { border-radius: 8px; }
+html[data-skin="apple"] .dialog input:focus,
+html[data-skin="apple"] .dialog textarea:focus,
+html[data-skin="apple"] .dialog select:focus {
+  border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
+}
+html[data-skin="apple"] .dialog .btn-primary,
+html[data-skin="apple"] .dialog .primary {
+  border-radius: 8px; background: var(--accent); border-color: var(--accent); color: var(--accent-text);
+}
+
+/* --- 树提示 / toast：圆角强化 --- */
+html[data-skin="apple"] .tree-tip { border-radius: 12px; }
+html[data-skin="apple"] .tree-tip .tq { border-radius: 7px; }
+html[data-skin="apple"] .toast { border-radius: 10px; font-weight: 500; }
+
+/* --- 菜单勾选槽：克制石墨 ✓，hover 转反色 --- */
+html[data-skin="apple"] .mi-check { color: var(--accent); }
+html[data-skin="apple"] .mi:hover .mi-check { color: var(--accent-text); }
+
+/* ============================================================
+   10. 快捷入口图标：Apple 风格「彩色圆角图标砖」
+       截图里的显示器/下载/文档/图片/音乐/视频/C/D/主页原本是纯灰线性图标，
+       tone-* 类此前无任何 CSS。这里给每个 tone 一个低饱和浅底 + 语义色图标，
+       类似 macOS Finder 侧栏 / iPadOS 小组件图标：圆角、克制、可辨识。
+       只加视觉，不改 DOM 与尺寸（沿用 .pic 的 16px svg）。
+   ============================================================ */
+html[data-skin="apple"] .quick-chip.place-chip .pic {
+  width: 24px; height: 24px; border-radius: 7px;
+  display: inline-flex; align-items: center; justify-content: center;
+  flex: 0 0 24px;
+}
+html[data-skin="apple"] .quick-chip.place-chip .pic .ic svg { width: 15px; height: 15px; stroke-width: 2; }
+/* 默认 / 灰：石墨淡底 */
+html[data-skin="apple"] .quick-chip.place-chip .pic.tone-gray,
+html[data-skin="apple"] .quick-chip.place-chip .pic:not([class*="tone-"]) {
+  background: var(--accent-soft); color: var(--text-2);
+}
+/* 文档：琥珀 */
+html[data-skin="apple"] .quick-chip.place-chip .pic.tone-orange {
+  background: var(--amber-soft); color: var(--amber);
+}
+/* 图片：低饱和玫瑰 */
+html[data-skin="apple"] .quick-chip.place-chip .pic.tone-pink {
+  background: var(--red-soft); color: var(--red);
+}
+/* 音乐：灰紫 */
+html[data-skin="apple"] .quick-chip.place-chip .pic.tone-red {
+  background: var(--purple-soft); color: var(--purple);
+}
+/* 视频：灰紫 */
+html[data-skin="apple"] .quick-chip.place-chip .pic.tone-purple {
+  background: var(--purple-soft); color: var(--purple);
+}
+/* 盘符：石墨描边砖 + 深色字母，克制统一 */
+html[data-skin="apple"] .quick-chip.place-chip.is-drive {
+  border-color: var(--accent-line);
+}
+html[data-skin="apple"] .quick-chip.place-chip.is-drive .drive-letter {
+  color: var(--text-2);
+}
+/* 激活态：图标砖转半透明反色，与石墨激活胶囊相融 */
+html[data-skin="apple"] .quick-chip.active .pic {
+  background: var(--accent-text); color: var(--accent);
+}
+html[data-skin="apple"] .quick-chip.active .pic .ic svg { color: inherit; }
+
+/* --- 文件行实心文件夹：低饱和描边砖，不再是高饱和蓝块 --- */
+html[data-skin="apple"] .fico.dir {
+  background: var(--accent-soft); color: var(--accent);
+  border-radius: 5px; box-shadow: none;
+}
+html[data-skin="apple"] .fico.dir .ic svg { stroke-width: 1.9; }
+/* 用户自定义目录色（内联 color）保留，但去掉重投影、保持克制 */
+html[data-skin="apple"] .fico.dir[style*="color"] { box-shadow: none; }

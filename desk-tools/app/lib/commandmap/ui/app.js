@@ -440,7 +440,7 @@
     clearTimeout(persistTimer);
     const settings = Object.assign({}, state.settings);
     // 选中态是导航状态的一部分：总览统计(selectedId=null)与各命令详情都要落盘，
-    // 否则重启后回到详情页，与 Qt 版「尊重存档」的口径不一致。
+    // 否则重启后回到详情页，与「尊重存档」的口径不一致。
     settings.nav = Object.assign({}, state.nav, { selected_id: state.selectedId });
     settings.ui = Object.assign({}, state.ui, {
       tagExpanded: state.tagExpanded,
@@ -2335,7 +2335,7 @@
     $('#skipTimeout').checked = state.skipTimeout;
     ensureSetSids(allSets(), '');
     // 尊重存档：有导航存档时 selected_id=null 表示用户主动停在总览统计页；
-    // 首次启动（无存档）才自动选中第一条命令。与 Qt 版同口径。
+    // 首次启动（无存档）才自动选中第一条命令。
     const hadSavedNav = !!(nav.filter && nav.filter.kind);
     const saved = state.nav.selected_id;
     if (hadSavedNav) {

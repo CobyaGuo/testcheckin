@@ -313,7 +313,7 @@ def _valid_tags(info):
 
 
 def _bool_map(value):
-    """UI 展开状态允许 dict 或 JSON 字符串（QWebChannel 侧统一传字符串）。"""
+    """UI 展开状态允许 dict 或 JSON 字符串（前端桥接侧统一传字符串）。"""
     if isinstance(value, str):
         try:
             value = json.loads(value)

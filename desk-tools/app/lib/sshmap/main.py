@@ -7,8 +7,8 @@ Windows 强制 WebView2：
 - 启动前检测 Runtime（注册表 + 目录双保险），缺失则原生提示并退出；
 - gui='edgechromium' 强制 WebView2，绝不回退 MSHTML/IE 内核。
 
-旧 PySide6 版 UI 已备份到 pytool/backup/sshmap_qt_baseline/；后端纯数据层
-（common/config/exportdoc）与会话层（terminal）逐步复用。
+界面为 pywebview 承载的本地 HTML/CSS/JS；后端纯数据层（common/config/exportdoc）
+与会话层（terminal）均为纯 Python。
 """
 import json
 import os

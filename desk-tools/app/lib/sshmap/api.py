@@ -6,7 +6,7 @@
 - 后端推送走 window.evaluate_js 调前端全局回调 window.__smEmit；
 - Signal 兼容层：.connect(cb) 本地订阅（测试可用），.emit(*args) 同时推前端。
 
-数据层复用纯 Python 模块：common / config / exportdoc / terminal（均已去 Qt）。
+数据层复用纯 Python 模块：common / config / exportdoc / terminal。
 Api 由三个 mixin 组合：StoreMixin（配置 CRUD）、SessionMixin（会话编排），
 本类负责宿主注入、bootstrap 与前端显式调用的方法（pywebview 只暴露公开方法，
 故所有前端可调用方法均在此定义或由 mixin 继承）。

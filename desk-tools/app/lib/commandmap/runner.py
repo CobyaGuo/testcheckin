@@ -13,7 +13,7 @@ from pathlib import Path
 
 # 注意：本模块被入口脚本以「pythonw CommandMap.pyw --cmdpanel-runner」方式
 # 作为全局 commandmap 包导入，顶层没有 ..common 可用。这里刻意不 import
-# commandmap.common（其回退链会触发 lib.common 的 Qt 图标模块）；runner 的全部
+# commandmap.common（其回退链会触发公共图标模块，进而依赖 PySide6）；runner 的全部
 # 逻辑只用标准库，去掉这条死导入后代理进程在无 PySide6 环境也能独立运行。
 
 RUNNER_FLAG = "--cmdpanel-runner"   # 唯一定义：入口从本模块导入，避免多源握手常量
@@ -159,7 +159,7 @@ def runner_main(payload):
 
 if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == RUNNER_FLAG:
     # 仅 direct/-m 启动路径自执行；被入口 import 时不能抢跑代理分支。
-    runner_main(sys.argv[2])   # 不导入 Qt、不创建 QApplication
+    runner_main(sys.argv[2])   # 只用标准库，不引入 GUI 框架
     sys.exit(0)
 class OutputDecoder:
     """增量解码子进程输出：先试 UTF-8，失败回退系统本地编码（中文 Windows 为 GBK）。

@@ -16,8 +16,8 @@ fi
 echo "[1/3] 升级 pip ..."
 $PY -m pip install --upgrade pip
 
-echo "[2/3] 安装运行依赖（app/requirements.txt）..."
-$PY -m pip install -r app/requirements.txt
+echo "[2/3] 安装运行依赖（requirements.txt）..."
+$PY -m pip install -r requirements.txt
 
 echo "[3/3] 校验依赖 ..."
 $PY -c "import webview, paramiko, PySide6; print('  pywebview', webview.__version__); print('  paramiko', paramiko.__version__); print('  PySide6  OK')"

@@ -72,6 +72,8 @@
 .icon-btn:hover { background: var(--panel-3); color: var(--text); }
 .theme-glyph { font-size: 14px; color: var(--accent); }
 
+/* 苹果风格开关已移入「视图」菜单的勾选项（.mi-check），不再有右上角胶囊开关。 */
+
 /* ---------- 快捷入口行：纯图标，无文字 ---------- */
 .quickbar {
   height: 38px; flex: 0 0 38px;
@@ -287,7 +289,7 @@
 .tab {
   position: relative;
   min-width: 0; max-width: none; height: 28px;
-  flex: 0 0 auto; /* 实际宽度由 app.js 按每行数量直接计算，避免 calc 中变量除法在 WebEngine 下失效 */
+  flex: 0 0 auto; /* 实际宽度由 app.js 按每行数量直接计算，避免 calc 中变量除法在 WebView2 下失效 */
   display: flex; align-items: center; gap: 5px;
   padding: 0 7px;
   border: 1px solid var(--line-soft); border-bottom-color: transparent;
@@ -414,7 +416,7 @@
   -webkit-appearance: none; appearance: none;
   background: transparent; color: var(--text); font-size: 11px;
 }
-/* WebEngine 会在聚焦 text input 时画蓝色 focus ring，强制清除 */
+/* WebView2 会在聚焦 text input 时画蓝色 focus ring，强制清除 */
 .filter-input:focus, .filter-input:focus-visible {
   outline: none !important; border: 0 !important;
   box-shadow: none !important; -webkit-focus-ring-color: transparent;
@@ -584,6 +586,10 @@
   font-size: 12px; color: var(--text); cursor: pointer;
 }
 .mi:hover { background: var(--accent); color: var(--accent-text); }
+/* 菜单勾选槽：macOS 风格，勾选态显示 ✓，未勾选留空占位保证图标对齐 */
+.mi-check { width: 12px; flex: 0 0 12px; text-align: center; color: var(--accent); font-weight: 700; }
+/* hover 时勾选符继承 .mi:hover 的 --accent-text（蓝底白字），无需另设颜色 */
+.mi-check.on { opacity: 1; }
 .mi .mk { margin-left: auto; font-size: 11px; opacity: .9; }
 .mi.danger { color: var(--red); }
 .mi.danger:hover { background: var(--red); color: var(--on-red); }

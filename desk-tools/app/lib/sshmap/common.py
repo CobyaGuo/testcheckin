@@ -15,9 +15,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-# pywebview 版：本模块是纯数据/算法底座，不依赖任何 GUI 框架。
-# 旧 Qt 版在这里残留了一整批 PySide6 import（实际代码零使用），已移除，
-# 使后端可在无 PySide6 的离线测试环境直接导入。
+# 本模块是纯数据/算法底座，不依赖任何 GUI 框架，
+# 可在无 PySide6 的离线测试环境直接导入。
 
 try:
     from ..common.logfile import DEFAULT_LOG_MAX_BYTES, RotatingLogFile

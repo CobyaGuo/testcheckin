@@ -1,5 +1,5 @@
-/* FileMap New 前端逻辑
-   - 通过 QWebChannel 调用 api；后端信号推结果
+/* FileMap 前端逻辑
+   - 通过 window.pywebview.api 调用后端；后端经 __fmEmit 推结果
    - 双栏各自维护路径/历史/选择/筛选；拖放复制移动；键盘操作；右键菜单
    - 交互遵循 apple-design：spring 动效、pointer-down 反馈、可打断 */
 (function () {
@@ -309,6 +309,8 @@
     applyTheme(boot.theme || 'dark');
     document.documentElement.style.setProperty('--nav-w', (boot.navWidth || 220) + 'px');
     const uiCfg = boot.ui || {};
+    // 苹果风格默认开启；仅当用户显式保存过 'standard' 才回退经典风格
+    applySkin(uiCfg.appleSkin !== 'standard', false);
     applyFontScale(uiCfg.fontScale || 100);
     state.sidebarView = uiCfg.sidebarView === 'dir' ? 'dir' : 'fav';
     state.treeExpanded = parseBoolMap(uiCfg.treeExpanded);
@@ -1533,8 +1535,8 @@
     return p.path || (boot && boot.home) || '';
   }
 
-  // 复制文本：Qt 后端 + 浏览器 API 双写，任一成功即可；返回是否成功。
-  // 只写 Qt 剪贴板在某些 WebEngine 环境下会被页面侧覆盖，故两侧都尝试。
+  // 复制文本：pywebview 后端 + 浏览器 API 双写，任一成功即可；返回是否成功。
+  // 只写系统剪贴板在某些 WebView2 环境下会被页面侧覆盖，故两侧都尝试。
   async function copyText(text) {
     let ok = false;
     try {
@@ -1946,7 +1948,7 @@
     let perRow = Math.max(1, Math.floor((avail + 6) / 123)); // 目标标签宽 120px
     if (Math.ceil(slots / perRow) > 3) perRow = Math.ceil(slots / 3);
     bar.style.setProperty('--tab-per-row', String(perRow));
-    // 直接把每行宽度写成具体 calc，避免 CSS 变量参与除法在 WebEngine 下被判定为无效值，
+    // 直接把每行宽度写成具体 calc，避免 CSS 变量参与除法在 WebView2 下被判定为无效值，
     // 导致所有标签退回内容宽度、挤在同一行。
     const tabBasis = `calc((100% - 30px - ${(perRow - 1) * 3}px) / ${perRow})`;
     pane.tabs.forEach((t, i) => {
@@ -3031,6 +3033,7 @@
     // 顶栏按钮
     $$('.tbtn').forEach(b => b.addEventListener('click', () => runAction(b.dataset.act)));
     $('#themeBtn').addEventListener('click', toggleTheme);
+    // 苹果风格开关已移入「视图」菜单（act=appleskin），由 menuAction 分发到 toggleSkin
 
     // 侧栏搜索：常驻搜索框，过滤收藏树各分区；输入时切到收藏树方便看到命中结果
     const sbInput = $('#sidebarSearchInput'), sbClear = $('#sidebarSearchClear');
@@ -3350,7 +3353,7 @@
     window.addEventListener('resize', () => { saveWindow(); renderAllTabBars(); });
   }
 
-  // QWebEngine 内部拖拽用的自定义 MIME（跨栏拖放识别），uri-list 供拖出到资源管理器/其他程序
+  // WebView2 内部拖拽用的自定义 MIME（跨栏拖放识别），uri-list 供拖出到资源管理器/其他程序
   const MIME_INTERNAL = 'application/x-filemap-paths';
   const MIME_LINK = 'application/x-filemap-link';
   const toUri = (p) => {
@@ -3528,6 +3531,20 @@
     const next = cur === 'dark' ? 'light' : 'dark';
     applyTheme(next);
     fire('setTheme', next);
+  }
+  // 苹果风格皮肤：与明暗主题正交，只叠加视觉层，不改 DOM/布局/功能。
+  // 默认开启。唯一入口：同步写 html[data-skin] + localStorage + 后端 UI 偏好；
+  // 开关已移入「视图」菜单的勾选项（act=appleskin），由菜单勾选态反映当前值。
+  function applySkin(on, persist) {
+    const apple = !!on;
+    document.documentElement.setAttribute('data-skin', apple ? 'apple' : 'standard');
+    try { localStorage.setItem('desktools-skin-filemap', apple ? 'apple' : 'standard'); } catch (e) {}
+    if (persist) fire('setUiPref', 'appleSkin', apple ? 'apple' : 'standard');
+  }
+  function toggleSkin() {
+    const on = document.documentElement.getAttribute('data-skin') !== 'apple';
+    applySkin(on, true);
+    toast(on ? '苹果风格已开启' : '已恢复经典风格');
   }
   function syncHiddenLabel() {
     const b = $('#hiddenToggle');
@@ -3752,7 +3769,12 @@
       if (it.sep) { const s = document.createElement('div'); s.className = 'msep'; menu.appendChild(s); return; }
       const el = document.createElement('div');
       el.className = 'mi' + (it.disabled ? ' disabled' : '') + (it.danger ? ' danger' : '');
-      el.innerHTML = menuLabelHtml(it) + (it.key ? `<span class="mk">${esc(it.key)}</span>` : '');
+      // 勾选项：appleSkin 跟随 data-skin，showHidden 跟随 state；与 macOS 菜单勾选态一致
+      const checked = it.check === 'appleSkin'
+        ? (document.documentElement.getAttribute('data-skin') === 'apple')
+        : it.check === 'showHidden' ? !!state.showHidden : false;
+      const checkHtml = it.check ? `<span class="mi-check${checked ? ' on' : ''}">${checked ? '✓' : ''}</span>` : '';
+      el.innerHTML = checkHtml + menuLabelHtml(it) + (it.key ? `<span class="mk">${esc(it.key)}</span>` : '');
       if (!it.disabled) el.addEventListener('click', () => {
         menu.style.display = 'none';
         if (onAction) onAction(it.act, it);
@@ -3778,6 +3800,7 @@
     switch (act) {
       case 'refresh': refreshPane(state.active); return;
       case 'hidden': toggleHidden(); return;
+      case 'appleskin': toggleSkin(); return;
       case 'preview': quickPreview(); return;
       case 'search': openSearchWindow(); return;
       case 'addfav': addCurrentToFavorites(); return;
@@ -3970,7 +3993,7 @@
       if (!r.entries || !r.entries.length) resultsEl.innerHTML = '<div style="padding:14px;color:var(--text-3)">未匹配</div>';
       if (r.truncated) toast('结果过多，已截断', 'warn');
     };
-    // QWebChannel 无法取消订阅，用标志位过滤
+    // 信号回调需显式 disconnect，关闭时解绑避免重复推送
     api.jobResult.connect(resultHandler);
     const origClose = close;
     scrim.addEventListener('click', () => { try { api.jobResult.disconnect(resultHandler); } catch (_) {} });

@@ -10,11 +10,15 @@
   try {
     var t = localStorage.getItem('desktools-theme-filemap');
     if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+    var s = localStorage.getItem('desktools-skin-filemap');
+    // 苹果风格默认开启；仅当用户显式选择经典风格（standard）时才回退
+    if (s !== 'standard') document.documentElement.setAttribute('data-skin', 'apple');
   } catch (e) {}
 })();
 </script>
 <link rel="stylesheet" href="../../ui-common/theme.css">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="apple.css">
 </head>
 <body>
 <div class="app" id="app">
@@ -31,7 +35,7 @@
       <button class="menu-top" data-menu="help">帮助</button>
     </div>
     <div class="menubar-spacer"></div>
-    <button class="icon-btn small" id="moreBtn" title="更多工具" data-ico="more"></button>
+    <!-- 苹果风格开关已移入「视图」菜单（勾选项）；三点「更多」已移除，功能全部在菜单栏 -->
     <button class="icon-btn small" id="themeBtn" title="切换主题 (⌘/Ctrl+⇧+L)" data-ico="theme"></button>
   </div>
 
