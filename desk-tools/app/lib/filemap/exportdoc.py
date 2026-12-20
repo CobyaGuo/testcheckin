@@ -1,137 +1,119 @@
 # -*- coding: utf-8 -*-
-"""FileMap：把目录收藏/标签/链接/智能文件夹聚合成「可读文档」结构。
+"""filemap 目录手册导出：Markdown / 单文件 HTML。
 
-只做导出，不参与快照导入。「目录详细结构」按界面口径展开：常用目录 +
-收藏集（含层级）、标签树（含每标签下的文件/链接）、虚拟链接、智能文件夹、
-当前标签页路径。路径失效沿用 maintenance.GHOST_TEXT 标注。
+把常用目录、收藏集、标签、链接、智能文件夹整理成可读文档。纯字符串拼接，
+无 Qt 依赖，便于离屏测试。HTML 走语义令牌配色，明暗自适应。
 """
-import os
-
-try:
-    from ..common import docgen
-except ImportError:                       # 顶层 filemap 导入路径
-    from common import docgen
-from . import tags as _tags
-
-try:
-    from .maintenance import GHOST_TEXT, scan_invalid
-except ImportError:                       # 独立导入兜底
-    GHOST_TEXT = "⚠ 已不存在"
-    scan_invalid = None
+import datetime
+import html
 
 
-def _ghost(cfg, path, exists, cache):
-    key = str(path or "")
-    if key not in cache:
-        try:
-            cache[key] = not bool(_tags.alive(cfg, key, exists))
-        except Exception:
-            cache[key] = True
-    return cache[key]
+def _esc(s):
+    return html.escape(str(s or ""))
 
 
-def _fav_collections(cfg):
-    """返回 [(集合名, 条目列表)]；常用目录用空名表示。"""
-    out = [("", cfg.get("favorites") or [])]
-    sets = cfg.get("fav_sets") or {}
-    if isinstance(sets, dict):
-        out.extend((str(k), v) for k, v in sets.items())
-    return [(name, items) for name, items in out if isinstance(items, list)]
+def build_markdown(cfg):
+    lines = ["# FileMap 目录手册", ""]
+    lines.append("> 导出时间：%s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
+    lines.append("")
+    # 常用目录
+    lines.append("## 常用目录")
+    favs = cfg.get("favorites", [])
+    if favs:
+        for f in favs:
+            lines.append("- **%s**：`%s`" % (f.get("name", ""), f.get("path", "")))
+    else:
+        lines.append("（无）")
+    lines.append("")
+    # 收藏集（层级用缩进）
+    lines.append("## 收藏集")
+    sets = cfg.get("favSets", {})
+    if sets:
+        for name in sorted(sets):
+            depth = name.count("/")
+            lines.append("%s- **%s**" % ("  " * depth, name.split("/")[-1]))
+            for p in sets[name]:
+                lines.append("%s  - `%s`" % ("  " * depth, p))
+    else:
+        lines.append("（无）")
+    lines.append("")
+    # 标签（层级转标题）
+    lines.append("## 标签")
+    defs = cfg.get("tagDefs", {})
+    file_tags = cfg.get("fileTags", {})
+    if defs:
+        for name in sorted(defs):
+            info = defs[name]
+            count = sum(1 for marks in file_tags.values()
+                        if any(m.get("t") == name or str(m.get("t", "")).startswith(name + "/") for m in marks))
+            lines.append("### %s" % name)
+            lines.append("%s- 颜色：%s ｜ 文件数：%d" % ("  " * name.count("/"), info.get("color", ""), count))
+            if info.get("note"):
+                lines.append("%s- 说明：%s" % ("  " * name.count("/"), info["note"]))
+            # 失效项
+            import os
+            for path, marks in file_tags.items():
+                if any(m.get("t") == name for m in marks) and not os.path.exists(path):
+                    lines.append("%s- ⚠️ 已不存在：`%s`" % ("  " * name.count("/"), path))
+    else:
+        lines.append("（无）")
+    lines.append("")
+    # 链接
+    lines.append("## 虚拟链接")
+    links = cfg.get("links", [])
+    if links:
+        for l in links:
+            lines.append("- **%s**：%s" % (l.get("name", ""), l.get("url", "")))
+            if l.get("note"):
+                lines.append("  - 说明：%s" % l["note"])
+    else:
+        lines.append("（无）")
+    lines.append("")
+    # 智能文件夹
+    lines.append("## 智能文件夹")
+    smarts = cfg.get("smarts", [])
+    if smarts:
+        for s in smarts:
+            lines.append("- **%s**：范围 `%s` ｜ 查询 `%s`" %
+                         (s.get("name", ""), s.get("scope", ""), s.get("query", "")))
+    else:
+        lines.append("（无）")
+    return "\n".join(lines) + "\n"
 
 
-def build_document(cfg, exists=None):
-    """返回 docgen.Doc。exists 可注入（离屏测试用假函数，默认真实磁盘）。"""
-    cfg = cfg if isinstance(cfg, dict) else {}
-    exists = exists or os.path.exists
-    defs = cfg.get("tag_defs") or {}
-    defs = defs if isinstance(defs, dict) else {}
-    ftags = cfg.get("file_tags") or {}
-    ftags = ftags if isinstance(ftags, dict) else {}
-    links = [x for x in (cfg.get("links") or []) if isinstance(x, dict)]
-    smarts = [x for x in (cfg.get("smart_folders") or []) if isinstance(x, dict)]
-    cache = {}
-    ghost_rows = scan_invalid(cfg, exists) if scan_invalid is not None else []
-    n_ghost = len(ghost_rows) if isinstance(ghost_rows, list) else 0
-
-    doc = docgen.Doc("FileMap 目录与标签手册", "收藏目录、标签层级、虚拟链接与智能文件夹",
-                     app="FileMap")
-    doc.meta_line("收藏目录 %d 个" % sum(len(items) for _n, items in _fav_collections(cfg)))
-    doc.meta_line("标签 %d 个" % len(defs))
-    doc.meta_line("文件标签记录 %d 条" % len(ftags))
-    doc.meta_line("虚拟链接 %d 个" % len(links))
-    doc.meta_line("智能文件夹 %d 个" % len(smarts))
-    doc.meta_line("失效项 %d 条" % n_ghost)
-
-    doc.section("概览").note(
-        "路径来自当前电脑的收藏与标签配置；%s 的条目在原位置已找不到，"
-        "可能是文件被移动而非删除。文档仅作盘点与参考，不修改任何文件。" % GHOST_TEXT)
-
-    sec = doc.section("目录结构 / 收藏")
-    for name, items in _fav_collections(cfg):
-        label = name or "常用目录"
-        good = [f for f in items if isinstance(f, dict)]
-        doc.section("%s（%d 个）" % (label, len(good)), 3)
-        if not good:
-            sec.p("（空）")
-            continue
-        rows = []
-        for fav in good:
-            path = str(fav.get("path") or "")
-            rows.append([str(fav.get("name") or os.path.basename(path) or path),
-                         path + (" " + GHOST_TEXT if _ghost(cfg, path, exists, cache) else "")])
-        sec.table(["名称", "路径"], rows)
-
-    sec = doc.section("标签层级")
-    names = sorted(defs, key=lambda n: (n.count("/"), n))
-    if not names:
-        sec.p("（暂无标签）")
-    for name in names:
-        info = defs.get(name)
-        note = info.get("note", "") if isinstance(info, dict) else ""
-        sec.p("%s%s" % (name, " — %s" % note if note else ""))
-        matched = [p for p, recs in ftags.items()
-                   if isinstance(recs, (list, tuple))
-                   and any(isinstance(r, dict) and str(r.get("t", "")) == name for r in recs)]
-        if not matched:
-            sec.p("（该标签下无直接文件）")
-            continue
-        rows = []
-        for path in sorted(matched, key=lambda p: (_ghost(cfg, p, exists, cache), str(p).lower())):
-            rec = next((r for r in ftags[path]
-                        if isinstance(r, dict) and str(r.get("t", "")) == name), {})
-            link_note = _tags.link_note(cfg, path)
-            rows.append([os.path.basename(str(path)) or str(path), str(path),
-                         str(link_note or ""),
-                         GHOST_TEXT if _ghost(cfg, path, exists, cache) else "有效"])
-        sec.table(["名称", "路径", "说明", "状态"], rows)
-
-    sec = doc.section("虚拟链接")
-    if not links:
-        sec.p("（暂无虚拟链接）")
-    sec.table(["名称", "地址", "说明", "标签"], [
-        [str(link.get("name") or ""), str(link.get("url") or ""), str(link.get("note") or ""),
-         "、".join(str(t) for t in (_tags.names_for(cfg, link.get("path")) or []))]
-        for link in links])
-
-    sec = doc.section("智能文件夹")
-    if not smarts:
-        sec.p("（暂无智能文件夹）")
-    sec.table(["名称", "搜索范围", "条件"], [
-        [str(s.get("name") or ""), str(s.get("scope") or ""), str(s.get("query") or "全部")]
-        for s in smarts])
-
-    sec = doc.section("当前打开的目录")
-    panes = cfg.get("panes") or []
-    for idx, pane in enumerate(panes if isinstance(panes, list) else []):
-        tabs = pane.get("tabs", []) if isinstance(pane, dict) else []
-        paths = [str(t.get("path") or "") for t in tabs if isinstance(t, dict)]
-        if paths:
-            sec.bullets(["第 %d 栏：%s" % (idx + 1, " | ".join(paths))])
-    return doc
-
-
-def render(cfg, fmt="html", template=None, exists=None):
-    """一步构建 + 渲染，返回字符串。"""
-    doc = build_document(cfg, exists=exists)
-    return docgen.render_html(doc, template=template) if fmt == "html" \
-        else docgen.render_markdown(doc)
+def build_html(cfg, title="FileMap 目录手册"):
+    md = build_markdown(cfg)
+    # 极简 MD → HTML（标题/列表/粗体/代码/警示），够用且单文件
+    import re
+    out = []
+    for line in md.split("\n"):
+        if line.startswith("# "):
+            out.append("<h1>%s</h1>" % _esc(line[2:]))
+        elif line.startswith("## "):
+            out.append("<h2>%s</h2>" % _esc(line[3:]))
+        elif line.startswith("### "):
+            out.append("<h3>%s</h3>" % _esc(line[4:]))
+        elif line.startswith("> "):
+            out.append("<blockquote>%s</blockquote>" % _esc(line[2:]))
+        elif line.lstrip().startswith("- "):
+            indent = len(line) - len(line.lstrip())
+            text = line.lstrip()[2:]
+            text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
+            text = re.sub(r"`(.+?)`", r"<code>\1</code>", text)
+            out.append('<div class="li" style="padding-left:%dpx">%s</div>' % (indent * 8, text))
+        elif line.strip():
+            out.append("<p>%s</p>" % _esc(line))
+    body = "\n".join(out)
+    return """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%s</title><style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#1c1f26;--accent:#0a84ff;--muted:#6b7280;--code:#f2f3f7}
+@media(prefers-color-scheme:dark){:root{--bg:#151821;--fg:#eef1f7;--accent:#0a84ff;--muted:#98a0ac;--code:#232836}}
+body{font:14px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+max-width:860px;margin:0 auto;padding:32px 24px;background:var(--bg);color:var(--fg)}
+h1{font-size:28px;margin:0 0 6px}h2{font-size:19px;margin:28px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--muted)}
+h3{font-size:15px;margin:16px 0 4px}blockquote{color:var(--muted);margin:0 0 16px}
+.li{padding:2px 0}code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:12px}
+strong{color:var(--accent)}p{margin:4px 0}</style></head><body>
+%s</body></html>
+""" % (_esc(title), body)

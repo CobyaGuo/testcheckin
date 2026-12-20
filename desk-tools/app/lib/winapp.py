@@ -157,6 +157,197 @@ def set_window_hicon(hwnd, icon_path):
         return False
 
 
+def set_process_app_id(app_id):
+    """进程级 AppUserModelID：必须早于首个窗口创建，否则任务栏归属固化为 pythonw。
+
+    纯 ctypes、失败静默；与注册表 IconUri（register_app_id）缺一不可。
+    """
+    if os.name != "nt" or not app_id:
+        return False
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        return True
+    except Exception:
+        return False
+
+
+def _to_hwnd(handle):
+    """把窗口句柄转换为 int。
+
+    pywebview 的 edgechromium 后端在 Windows 上是 WinForms，``native.Handle``
+    是 pythonnet 包装的 ``System.IntPtr``，**不是** Python int：``int(handle)``
+    会抛 ``TypeError: int() argument must be ... not 'IntPtr'``。历史上这里被
+    ``except Exception`` 吞掉，导致句柄恒为 0、窗口几何捕获整体失效。
+
+    依次尝试：Python int、IntPtr.ToInt64()、str()。失败返回 0。
+    """
+    if handle is None:
+        return 0
+    if isinstance(handle, int):
+        return int(handle)
+    to_int64 = getattr(handle, "ToInt64", None)
+    if callable(to_int64):
+        try:
+            return int(to_int64())
+        except Exception:
+            pass
+    try:
+        return int(str(handle))
+    except (TypeError, ValueError):
+        return 0
+
+
+def resolve_window_handle(window=None, title=None):
+    """取 pywebview 窗口的原生 HWND：优先 Form.Handle，标题查找仅作兜底。
+
+    pywebview 的 edgechromium 后端在 Windows 上是 WinForms Form，``window.native``
+    即该 Form，``native.Handle``（pythonnet System.IntPtr，需经 ``_to_hwnd``
+    转换）才是最可靠的句柄来源；按标题 FindWindowW 会被多窗口/标题微调/时机
+    问题坑到。任何异常都吞掉，返回 0 表示未取到。
+    """
+    hwnd = 0
+    if window is not None:
+        try:
+            native = getattr(window, "native", None)
+            handle = getattr(native, "Handle", None) if native is not None else None
+            if handle is not None:
+                hwnd = _to_hwnd(handle)
+        except Exception:
+            hwnd = 0
+    if not hwnd and title and os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.FindWindowW.restype = wintypes.HWND
+            hwnd = int(user32.FindWindowW(None, title) or 0)
+        except Exception:
+            hwnd = 0
+    return hwnd
+
+
+# Win32 GetWindowPlacement.showCmd：SW_SHOWMAXIMIZED = 3
+_SW_SHOWMAXIMIZED = 3
+
+
+def geometry_from_placement(show_cmd, normal_left, normal_top,
+                            normal_width, normal_height, dpi_scale=1.0):
+    """把 Win32 还原态矩形换算成可落盘的窗口几何（纯函数，离线可测）。
+
+    ``GetWindowPlacement`` 的 rcNormalPosition 是物理像素，除以 dpi_scale 转回
+    pywebview ``create_window`` 使用的逻辑像素。maximized 取自 showCmd，而非
+    width/height——最大化时窗口报告的是屏幕尺寸，不能据此还原用户布局。
+    换算失败返回 {}，调用方据此保留上一次落盘的旧值，绝不写坏配置。
+    """
+    try:
+        scale = float(dpi_scale)
+    except (TypeError, ValueError):
+        scale = 1.0
+    if scale <= 0:
+        scale = 1.0
+    try:
+        w = int(round(float(normal_width) / scale))
+        h = int(round(float(normal_height) / scale))
+    except (TypeError, ValueError):
+        return {}
+    if w <= 0 or h <= 0:
+        return {}
+    result = {"w": w, "h": h}
+    # x/y 明显异常（未初始化/多屏负坐标极值）时视为未记录，交给居中策略
+    try:
+        x = int(round(float(normal_left) / scale))
+        y = int(round(float(normal_top) / scale))
+        if -30000 < x < 30000 and -30000 < y < 30000:
+            result["x"] = x
+            result["y"] = y
+    except (TypeError, ValueError):
+        pass
+    result["maximized"] = int(show_cmd) == _SW_SHOWMAXIMIZED
+    return result
+
+
+def capture_window_geometry(window):
+    """关闭时读取原生窗口真实几何，返回 {w,h,x,y,maximized}；失败返回 {}。
+
+    用 Win32 GetWindowPlacement 而不是 pythonnet 的 native.WindowState：
+    - 关窗回调里 native 对象可能已释放，HWND + Win32 调用更可靠；
+    - 一次调用同时拿到最大化标记与还原态矩形（最大化时 Size 是屏幕尺寸，
+      必须取 rcNormalPosition 才能记住用户手动调过的窗口大小）。
+    dpi_scale 优先用 pywebview 自身的 window.native._scale，保证与
+    create_window 的尺寸换算口径一致；取不到再退回 GetDpiForWindow/96。
+    """
+    if os.name != "nt":
+        return {}
+    hwnd = resolve_window_handle(window)
+    if not hwnd:
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Point(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        class _Rect(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+        class _WindowPlacement(ctypes.Structure):
+            _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT),
+                        ("showCmd", wintypes.UINT),
+                        ("ptMinPosition", _Point), ("ptMaxPosition", _Point),
+                        ("rcNormalPosition", _Rect)]
+
+        user32 = ctypes.windll.user32
+        wp = _WindowPlacement()
+        wp.length = ctypes.sizeof(_WindowPlacement)
+        if not user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            return {}
+        scale = 0.0
+        native = getattr(window, "native", None)
+        raw_scale = getattr(native, "_scale", None) if native is not None else None
+        if raw_scale:
+            try:
+                scale = float(raw_scale)
+            except (TypeError, ValueError):
+                scale = 0.0
+        if scale <= 0:
+            try:
+                scale = (user32.GetDpiForWindow(hwnd) or 96) / 96.0
+            except Exception:
+                scale = 1.0
+        r = wp.rcNormalPosition
+        return geometry_from_placement(
+            wp.showCmd, r.left, r.top,
+            r.right - r.left, r.bottom - r.top, scale)
+    except Exception:
+        return {}
+
+
+def install_webview_window_icon(window, app_id, icon_path, title=None, display_name=None):
+    """pywebview 窗口创建后注入产品图标：原生 HICON + 任务栏 AppID 同步补刷。
+
+    pywebview 的 ``create_window(icon=...)`` 在 Windows/edgechromium 下不写窗口
+    HICON，任务栏/Alt+Tab 会回退到 pythonw.exe 通用图标。因此窗口一创建就用
+    LoadImageW + WM_SETICON 同步注入，并重写注册表 IconUri + SHCNF_FLUSH 通知，
+    避免 Explorer 异步缓存把按钮固化成通用图标。重复调用幂等、失败静默。
+    """
+    ok = False
+    try:
+        hwnd = resolve_window_handle(window, title)
+        if hwnd:
+            ok = set_window_hicon(hwnd, icon_path)
+    except Exception:
+        ok = False
+    try:
+        rebind_taskbar_icon(app_id, icon_path, display_name)
+    except Exception:
+        pass
+    return ok
+
+
 class _Guid(ctypes.Structure):
     _fields_ = (("data1", ctypes.c_ulong),
                 ("data2", ctypes.c_ushort),

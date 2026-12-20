@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FileMap</title>
+<!-- 首屏主题：在样式加载前同步应用上次选择，避免异步 bootstrap 覆盖导致闪烁/竞态 -->
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('desktools-theme-filemap');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (e) {}
+})();
+</script>
+<link rel="stylesheet" href="../../ui-common/theme.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- 菜单栏（仿原软件信息架构，Apple 材质呈现） -->
+  <div class="menubar" id="menubar" role="menubar">
+    <div class="brand-mark" aria-hidden="true" data-ico="explorer"></div>
+    <div class="menu-list">
+      <button class="menu-top" data-menu="file">文件</button>
+      <button class="menu-top" data-menu="edit">编辑</button>
+      <button class="menu-top" data-menu="view">视图</button>
+      <button class="menu-top" data-menu="fav">收藏</button>
+      <button class="menu-top" data-menu="tools">工具</button>
+      <button class="menu-top" data-menu="help">帮助</button>
+    </div>
+    <div class="menubar-spacer"></div>
+    <button class="icon-btn small" id="moreBtn" title="更多工具" data-ico="more"></button>
+    <button class="icon-btn small" id="themeBtn" title="切换主题 (⌘/Ctrl+⇧+L)" data-ico="theme"></button>
+  </div>
+
+  <!-- 已移除旧第二行工具条（复制/剪贴等）：命令保留在菜单栏与快捷键中 -->
+
+  <!-- 快捷入口行：常用位置全部在此，右侧仅保留搜索 -->
+  <div class="quickbar" id="quickbar">
+    <div class="quick-chips" id="quickPlaces"></div>
+  </div>
+
+  <!-- 主体：侧栏 + 双栏 -->
+  <div class="workspace" id="workspace">
+    <nav class="sidebar" id="sidebar" aria-label="导航">
+      <div class="tree-switch" role="tablist" aria-label="侧栏视图">
+        <button class="tree-switch-btn active" data-tree-view="fav" title="收藏树">收藏树</button>
+        <button class="tree-switch-btn" data-tree-view="dir" title="目录树">目录树</button>
+      </div>
+      <div class="sidebar-search" id="sidebarSearch">
+        <span class="ss-ic" data-ico="search"></span>
+        <input id="sidebarSearchInput" type="search" placeholder="搜索收藏 / 智能 / 链接 / 标签" aria-label="搜索侧栏条目" autocomplete="off">
+        <button id="sidebarSearchClear" class="ss-clear" title="清除" data-ico="close"></button>
+      </div>
+      <div class="sidebar-scroll">
+        <div class="tree-view" id="dirView" hidden>
+          <div id="dirTree" class="tree-box"></div>
+        </div>
+        <div class="tree-view" id="favView">
+        <div class="sidebar-section" data-tree="favsets">
+          <div class="sidebar-label" data-tree-label="favsets">
+            <span class="tw" data-ico="expand"></span><span class="lb-ic" data-ico="star"></span><span class="lb-text">收藏集</span>
+            <span class="sec-num" data-sec-count="favsets"></span>
+            <button class="sec-add" data-tree-add="favset" title="新建收藏集" data-ico="plus"></button>
+          </div>
+          <div id="favTree" class="tree-box"></div>
+        </div>
+        <div class="sidebar-section" data-tree="smarts">
+          <div class="sidebar-label" data-tree-label="smarts">
+            <span class="tw" data-ico="expand"></span><span class="lb-ic" data-ico="sparkle"></span><span class="lb-text">智能文件夹</span>
+            <span class="sec-num" data-sec-count="smarts"></span>
+            <button class="sec-add" data-tree-add="smart" title="新建智能文件夹" data-ico="plus"></button>
+          </div>
+          <div id="smartTree" class="tree-box"></div>
+        </div>
+        <div class="sidebar-section" data-tree="tags">
+          <div class="sidebar-label" data-tree-label="tags">
+            <span class="tw" data-ico="expand"></span><span class="lb-ic" data-ico="tag"></span><span class="lb-text">标签</span>
+            <span class="sec-num" data-sec-count="tags"></span>
+            <button class="sec-add" data-tree-add="tag" title="新建标签" data-ico="plus"></button>
+          </div>
+          <div id="tagTree" class="tree-box"></div>
+        </div>
+        <div class="sidebar-section" data-tree="links">
+          <div class="sidebar-label" data-tree-label="links">
+            <span class="tw" data-ico="expand"></span><span class="lb-ic" data-ico="link"></span><span class="lb-text">链接</span>
+            <span class="sec-num" data-sec-count="links"></span>
+            <button class="sec-add" data-tree-add="link" title="新建链接" data-ico="plus"></button>
+          </div>
+          <div id="linkTree" class="tree-box"></div>
+        </div>
+        <div class="sidebar-section" data-tree="recent">
+          <div class="sidebar-label" data-tree-label="recent">
+            <span class="tw" data-ico="expand"></span><span class="lb-ic" data-ico="clock"></span><span class="lb-text">最近文档</span>
+            <span class="sec-num" data-sec-count="recent"></span>
+            <button class="sec-add" data-tree-add="recentclear" title="清空最近文档" data-ico="close"></button>
+          </div>
+          <div id="recentTree" class="tree-box"></div>
+        </div>
+        </div><!-- /favView -->
+      </div>
+      <div class="sidebar-spacer"></div>
+      <div class="disk-info" id="diskInfo"></div>
+    </nav>
+
+    <div class="panes" id="panes" data-active="0">
+      <!-- 左栏 -->
+      <section class="pane" data-side="0">
+        <div class="tabbar" data-role="tabbar"></div>
+        <!-- 地址栏：面包屑（每段带子目录下拉）+ 右侧动作 -->
+        <div class="pane-addr">
+          <div class="pathbar" data-role="pathbar"></div>
+          <div class="addr-actions">
+            <button class="addr-btn" data-addr="edit" title="编辑路径 (Alt+G)"><span data-ico="edit"></span></button>
+            <button class="addr-btn" data-addr="browse" title="打开文件夹选择框，挑选一个目录并跳转"><span data-ico="folder"></span></button>
+            <button class="addr-btn" data-addr="explorer" title="在系统文件管理器中打开"><span data-ico="explorer"></span></button>
+            <button class="addr-btn" data-addr="copypath" title="复制完整路径"><span data-ico="copy"></span></button>
+          </div>
+        </div>
+        <div class="pane-nav">
+          <button class="nav-btn icon-only" data-nav="back" title="后退 (Alt+←)"><span class="nb-ic" data-ico="back"></span></button>
+          <button class="nav-btn icon-only" data-nav="forward" title="前进 (Alt+→)"><span class="nb-ic" data-ico="forward"></span></button>
+          <button class="nav-btn icon-only" data-nav="up" title="上一级 (Alt+↑)"><span class="nb-ic" data-ico="up"></span></button>
+          <button class="nav-btn icon-only" data-nav="refresh" title="刷新 (Ctrl+R)"><span class="nb-ic" data-ico="refresh"></span></button>
+          <span class="nav-divider"></span>
+          <button class="nav-btn icon-only" data-nav="tree" title="显示/隐藏目录树"><span class="nb-ic" data-ico="tree"></span></button>
+          <button class="nav-btn icon-only" data-nav="view" title="视图模式"><span class="nb-ic" data-ico="grid"></span></button>
+          <button class="nav-btn icon-only" data-nav="term" title="在此处打开终端"><span class="nb-ic" data-ico="terminal"></span></button>
+          <div class="filter-box">
+            <span class="filter-ic" data-ico="search"></span>
+            <input type="text" class="filter-input" placeholder="过滤：关键词 / ext:py / size:&gt;1mb / tag:重要" aria-label="过滤">
+            <button class="filter-scope" data-filter-scope title="包含子目录：关（点击切换）" aria-label="包含子目录" data-ico="tree"></button>
+            <button class="clear-filter" title="清除" data-ico="close"></button>
+          </div>
+        </div>
+        <div class="list-head">
+          <span class="col-name" data-sort-key="name" role="button" tabindex="0" title="按名称排序（点击切换升序/降序）">名称</span>
+          <span class="col-size" data-sort-key="size" role="button" tabindex="0" title="按大小排序（点击切换升序/降序）">大小</span>
+          <span class="col-time" data-sort-key="time" role="button" tabindex="0" title="按修改时间排序（点击切换升序/降序）">修改时间</span>
+        </div>
+        <div class="file-list" data-role="filelist" tabindex="0"></div>
+        <div class="pane-status" data-role="status"></div>
+      </section>
+
+      <!-- 分隔条 -->
+      <div class="splitter" id="splitter" title="拖动调整宽度"></div>
+
+      <!-- 右栏 -->
+      <section class="pane" data-side="1">
+        <div class="tabbar" data-role="tabbar"></div>
+        <!-- 地址栏：面包屑（每段带子目录下拉）+ 右侧动作 -->
+        <div class="pane-addr">
+          <div class="pathbar" data-role="pathbar"></div>
+          <div class="addr-actions">
+            <button class="addr-btn" data-addr="edit" title="编辑路径 (Alt+G)"><span data-ico="edit"></span></button>
+            <button class="addr-btn" data-addr="browse" title="打开文件夹选择框，挑选一个目录并跳转"><span data-ico="folder"></span></button>
+            <button class="addr-btn" data-addr="explorer" title="在系统文件管理器中打开"><span data-ico="explorer"></span></button>
+            <button class="addr-btn" data-addr="copypath" title="复制完整路径"><span data-ico="copy"></span></button>
+          </div>
+        </div>
+        <div class="pane-nav">
+          <button class="nav-btn icon-only" data-nav="back" title="后退 (Alt+←)"><span class="nb-ic" data-ico="back"></span></button>
+          <button class="nav-btn icon-only" data-nav="forward" title="前进 (Alt+→)"><span class="nb-ic" data-ico="forward"></span></button>
+          <button class="nav-btn icon-only" data-nav="up" title="上一级 (Alt+↑)"><span class="nb-ic" data-ico="up"></span></button>
+          <button class="nav-btn icon-only" data-nav="refresh" title="刷新 (Ctrl+R)"><span class="nb-ic" data-ico="refresh"></span></button>
+          <span class="nav-divider"></span>
+          <button class="nav-btn icon-only" data-nav="tree" title="显示/隐藏目录树"><span class="nb-ic" data-ico="tree"></span></button>
+          <button class="nav-btn icon-only" data-nav="view" title="视图模式"><span class="nb-ic" data-ico="grid"></span></button>
+          <button class="nav-btn icon-only" data-nav="term" title="在此处打开终端"><span class="nb-ic" data-ico="terminal"></span></button>
+          <div class="filter-box">
+            <span class="filter-ic" data-ico="search"></span>
+            <input type="text" class="filter-input" placeholder="过滤：关键词 / ext:py / size:&gt;1mb / tag:重要" aria-label="过滤">
+            <button class="filter-scope" data-filter-scope title="包含子目录：关（点击切换）" aria-label="包含子目录" data-ico="tree"></button>
+            <button class="clear-filter" title="清除" data-ico="close"></button>
+          </div>
+        </div>
+        <div class="list-head">
+          <span class="col-name" data-sort-key="name" role="button" tabindex="0" title="按名称排序（点击切换升序/降序）">名称</span>
+          <span class="col-size" data-sort-key="size" role="button" tabindex="0" title="按大小排序（点击切换升序/降序）">大小</span>
+          <span class="col-time" data-sort-key="time" role="button" tabindex="0" title="按修改时间排序（点击切换升序/降序）">修改时间</span>
+        </div>
+        <div class="file-list" data-role="filelist" tabindex="0"></div>
+        <div class="pane-status" data-role="status"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- 底部单行状态栏：命令输入 + 临时状态 + 当前路径/磁盘/隐藏开关 -->
+  <footer class="statusbar" id="statusbar">
+    <div class="status-left">
+      <span id="statusText" class="status-msg" hidden></span>
+      <span class="cmd-prompt">›</span>
+      <input type="text" id="cmdInput" placeholder="输入 cd 路径 或系统命令（↑↓ 历史，Enter 执行）" aria-label="命令行" autocomplete="off">
+    </div>
+    <div class="status-right">
+      <span id="pathBadge" class="st-path" title="当前栏路径"></span>
+      <span id="diskBadge" class="st-disk"></span>
+      <button class="hidden-toggle" id="hiddenToggle" title="显示隐藏文件 (Ctrl+.)">隐藏文件：关</button>
+    </div>
+  </footer>
+</div>
+
+<!-- 进度浮层 -->
+<div class="progress-host" id="progressHost"></div>
+
+<!-- 右键菜单 -->
+<div class="context-menu" id="contextMenu" role="menu"></div>
+<div class="context-menu submenu" id="subMenu" role="menu"></div>
+
+<!-- 对话框宿主 -->
+<div class="modal-host" id="modalHost"></div>
+
+<!-- 侧栏条目 hover 信息卡 -->
+<div class="tree-tip" id="treeTip" role="tooltip"></div>
+
+<!-- toast -->
+<div class="toast-host" id="toastHost"></div>
+
+<script src="../../ui-common/ui.js"></script>
+<script src="model.js"></script>
+<script src="menu-defs.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

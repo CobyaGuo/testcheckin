@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""入口：在 desk-tools 目录下运行  python -m lib.filemap"""
+"""python -m lib.filemap 入口。"""
 from .main import main
 
-main()
+if __name__ == "__main__":
+    main()

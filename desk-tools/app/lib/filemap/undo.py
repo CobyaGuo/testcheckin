@@ -1,26 +1,23 @@
 # -*- coding: utf-8 -*-
-"""FileMap 撤销 / 重做栈。
+"""filemap 撤销 / 重做栈：双栈数据结构 + 文件操作执行器。
 
-只保存"可逆转的操作记录"，不含任何文件 I/O —— 实际撤销/重做动作由
-MainWindow 注入的执行器完成，便于离屏单测与跨平台。
-
-设计原则：
-- 单条 UndoEntry(kind, label, data) 自描述；kind 决定执行器如何逆转。
-- UndoManager 维护 undo/redo 两个栈：push 清空 redo；undo/redo 在两栈间搬运。
-- 一次批量操作（如粘 3 个文件）合成一条记录，Ctrl+Z 一次整体回退。
-- 历史条目有上限，超出丢弃最旧记录；执行失败时条目原样保留，不破坏栈。
+与旧版 filemap.undo 语义一致：
+- 一次批量操作合成一条记录，撤销一次整体回退；
+- 上限 100，push 清空 redo；失败时记录原样保留、不破坏栈；
+- 撤销/重做同步回滚路径类元数据（标签/收藏/最近文档），经 store.apply_path_changes。
+纯逻辑，执行器方法可被测试桩替换，便于离屏验证。
 """
 import os
+import shutil
 
 MAX_HISTORY = 100
 
-# 操作类型（执行器按此分派）
-COPY = "copy"        # 复制粘贴：data = {"pairs": [(src, dst), ...]}
-MOVE = "move"        # 移动 / 剪切粘贴：data = {"pairs": [(src, dst), ...]}
-RENAME = "rename"    # 重命名：data = {"pairs": [(old, new), ...]}
-DELETE = "delete"    # 删除到回收站：data = {"paths": [orig, ...]}
-MKDIR = "mkdir"      # 新建文件夹：data = {"paths": [path, ...]}
-TOUCH = "touch"      # 新建文件：data = {"items": [{"path": p, "content": text}, ...]}
+COPY = "copy"        # data={"pairs":[(src,dst),...], "mode":...}
+MOVE = "move"        # data={"pairs":[(src,dst),...]}
+RENAME = "rename"    # data={"pairs":[(old,new),...]}
+MKDIR = "mkdir"      # data={"paths":[path,...]}
+TOUCH = "touch"      # data={"items":[{"path":p,"content":bytes|str},...]}
+DELETE = "delete"    # data={"entries":[{"orig":原路径,"recycled":回收站路径},...]}
 
 
 class UndoEntry:
@@ -28,16 +25,14 @@ class UndoEntry:
 
     def __init__(self, kind, label, data=None):
         self.kind = kind
-        self.label = label
+        self.label = str(label or "")
         self.data = dict(data or {})
 
-    def __repr__(self):
-        return "UndoEntry(%s, %r)" % (self.kind, self.label)
+    def to_dict(self):
+        return {"kind": self.kind, "label": self.label, "data": self.data}
 
 
 class UndoManager:
-    """纯数据结构：undo/redo 双栈，带条数上限。线程不安全，仅 UI 线程用。"""
-
     def __init__(self, limit=MAX_HISTORY):
         self.limit = max(1, int(limit))
         self._undo = []
@@ -58,25 +53,18 @@ class UndoManager:
         return bool(self._redo)
 
     def undo_entry(self):
-        """弹出待撤销条目（执行成功与否由调用方决定，失败时负责放回）。"""
         return self._undo.pop() if self._undo else None
 
     def redo_entry(self):
         return self._redo.pop() if self._redo else None
 
     def push_undo_back(self, entry):
-        """撤销执行失败：把条目放回 undo 栈顶。"""
         self._undo.append(entry)
 
     def push_redo(self, entry):
-        """撤销成功：条目进入 redo 栈；超上限丢弃最旧。"""
         self._redo.append(entry)
         if len(self._redo) > self.limit:
             del self._redo[0]
-
-    def clear(self):
-        self._undo.clear()
-        self._redo.clear()
 
     def undo_label(self):
         return self._undo[-1].label if self._undo else ""
@@ -84,312 +72,195 @@ class UndoManager:
     def redo_label(self):
         return self._redo[-1].label if self._redo else ""
 
+    def clear(self):
+        self._undo.clear()
+        self._redo.clear()
 
-# ---- 回收站还原辅助 ------------------------------------------------------
-def _recycle_roots():
-    """列出可访问的回收站 SID 目录（本机当前用户目录通常可读）。"""
-    roots = []
-    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-        base = os.path.join(letter + ":\\", "$Recycle.Bin")
-        if not os.path.isdir(base):
-            continue
-        try:
-            sids = os.listdir(base)
-        except OSError:
-            continue
-        for sid in sids:
-            p = os.path.join(base, sid)
-            if os.path.isdir(p):
-                roots.append(p)
-    return roots
+    def state(self):
+        return {"canUndo": self.can_undo(), "canRedo": self.can_redo(),
+                "undoLabel": self.undo_label(), "redoLabel": self.redo_label()}
 
 
-def _parse_recycle_info(path):
-    """解析回收站 $I 元数据，返回原路径；失败返回 None。
+class UndoExecutor:
+    """实际逆转动作。注入 cfg 供元数据跟随；所有方法返回 (ok, message)。"""
 
-    Vista+ 格式：8 字节版本(2) + 8 字节大小 + 8 字节删除时间 +
-    4 字节路径字符数 + UTF-16LE 路径（含结尾 NUL）。旧格式从偏移 0 起即路径。
-    """
-    import struct
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except OSError:
-        return None
-    if len(data) < 28:
-        return None
-    try:
-        ver = struct.unpack_from("<Q", data, 0)[0]
-        if ver == 2:
-            count = struct.unpack_from("<I", data, 24)[0]
-            raw = data[28:28 + count * 2]
-            return raw.decode("utf-16-le", "replace").rstrip("\x00") or None
-    except (struct.error, ValueError):
-        pass
-    try:
-        return data.decode("utf-16-le", "replace").rstrip("\x00") or None
-    except Exception:
-        return None
+    def __init__(self, cfg, store):
+        self.cfg = cfg
+        self.store = store
 
+    def _sync(self, mapping):
+        self.store.apply_path_changes(self.cfg, mapping)
 
-def find_recycled_path(original):
-    """在回收站中按原路径查找，返回对应的 $R 完整路径；未找到返回 None。
+    # ---- 撤销 ----
+    def undo(self, entry):
+        return getattr(self, "_undo_" + entry.kind, self._unsupported)(entry)
 
-    精确匹配原路径（大小写不敏感）；同一路径多次删除时取最近修改的条目。
-    """
-    target = os.path.normcase(os.path.abspath(original))
-    best = None
-    best_mtime = -1
-    for root in _recycle_roots():
-        try:
-            names = os.listdir(root)
-        except OSError:
-            continue
-        for name in names:
-            if not name.startswith("$I"):
-                continue
-            info = os.path.join(root, name)
-            orig = _parse_recycle_info(info)
-            if not orig or os.path.normcase(os.path.abspath(orig)) != target:
-                continue
-            rpath = os.path.join(root, "$R" + name[2:])
-            if not os.path.lexists(rpath):
-                continue
+    def redo(self, entry):
+        return getattr(self, "_redo_" + entry.kind, self._unsupported)(entry)
+
+    def _unsupported(self, entry):
+        return False, "该操作不支持撤销/重做"
+
+    def _undo_rename(self, e):
+        # pairs 存的是 (old, new)；撤销要把 new 改回 old
+        errs = []
+        mapping = {}
+        for old, new in reversed(e.data.get("pairs", [])):
             try:
-                mt = os.path.getmtime(info)
-            except OSError:
-                mt = 0
-            if mt > best_mtime:
-                best, best_mtime = rpath, mt
-    return best
+                if os.path.lexists(new) and not os.path.lexists(old):
+                    os.rename(new, old)
+                    mapping[new] = old
+            except Exception as exc:
+                errs.append(str(exc))
+        if mapping:
+            self._sync(mapping)
+        return (not errs), ("；".join(errs) or "已撤销重命名")
 
+    def _redo_rename(self, e):
+        errs = []
+        mapping = {}
+        for old, new in e.data.get("pairs", []):
+            try:
+                if os.path.lexists(old) and not os.path.lexists(new):
+                    os.rename(old, new)
+                    mapping[old] = new
+            except Exception as exc:
+                errs.append(str(exc))
+        if mapping:
+            self._sync(mapping)
+        return (not errs), ("；".join(errs) or "已重做重命名")
 
-def restore_from_recycle_bin(original):
-    """把指定原路径的文件从回收站移回原位；成功返回 True。
+    def _undo_mkdir(self, e):
+        errs = []
+        for path in e.data.get("paths", []):
+            try:
+                if os.path.isdir(path) and not os.listdir(path):
+                    os.rmdir(path)
+            except Exception as exc:
+                errs.append(str(exc))
+        return (not errs), ("；".join(errs) or "已撤销新建文件夹")
 
-    仅当目标原路径当前不存在时才还原，避免覆盖用户后来新建的同名文件。
-    """
-    rpath = find_recycled_path(original)
-    if not rpath:
-        return False
-    orig = os.path.abspath(original)
-    if os.path.lexists(orig):
-        return False
-    try:
-        parent = os.path.dirname(orig)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        os.rename(rpath, orig)
-    except OSError:
-        return False
-    # 原路径还原成功，删除对应的 $I 元数据（失败不影响还原结果）
-    info = os.path.join(os.path.dirname(rpath), "$I" + os.path.basename(rpath)[2:])
-    try:
-        if os.path.lexists(info):
-            os.remove(info)
-    except OSError:
-        pass
-    return True
+    def _redo_mkdir(self, e):
+        errs = []
+        for path in e.data.get("paths", []):
+            try:
+                os.makedirs(path, exist_ok=True)
+            except Exception as exc:
+                errs.append(str(exc))
+        return (not errs), ("；".join(errs) or "已重做新建文件夹")
 
+    def _undo_touch(self, e):
+        errs = []
+        for item in e.data.get("items", []):
+            path = item.get("path")
+            try:
+                if os.path.isfile(path):
+                    # 仅当内容仍与创建时一致才删除（用户改过则保留）
+                    content = item.get("content", b"")
+                    if isinstance(content, str):
+                        content = content.encode("utf-8")
+                    with open(path, "rb") as fh:
+                        same = fh.read() == content
+                    if same:                      # 关句柄后再删，避开 Windows 文件占用
+                        os.remove(path)
+            except Exception as exc:
+                errs.append(str(exc))
+        return (not errs), ("；".join(errs) or "已撤销新建文件")
 
-# ---- 撤销 / 重做的底层文件动作（纯函数，可离屏单测）----------------------
-# 每个函数返回 (ok, path_changes)：path_changes 为 [(old, new), ...] 供标签同步。
-# 任一子项失败不回滚已成功项，但会体现在 ok=False 上由调用方提示。
+    def _redo_touch(self, e):
+        errs = []
+        for item in e.data.get("items", []):
+            path = item.get("path")
+            try:
+                if not os.path.lexists(path):
+                    content = item.get("content", b"")
+                    mode = "wb" if isinstance(content, bytes) else "w"
+                    with open(path, mode) as fh:
+                        fh.write(content)
+            except Exception as exc:
+                errs.append(str(exc))
+        return (not errs), ("；".join(errs) or "已重做新建文件")
 
+    def _undo_copy(self, e):
+        """撤销复制：删除目标（含目录递归）。"""
+        errs = []
+        for _src, dst in e.data.get("pairs", []):
+            try:
+                self._remove(dst)
+            except Exception as exc:
+                errs.append(str(exc))
+        return (not errs), ("；".join(errs) or "已撤销复制")
 
-def _move_path(src, dst):
-    """同步移动单文件/目录，尽力保留属性；成功返回 True。"""
-    import shutil
-    src, dst = os.path.abspath(src), os.path.abspath(dst)
-    if not os.path.lexists(src) or os.path.lexists(dst):
-        return False
-    try:
-        parent = os.path.dirname(dst)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        os.rename(src, dst)
-    except OSError:
-        try:
-            shutil.move(src, dst)
-        except Exception:
-            return False
-    return True
+    def _redo_copy(self, e):
+        errs = []
+        for src, dst in e.data.get("pairs", []):
+            try:
+                if os.path.isdir(src):
+                    shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+                elif os.path.isfile(src):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(src, dst, follow_symlinks=False)
+            except Exception as exc:
+                errs.append(str(exc))
+        return (not errs), ("；".join(errs) or "已重做复制")
 
+    def _undo_move(self, e):
+        errs, mapping = [], {}
+        for src, dst in reversed(e.data.get("pairs", [])):
+            try:
+                if os.path.lexists(dst) and not os.path.lexists(src):
+                    parent = os.path.dirname(src)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    os.rename(dst, src)
+                    mapping[dst] = src
+            except Exception as exc:
+                errs.append(str(exc))
+        if mapping:
+            self._sync(mapping)
+        return (not errs), ("；".join(errs) or "已撤销移动")
 
-def undo_pairs(pairs):
-    """撤销移动/复制：把目标移回源。复制类目标可能被用户改动，缺失即跳过。"""
-    changes = []
-    ok = True
-    for src, dst in pairs:
-        if not os.path.lexists(dst):
-            continue
-        if os.path.lexists(src):
-            ok = False           # 源仍存在，避免覆盖：交给用户手动处理
-            continue
-        if _move_path(dst, src):
-            changes.append((dst, src))
-        else:
-            ok = False
-    return ok, changes
+    def _redo_move(self, e):
+        errs, mapping = [], {}
+        for src, dst in e.data.get("pairs", []):
+            try:
+                if os.path.lexists(src) and not os.path.lexists(dst):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    os.rename(src, dst)
+                    mapping[src] = dst
+            except Exception as exc:
+                errs.append(str(exc))
+        if mapping:
+            self._sync(mapping)
+        return (not errs), ("；".join(errs) or "已重做移动")
 
+    def _undo_delete(self, e):
+        """从回收站还原到原路径（Windows $I/$R 解析）。"""
+        from . import restore
+        errs, mapping = [], {}
+        for ent in e.data.get("entries", []):
+            orig, recycled = ent.get("orig"), ent.get("recycled")
+            ok, msg = restore.restore_from_recycle_bin(orig, recycled)
+            if ok:
+                mapping[recycled] = orig
+            else:
+                errs.append(msg)
+        if mapping:
+            self._sync(mapping)
+        return (not errs), ("；".join(errs) or "已还原删除")
 
-def redo_pairs(pairs):
-    """重做移动：把源再移到目标。"""
-    changes = []
-    ok = True
-    for src, dst in pairs:
-        if not os.path.lexists(src) or os.path.lexists(dst):
-            ok = False
-            continue
-        if _move_path(src, dst):
-            changes.append((src, dst))
-        else:
-            ok = False
-    return ok, changes
+    def _redo_delete(self, e):
+        from . import restore
+        from . import core
+        paths = [ent.get("orig") for ent in e.data.get("entries", []) if os.path.lexists(ent.get("orig", ""))]
+        ok = core.delete_to_recycle_bin(paths) if paths else True
+        if ok:
+            self._sync({p: None for p in paths})
+        return ok, ("已重做删除" if ok else "重做删除失败")
 
-
-def undo_copy(pairs, trash):
-    """撤销复制：把本次生成的目标送回收站。trash 为可注入的删除函数。"""
-    targets = [dst for _src, dst in pairs if os.path.lexists(dst)]
-    if not targets:
-        return True, []
-    ok = bool(trash(targets))
-    return ok, []
-
-
-def redo_copy(pairs, copy_fn):
-    """重做复制：对每个 (src, dst) 重新复制。copy_fn(src, dst) -> bool 可注入。"""
-    ok = True
-    for src, dst in pairs:
-        if not os.path.lexists(src) or os.path.lexists(dst):
-            ok = False
-            continue
-        if not copy_fn(src, dst):
-            ok = False
-    return ok, []
-
-
-def undo_renames(pairs):
-    """撤销重命名：把新名改回旧名。"""
-    changes = []
-    ok = True
-    for old, new in pairs:
-        if not os.path.lexists(new):
-            continue
-        if os.path.lexists(old):
-            ok = False
-            continue
-        if _move_path(new, old):
-            changes.append((new, old))
-        else:
-            ok = False
-    return ok, changes
-
-
-def redo_renames(pairs):
-    """重做重命名：把旧名改成新名。"""
-    changes = []
-    ok = True
-    for old, new in pairs:
-        if not os.path.lexists(old):
-            continue
-        if os.path.lexists(new):
-            ok = False
-            continue
-        if _move_path(old, new):
-            changes.append((old, new))
-        else:
-            ok = False
-    return ok, changes
-
-
-def undo_delete(paths):
-    """撤销删除到回收站：逐项从回收站还原。"""
-    ok = True
-    for p in paths:
-        if os.path.lexists(p):
-            continue
-        if not restore_from_recycle_bin(p):
-            ok = False
-    return ok, []
-
-
-def redo_delete(paths, trash):
-    """重做删除：把路径再送回收站。"""
-    existing = [p for p in paths if os.path.lexists(p)]
-    if not existing:
-        return True, []
-    return bool(trash(existing)), []
-
-
-def undo_mkdir(paths):
-    """撤销新建文件夹：只删空的目录，非空则送回收站由调用方处理。"""
-    ok = True
-    for p in paths:
-        if not os.path.isdir(p):
-            continue
-        try:
-            os.rmdir(p)
-        except OSError:
-            ok = False
-    return ok, []
-
-
-def redo_mkdir(paths):
-    """重做新建文件夹。"""
-    ok = True
-    for p in paths:
-        if os.path.lexists(p):
-            continue
-        try:
-            os.makedirs(p, exist_ok=True)
-        except OSError:
-            ok = False
-    return ok, []
-
-
-def _touch_bytes(item):
-    """把记录里的初始内容统一成 bytes；字符串按 UTF-8 落盘。"""
-    content = item.get("content", "")
-    if isinstance(content, str):
-        return content.encode("utf-8")
-    return bytes(content or b"")
-
-
-def undo_touch(items):
-    """撤销新建文件：仅当内容仍与创建时一致才删除，用户改过就保留。"""
-    ok = True
-    for item in items:
-        path = item.get("path")
-        if not path or not os.path.lexists(path):
-            continue
-        if os.path.isdir(path):
-            ok = False
-            continue
-        try:
-            with open(path, "rb") as f:
-                if f.read() != _touch_bytes(item):
-                    ok = False          # 用户已编辑 -> 宁可不撤销，也不删数据
-                    continue
+    @staticmethod
+    def _remove(path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
             os.remove(path)
-        except OSError:
-            ok = False
-    return ok, []
-
-
-def redo_touch(items):
-    """重做新建文件：目标若已被占用则跳过，绝不覆盖现有文件。"""
-    ok = True
-    for item in items:
-        path = item.get("path")
-        if not path or os.path.lexists(path):
-            continue
-        try:
-            parent = os.path.dirname(path)
-            if parent and not os.path.isdir(parent):
-                os.makedirs(parent, exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(_touch_bytes(item))
-        except OSError:
-            ok = False
-    return ok, []

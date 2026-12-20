@@ -11,7 +11,10 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from .common import *  # noqa: F403
+# 注意：本模块被入口脚本以「pythonw CommandMap.pyw --cmdpanel-runner」方式
+# 作为全局 commandmap 包导入，顶层没有 ..common 可用。这里刻意不 import
+# commandmap.common（其回退链会触发 lib.common 的 Qt 图标模块）；runner 的全部
+# 逻辑只用标准库，去掉这条死导入后代理进程在无 PySide6 环境也能独立运行。
 
 RUNNER_FLAG = "--cmdpanel-runner"   # 唯一定义：入口从本模块导入，避免多源握手常量
 

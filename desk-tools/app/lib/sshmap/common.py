@@ -15,19 +15,9 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QObject, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (
-    QAction, QColor, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap,
-    QShortcut, QTextCharFormat, QTextCursor, QTextDocument,
-)
-from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDockWidget, QFileDialog, QFrame, QGridLayout, QGroupBox,
-    QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QStatusBar, QStyleOptionViewItem,
-    QStyledItemDelegate, QTabBar, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
-)
+# pywebview 版：本模块是纯数据/算法底座，不依赖任何 GUI 框架。
+# 旧 Qt 版在这里残留了一整批 PySide6 import（实际代码零使用），已移除，
+# 使后端可在无 PySide6 的离线测试环境直接导入。
 
 try:
     from ..common.logfile import DEFAULT_LOG_MAX_BYTES, RotatingLogFile

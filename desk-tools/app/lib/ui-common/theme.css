@@ -1,0 +1,300 @@
+/* ui-common/theme.css — FileMap / CommandMap / SSHMap 共享前端设计系统
+   扁平商务工具风：语义令牌 + 明暗双主题 + 共享树组件。
+   由三个 app 的 index.html 在各自 style.css 之前加载；请勿在此放单 app 布局规则。
+
+   令牌语义（务必遵守，避免浅色白字/深色低对比）：
+   - --accent        强调色本身，用作强调文字、图标、选中条、实心按钮背景。
+   - --accent-text   只能用在「有 --accent 实色背景」之上的前景色（按钮/徽标文字）。
+                     三套统一中性石墨灰：浅色深灰配白字；深色浅灰配深字（去蓝）。
+   - --accent-soft   强调色的极淡底色，之上的文字用 --accent（不要配 --accent-text）。
+   - 普通背景上的链接/高亮文字一律用 --accent，绝不用 --accent-text。 */
+/* FileMap New — 扁平商务工具风
+   设计原则：扁平、紧凑、克制、高信息密度；无毛玻璃、无渐变大圆角、无弹簧动效。
+   所有颜色走语义令牌，明暗双主题；保留既有 DOM 类名与 JS 内联变量兼容。 */
+
+:root {
+  font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 14px;
+  color-scheme: light;
+  --radius: 7px;
+  --radius-lg: 11px;
+  --ease-out: cubic-bezier(.22, .61, .36, 1);
+  --brand-fg: #fff;
+}
+
+/* ---------- 浅色（默认） ---------- */
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #edf1f6;
+  --bg-2: #e4e9f0;
+  --panel: #ffffff;
+  --panel-2: #f6f8fb;
+  --panel-3: #eef2f7;
+  --line: #d9e0e9;
+  --line-soft: #e8edf3;
+  --line-strong: #c4cddb;
+  --text: #182234;
+  --text-2: #46536a;
+  --text-3: #586377;       /* 加深，次要文字在浅底/panel-2 上 >=4.9:1 */
+  --accent: #43474c;       /* 中性石墨灰（去蓝选中/强调），accent-soft 底上对比 8.19:1 */
+  --accent-hover: #2f3337;
+  --accent-soft: #eef0f2;
+  --accent-line: #c6cbd1;
+  --accent-text: #fff;     /* 仅用于 --accent 实底之上的前景 */
+  --green: #14784a;        /* 加深，白底上对比 5.5:1 */
+  --amber: #93560a;        /* 加深，accent-soft 底上对比 5.15:1 */
+  --red: #c23b3b;
+  --purple: #6b6478;       /* 聚合面包屑：去蓝紫改中性灰紫 */
+  /* 完全扁平：浮层靠 1px 边框与底色分层，不依赖投影 */
+  --shadow-pop: none;
+  --shadow-sm: none;
+  --overlay: rgba(20, 26, 40, .28);
+  --traffic: #c23b3b;
+  --on-red: #fff;        /* --red 实底之上的前景 */
+}
+
+/* ---------- 深色 ---------- */
+html[data-theme="dark"] {
+  color-scheme: dark;
+  /* 哑光暗色：降饱和、低反射，去掉刺眼的高亮蓝 */
+  --bg: #101318;
+  --bg-2: #0c0f13;
+  --panel: #171b21;
+  --panel-2: #1c2129;
+  --panel-3: #232933;
+  --line: #2d333d;
+  --line-soft: #262c35;
+  --line-strong: #3b434f;
+  --text: #eef2f7;
+  --text-2: #bcc5d1;
+  --text-3: #98a3b2;
+  --accent: #b7bcc2;       /* 中性浅石墨灰（去蓝），accent-soft 底上对比 7.25:1 */
+  --accent-hover: #cdd2d8;
+  --accent-soft: #282d34;
+  --accent-line: #4a515b;
+  --accent-text: #0f1319;  /* 浅灰实底之上用深字，对比 >=9:1 */
+  --green: #4f9c76;
+  --amber: #b8945b;
+  --red: #c96a6a;
+  --purple: #9a94a8;       /* 聚合视图面包屑：哑光灰紫 */
+  --shadow-pop: none;
+  --shadow-sm: none;
+  --overlay: rgba(0, 0, 0, .5);
+  --traffic: #ef6a6a;
+  --on-red: #160f12;     /* 亮红实底之上用深字，对比 >=5:1 */
+}
+
+/* 旧令牌兼容映射：JS 内联样式与既有规则仍可引用 */
+:root, html[data-theme="light"], html[data-theme="dark"] {
+  --surface: var(--panel);
+  --surface-solid: var(--panel);
+  --surface-2: var(--panel-2);
+  --surface-hover: var(--panel-3);
+  --surface-active: var(--panel-3);
+  --separator: var(--line-soft);
+  --border: var(--line);
+}
+
+* { box-sizing: border-box; }
+/* hidden 必须压过任何 display 规则：否则 [hidden] 的 .page/.modal-overlay/.dropdown
+   会以 display:flex/block 显示出来（CommandMap 启动白条即此因）。 */
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  font-size: 13px;
+  user-select: none;
+}
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+button:focus-visible, input:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+
+/* 最外层应用容器：两个 app 共用的根骨架。c0d036f 抽取公共底座时漏迁，
+   现放在共享层兜底；各 app style.css 若定义了更具体的 .app 会覆盖此处。 */
+.app { height: 100vh; display: flex; flex-direction: column; background: var(--panel); }
+
+/* ---------- 图标（统一线性 SVG，无 emoji） ---------- */
+.ic { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; line-height: 1; }
+.ic svg { width: 16px; height: 16px; display: block; }
+.ic.sm svg { width: 13px; height: 13px; }
+.ic.lg svg { width: 20px; height: 20px; }
+[data-ico].nav-btn, [data-ico].tbtn, [data-ico].icon-btn { display: inline-flex; align-items: center; justify-content: center; }
+[data-ico].nav-btn .ic svg { width: 15px; height: 15px; }
+[data-ico].tbtn .ic svg { width: 16px; height: 16px; }
+[data-ico].icon-btn .ic svg { width: 16px; height: 16px; }
+.icon-btn.small { width: 28px; height: 28px; }
+.tbtn.icon-only { width: 30px; }
+.pic { display: inline-flex; align-items: center; justify-content: center; }
+.pic .ic svg { width: 16px; height: 16px; }
+.mi { display: flex; align-items: center; gap: 8px; }
+.mi .mi-ic, .mi .mi-ic-space { width: 16px; height: 16px; flex: 0 0 16px; display: inline-flex; align-items: center; justify-content: center; }
+.mi .mi-ic svg { width: 15px; height: 15px; }
+.mi .mk { margin-left: auto; }
+
+.sidebar-section { margin-bottom: 2px; position: relative; }
+/* 侧栏大类之间用淡横线拉开；横线退到背景，弱于组内元素 */
+.sidebar-section + .sidebar-section {
+  margin-top: 6px;
+  padding-top: 6px;
+}
+.sidebar-section + .sidebar-section::before {
+  content: ""; position: absolute; left: 6px; right: 6px; top: 0;
+  border-top: 1px solid var(--line); opacity: .6; pointer-events: none;
+}
+/* 折叠组：横线更淡，上下留白收紧，读起来是"收起的一行" */
+.sidebar-section.collapsed { margin-top: 2px; padding-top: 2px; }
+.sidebar-section.collapsed::before { opacity: .45; }
+.sidebar-label {
+  height: 28px;
+  display: flex; align-items: center; gap: 6px;
+  padding: 0 5px; border: 0; border-radius: var(--radius);
+  background: transparent; color: var(--text-2);
+  font-size: 12px; font-weight: 700; letter-spacing: .03em;
+  cursor: pointer; user-select: none;
+  transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.sidebar-label:hover { background: var(--panel-3); color: var(--text); }
+.sidebar-label .tw {
+  width: 14px; height: 14px; flex: 0 0 14px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--text-3); transition: transform .12s ease;
+}
+.sidebar-label .tw .ic svg { width: 12px; height: 12px; }
+.sidebar-label.collapsed .tw { transform: rotate(-90deg); }
+.sidebar-label .lb-ic { width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-3); }
+.sidebar-label .lb-ic .ic svg { width: 14px; height: 14px; }
+.sidebar-label .lb-text { flex: 1; }
+.sec-add {
+  width: 22px; height: 22px; flex: 0 0 22px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: var(--radius);
+  background: transparent; color: var(--text-3);
+  font-size: 14px; line-height: 1; cursor: pointer;
+  transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.sec-add:hover { background: var(--panel); border-color: var(--line); color: var(--accent); }
+/* 分区计数：demo 风格，标题右侧淡色数字 */
+.sec-num { font-size: 10px; color: var(--text-3); font-variant-numeric: tabular-nums; min-width: 12px; text-align: right; }
+/* 悬停才显示新建/清空按钮，保持标题清爽 */
+.sidebar-label .sec-add { opacity: 0; transition: opacity 120ms var(--ease-out), background 120ms var(--ease-out), color 120ms var(--ease-out); }
+.sidebar-label:hover .sec-add, .sidebar-label:focus-within .sec-add { opacity: 1; }
+.sidebar-label .sec-add .ic svg { width: 13px; height: 13px; }
+.sidebar-section .tree-box.collapsed { display: none; }
+.tree-node {
+  height: 27px;
+  display: flex; align-items: center; gap: 6px;
+  padding: 0 8px 0 var(--indent, 12px);
+  border: 0; border-left: 2px solid transparent; border-radius: 0 var(--radius) var(--radius) 0;
+  background: transparent; color: var(--text-2);
+  font-size: 12px; text-align: left; cursor: pointer; width: 100%; white-space: nowrap;
+  transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.tree-node:hover { background: var(--panel-3); color: var(--text); }
+/* 选中态只靠背景色区分，不再画左侧竖线（用户要求去掉前导双竖线） */
+.tree-node.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+/* 分组节点：靠字重与缩进分层，不再给每个分组单独画横线，避免细线杂乱 */
+.tree-node.tree-group .tn-label { font-weight: 500; color: var(--text-2); }
+.tree-node.tree-group .tn-ic { color: var(--text-3); }
+/* 子层条目比根分组更轻，避免整棵树下半部分一片深色 */
+.tree-node:not([data-depth="0"]):not(.active) .tn-label { color: var(--text-3); font-weight: 400; }
+.tree-node.tree-group-root { margin-top: 2px; }
+.tree-node[data-depth="1"]:not(.tree-group) .tn-label::before {
+  content: "·"; margin-right: 4px; color: var(--text-3);
+}
+.tree-node .tn-ic { width: 16px; height: 16px; flex: 0 0 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-3); }
+.tree-node.active .tn-ic { color: var(--accent); }
+.tree-node .tn-ic .ic svg { width: 14px; height: 14px; }
+.tree-node .tn-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; min-width: 0; }
+.tree-node .tn-label.detail { flex: 1 1 auto; min-width: 0; }
+.tree-node .tn-count { margin-left: auto; font-size: 10px; color: var(--text-3); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.tree-node .tn-edit { order: 9; margin-left: 2px; }
+.tree-node .tn-edit-space { order: 9; width: 18px; flex: 0 0 18px; margin-left: 2px; }
+.tree-node .tw { width: 14px; height: 14px; flex: 0 0 14px; opacity: .85; display: inline-flex; align-items: center; justify-content: center; }
+.tree-node .tw .ic svg { width: 12px; height: 12px; }
+.tree-node .tw .ic svg { transition: transform .12s ease; }
+.tree-node:not(.expanded) .tw .ic svg { transform: rotate(-90deg); }
+.tree-node.ghost .tn-label { color: var(--text-3); text-decoration: line-through; }
+.tree-node.drop-target { background: var(--accent-soft); outline: 1px dashed var(--accent); }
+.tree-empty { padding: 4px 10px 4px 26px; font-size: 11px; color: var(--text-3); }
+.tag-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; border: 1px solid var(--line); }
+/* 侧栏条目：颜色圆点 + 描述副文本 + 悬停编辑（demo 风格，扁平） */
+.tree-node { position: relative; }
+/* ---------- 方案B：分层折线导轨（扁平 DOM 用绝对定位片段拼接） ----------
+   每一级祖先一根竖线，位置对齐到该级 chevron 中心；最后一个子项处收口到行中心；
+   子项用一段短横线折到行首。选中时整条路径点亮成主色。 */
+.tn-guides { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.tn-guide {
+  position: absolute; top: 0; bottom: 0; width: 1px;
+  background: var(--line); opacity: .55;
+}
+.tn-guide.close { bottom: 50%; }
+.tn-elbow {
+  position: absolute; top: 50%; width: 11px; height: 1px;
+  background: var(--line); opacity: .55;
+}
+/* 选中路径导轨保持中性淡线，不再用 --accent 加深（用户要求去掉蓝色加深线）；
+   选中反馈由节点 .active 背景承担，导轨只作层级指引。 */
+.tree-node.lit .tn-guide, .tree-node.lit .tn-elbow { background: var(--line); opacity: .55; }
+.tree-node .tn-mark {
+  width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%;
+  background: var(--item-color, var(--text-3)); border: 1px solid var(--line);
+}
+.tree-node .tn-desc { font-size: 10px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 88px; }
+.tree-node .tn-label.detail { display: flex; flex-direction: column; justify-content: center; min-width: 0; line-height: 1.25; }
+.tree-node .tn-label.detail .l1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-node .tn-label.detail .l2 { font-size: 10px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-node .tn-edit { width: 18px; height: 18px; flex: 0 0 18px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 4px; background: transparent; color: var(--text-3); opacity: 0; transition: opacity 120ms var(--ease-out); }
+.tree-node:hover .tn-edit, .tree-node:focus-within .tn-edit { opacity: 1; }
+.tree-node .tn-edit:hover { background: var(--panel); color: var(--accent); }
+.tree-node .tn-edit .ic svg { width: 12px; height: 12px; }
+/* 已移除 .tree-node.active::before 竖线：选中只靠背景，导轨保持中性淡线 */
+
+/* ---------- 共享分隔条：三套唯一真源（轻量扁平） ----------
+   静态只有一条极淡中线与居中 22px 小把手；hover / 拖拽才用强调色提示可拖动。
+   6px 命中区保证易拖拽，但视觉重量远低于「整条实色粗线」或「栏位边框 + 分隔线」双重画线。
+   JS 拖拽态类名：CommandMap/FileMap 用 .dragging，SSHMap 用 .active，此处一并覆盖。 */
+.splitter {
+  flex: 0 0 6px; width: 6px; position: relative; z-index: 2;
+  cursor: col-resize; background: transparent; touch-action: none;
+}
+.splitter::before {
+  content: ""; position: absolute; left: 50%; top: 0; bottom: 0;
+  width: 1px; margin-left: -.5px; background: var(--line-soft);
+}
+.splitter::after {
+  content: ""; position: absolute; left: 50%; top: 50%;
+  width: 4px; height: 22px; transform: translate(-50%, -50%);
+  border-left: 1px solid var(--line-strong);
+  border-right: 1px solid var(--line-strong);
+  opacity: .5; border-radius: 1px;
+}
+.splitter:hover::before, .splitter.dragging::before, .splitter.active::before { background: var(--accent-line); }
+.splitter:hover::after, .splitter.dragging::after, .splitter.active::after { border-color: var(--accent); opacity: 1; }
+
+
+/* ---------- 两 App 共用的派生语义令牌（CommandMap 卡片/中栏/代码区） ---------- */
+html[data-theme="light"] {
+  --panel-card: var(--panel);
+  --panel-card-hover: var(--panel-3);
+  --panel-card-sel: var(--accent-soft);
+  --nav-tree-bg: var(--panel);
+  --mid-bg: var(--panel-2);
+  --code-bg: var(--panel-2);
+  --muted: var(--text-3);
+  --selected-line: var(--accent);
+}
+html[data-theme="dark"] {
+  --panel-card: var(--panel-2);
+  --panel-card-hover: var(--panel-3);
+  --panel-card-sel: var(--accent-soft);
+  --nav-tree-bg: var(--bg);
+  --mid-bg: var(--panel-2);
+  --code-bg: var(--panel-2);
+  --muted: var(--text-3);
+  --selected-line: var(--accent);
+}

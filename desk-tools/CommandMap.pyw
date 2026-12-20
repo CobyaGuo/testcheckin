@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
-"""CommandMap 启动入口：保存 shell / cmd / python 命令，按标签管理，一键运行并实时查看输出。
+"""CommandMap 启动入口：pywebview (WebView2) 版命令面板。
 
+保存 shell / cmd / python 命令，按标签管理，一键运行并实时查看输出。
 纯本地：无 server、无网络、无鉴权、无远程/多人能力。
+
+Windows 强制 WebView2 Runtime：启动前检测，缺失则原生提示并退出，
+绝不回退 MSHTML/IE，也绝不主动安装。
 """
 import os
 import sys
@@ -9,10 +13,10 @@ from pathlib import Path
 
 
 def _early_app_identity():
-    """在导入 Qt / 创建任何窗口之前完成 AppUserModelID 全流程注册。
+    """在创建任何窗口之前完成 AppUserModelID 全流程注册。
 
     任务栏图标有两道关卡，缺一不可：
-    1) 进程侧：SetCurrentProcessExplicitAppUserModelID 必须早于首个 Qt 窗口，
+    1) 进程侧：SetCurrentProcessExplicitAppUserModelID 必须早于首个窗口，
        否则任务栏按钮归属会被固化为 pythonw.exe；
     2) 注册表侧：Windows 按 AppID 到 HKCU\\Software\\Classes\\AppUserModelId
        查 IconUri，只设进程 AppID 而没写这个键，任务栏查不到图标就回退通用
@@ -47,8 +51,10 @@ def _early_app_identity():
 _early_app_identity()
 
 # ---------------------------------------------------------------------------
-# Windows 无黑框代理：握手常量只在 commandmap.runner 定义，本入口导入复用，
-# 避免新增协议/参数变体时多处漂移。sys.path 必须先指向 app/lib 才能导入包。
+# Windows 无黑框执行代理：api.py 用 pythonw + 本入口 + RUNNER_FLAG 启动子进程，
+# 在隐藏窗口里跑真实命令并用 Job Object 保证中断时杀掉整棵进程树。
+# 握手常量只在 commandmap.runner 定义，本入口导入复用，避免多处漂移。
+# sys.path 必须先指向 app/lib 才能导入包。
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(Path(__file__).resolve().parent / "app" / "lib"))
 from commandmap.runner import RUNNER_FLAG

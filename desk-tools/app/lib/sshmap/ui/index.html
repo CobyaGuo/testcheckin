@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSHMap</title>
+<!-- 首屏主题：在样式加载前同步应用上次选择，避免异步 bootstrap 覆盖导致闪烁/竞态 -->
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('desktools-theme-sshmap');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (e) {}
+})();
+</script>
+<link rel="stylesheet" href="../../ui-common/theme.css">
+<link rel="stylesheet" href="vendor/xterm.min.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- 菜单栏（与 CommandMap 同款：品牌 + 菜单 + 单个纯图标添加按钮） -->
+  <div class="menubar" id="menubar">
+    <div class="brand"><span class="brand-mark" data-ico="terminal"></span><span class="brand-name">SSHMap</span></div>
+    <div class="menu-list">
+      <button class="menu-top" data-menu="view" role="menuitem" aria-haspopup="true" aria-expanded="false">视图</button>
+      <button class="menu-top" data-menu="tools" role="menuitem" aria-haspopup="true" aria-expanded="false">工具</button>
+      <button class="menu-top" data-menu="help" role="menuitem" aria-haspopup="true" aria-expanded="false">帮助</button>
+    </div>
+    <div class="menubar-spacer"></div>
+    <span class="app-summary" id="appSummary">0 会话 · 0 在线</span>
+    <button class="icon-btn small tool-plus" id="newSessionBtn" title="新建：主机 / 快捷命令 / 会话" aria-label="新建" data-ico="plus"></button>
+    <button class="icon-btn small" id="themeBtn" title="切换主题 (Ctrl+Shift+L)" aria-label="切换主题" data-ico="theme"></button>
+  </div>
+
+  <!-- 四栏主体 -->
+  <div class="workspace" id="workspace">
+
+    <!-- 左栏：搜索 + 范围 + 导航树 + 活动会话 + 操作 -->
+    <nav class="sidebar" id="sidebar" aria-label="导航">
+      <div class="search-box">
+        <span class="search-ic" data-ico="search"></span>
+        <input id="search" type="search" placeholder="搜索别名 / 命令体 / 主机 / 标签…  Ctrl+F" aria-label="搜索" autocomplete="off">
+        <button class="search-clear" id="searchClear" data-ico="close" title="清空" aria-label="清空搜索"></button>
+      </div>
+      <div class="scope-chips" id="scopeChips"></div>
+      <div class="nav-hint">点节点筛选 · 三角展开/折叠 · 中栏双击连接</div>
+      <div class="tree-scroll" id="navTree" role="tree" aria-label="主机导航树" tabindex="0"></div>
+      <div class="side-label">活动会话</div>
+      <div class="session-cards" id="sessionCards" role="list" aria-label="活动会话"></div>
+    </nav>
+
+    <div class="splitter" data-split="0"></div>
+
+    <!-- 第二栏：SSH 主机列表 -->
+    <section class="hostcol" id="hostcol">
+      <div class="col-head">
+        <span class="col-title">SSH 主机</span>
+        <span class="muted" id="hostCount">0 台</span>
+        <span class="grow"></span>
+        <button class="icon-btn small" id="newHostBtn" data-ico="plus" title="新建主机" aria-label="新建主机"></button>
+      </div>
+      <div class="search-box">
+        <span class="search-ic" data-ico="search"></span>
+        <input id="hostFilter" type="search" placeholder="筛选：名称 / 地址 / 环境 / 标签" aria-label="筛选主机" autocomplete="off">
+      </div>
+      <div class="host-list" id="hostList" role="listbox" aria-label="SSH 主机列表" tabindex="0"></div>
+    </section>
+
+    <div class="splitter" data-split="1"></div>
+
+    <!-- 第三栏：终端工作区 -->
+    <section class="termcol" id="termcol">
+      <div class="term-head" id="termHead">
+        <span class="state-dot" id="headerDot"></span>
+        <span class="term-name" id="headerName">未连接</span>
+        <span class="muted" id="headerMeta">点击「＋ 新连接」开始</span>
+        <span class="grow"></span>
+        <button class="icon-btn small" id="findBtn" data-ico="search" title="查找 (Ctrl+F)" aria-label="查找"></button>
+        <button class="icon-btn small" id="exportTermBtn" data-ico="export" title="导出终端输出" aria-label="导出终端输出"></button>
+        <button class="icon-btn small" id="keepAliveBtn" data-ico="refresh" title="续期保活" aria-label="续期保活"></button>
+        <button class="icon-btn small" id="extTermBtn" data-ico="desktop" title="系统终端打开" aria-label="系统终端打开"></button>
+        <button class="icon-btn small danger" id="disconnectBtn" data-ico="close" title="断开" aria-label="断开"></button>
+      </div>
+      <div class="session-bar" id="sessionBar" hidden></div>
+      <div class="term-stack" id="termStack">
+        <div class="empty-state" id="termEmpty">点击「＋ 新连接」连接远程主机<br>快捷命令会自动发送到当前活动会话</div>
+      </div>
+      <!-- 快捷命令抽屉 -->
+      <div class="drawer" id="drawer">
+        <span class="quick-label">快捷命令</span>
+        <div class="pill-strip" id="pillStrip"></div>
+        <button class="icon-btn small" id="addQuickBtn" data-ico="plus" title="新建快捷命令" aria-label="新建快捷命令"></button>
+        <button class="link" id="drawerToggle">▾ 展开</button>
+      </div>
+      <div class="drawer-panel" id="drawerPanel" hidden>
+        <button class="btn" id="paletteBtn">命令面板 Ctrl+K</button>
+        <div class="pill-grid" id="pillGrid"></div>
+      </div>
+      <!-- 输入栏 -->
+      <div class="input-bar" id="inputBar">
+        <div class="input-row">
+          <span class="prompt">$</span>
+          <textarea id="cmdInput" rows="1" placeholder="输入命令，回车发送 · Shift+Enter 换行" aria-label="命令输入"></textarea>
+          <button class="btn primary" id="sendBtn">发送</button>
+        </div>
+        <div class="hint-row">
+          <span class="risk-hint" id="riskHint"></span>
+          <span class="grow"></span>
+          <button class="link" id="ctrlCBtn">⌃C 中断</button>
+          <button class="link danger" id="ctrlDBtn">Ctrl+D</button>
+          <button class="link" id="tabBtn">Tab 补全</button>
+          <button class="link" id="clearBtn">清屏</button>
+          <span class="target-chip" id="targetChip">→ 未连接</span>
+          <button class="mini-btn" id="pinBtn" disabled>钉住</button>
+          <label class="check-row"><input type="checkbox" id="receiptCb"><span>执行回执</span></label>
+        </div>
+      </div>
+      <!-- 高危确认条 -->
+      <div class="safety-bar" id="safetyBar" hidden>
+        <span class="safety-text" id="safetyText"></span>
+        <label class="check-row" id="safetyConfirmWrap" hidden><input type="checkbox" id="safetyConfirm"><span>确认生产环境</span></label>
+        <button class="btn" id="safetyFillBtn">仅填入</button>
+        <button class="btn danger" id="safetySendBtn">确认执行</button>
+        <button class="btn" id="safetyCancelBtn">取消</button>
+      </div>
+    </section>
+
+    <div class="splitter" data-split="2"></div>
+
+    <!-- 第四栏：上下文详情 -->
+    <section class="detailcol" id="detailcol">
+      <div class="col-head">
+        <span class="col-title" id="detailHead">详情</span>
+        <button class="mini-btn" id="detailCloseBtn" title="隐藏详情栏" aria-label="隐藏详情栏">×</button>
+      </div>
+      <div class="page" id="detailEmpty">
+        <div class="muted">在左侧导航树中选择命令、主机或会话<br>查看描述、元信息与快捷操作。</div>
+      </div>
+      <div class="page" id="statsPage" hidden>
+        <div class="muted wrap">全库总览（统计所有主机/命令/会话，与选中项无关）</div>
+        <div class="stat-grid" id="statGrid"></div>
+      </div>
+      <div class="page" id="detailPage" hidden>
+        <div class="card detail-card" id="detailCard"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 状态栏 -->
+  <div class="statusbar">
+    <span id="statusText"></span>
+    <span class="grow"></span>
+    <span id="runningBadge" class="meta-status" hidden></span>
+    <button class="link" id="warnBtn" hidden>配置告警</button>
+  </div>
+</div>
+
+<!-- 下拉 / 右键 / 选择器 / 模态 / 提示 宿主 -->
+<div class="dropdown" id="dropdown" hidden></div>
+<div class="context-menu" id="contextMenu" hidden></div>
+<div class="context-menu submenu picker-menu" id="pickerMenu" hidden></div>
+<div class="modal-overlay" id="modalOverlay" hidden><div class="modal" id="modal"></div></div>
+<div class="toast-host" id="toastHost"></div>
+
+<script src="../../ui-common/ui.js"></script>
+<script src="vendor/xterm.min.js"></script>
+<script src="vendor/xterm-addon-fit.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

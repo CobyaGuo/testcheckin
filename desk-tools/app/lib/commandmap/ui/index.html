@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CommandMap</title>
+<!-- 首屏主题：在样式加载前同步应用上次选择，避免异步 bootstrap 覆盖导致闪烁/竞态 -->
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('desktools-theme-commandmap');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (e) {}
+})();
+</script>
+<link rel="stylesheet" href="../../ui-common/theme.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- 菜单栏 -->
+  <div class="menubar" id="menubar" role="menubar">
+    <div class="brand"><span class="brand-mark" data-ico="terminal"></span><span class="brand-name">CommandMap</span></div>
+    <div class="menu-list">
+      <button class="menu-top" data-menu="view" role="menuitem" aria-haspopup="true" aria-expanded="false">视图</button>
+      <button class="menu-top" data-menu="tools" role="menuitem" aria-haspopup="true" aria-expanded="false">工具</button>
+      <button class="menu-top" data-menu="help" role="menuitem" aria-haspopup="true" aria-expanded="false">帮助</button>
+    </div>
+    <div class="menubar-spacer"></div>
+    <button class="icon-btn small tool-plus" id="newCmdBtn" title="新建命令 (Ctrl+N)" aria-label="新建命令" data-ico="plus"></button>
+    <button class="icon-btn small" id="themeBtn" title="切换主题 (Ctrl+Shift+L)" aria-label="切换主题" data-ico="theme"></button>
+  </div>
+
+  <!-- 主体：三栏 -->
+  <div class="workspace" id="workspace">
+
+    <!-- 左栏：搜索 + 范围 + 导航树 + 全局操作 -->
+    <nav class="sidebar" id="sidebar" aria-label="导航">
+      <div class="search-box">
+        <span class="search-ic" data-ico="search"></span>
+        <input id="search" type="search" placeholder="搜索命令…  Ctrl+F / Esc" aria-label="搜索命令" autocomplete="off">
+        <button class="search-clear" id="searchClear" title="清空" aria-label="清空搜索" data-ico="close"></button>
+      </div>
+      <div class="side-label">搜索范围</div>
+      <div class="scope-chips" id="scopeChips"></div>
+      <label class="check-row"><input type="checkbox" id="localSearch"><span>仅在当前集合内搜索</span></label>
+      <div class="nav-hint">点节点筛选 · 三角展开/折叠 · 中栏双击运行</div>
+      <div class="tree-scroll" id="navTree" role="tree" aria-label="命令导航树" tabindex="0"></div>
+      <label class="check-row"><input type="checkbox" id="skipTimeout"><span>全局跳过超时</span></label>
+    </nav>
+
+    <!-- 分隔条 1 -->
+    <div class="splitter" data-split="0"></div>
+
+    <!-- 中栏：命令列表 -->
+    <section class="midcol" id="midcol">
+      <div class="mid-head">
+        <div class="mid-title-row">
+          <span class="mid-title" id="midTitle">全部命令</span>
+          <span class="tag" id="midCount">—</span>
+        </div>
+        <div class="mid-sub" id="midSub">选中集合下的条目</div>
+        <div class="tag-pills" id="tagPills"></div>
+      </div>
+      <div class="cmd-list" id="cmdList" role="listbox" aria-label="命令列表" tabindex="0"></div>
+    </section>
+
+    <!-- 分隔条 2 -->
+    <div class="splitter" data-split="1"></div>
+
+    <!-- 右栏：统计页 / 详情页 -->
+    <section class="detailcol" id="detailcol">
+      <!-- 统计页 -->
+      <div class="page" id="statsPage">
+        <div class="muted wrap">全库总览（统计所有命令，与选中项无关）<br>← 点中栏任一命令查看详情与运行；Ctrl+F 聚焦、Esc 清空</div>
+        <div class="card stats-card">
+          <div class="stat-grid">
+            <div class="stat"><div class="stat-num" id="statCount">0</div><div class="muted">命令数</div></div>
+            <div class="stat"><div class="stat-num" id="statRunning">0</div><div class="muted">运行中</div></div>
+            <div class="stat"><div class="stat-num" id="statSuccess">0</div><div class="muted">近期成功</div></div>
+            <div class="stat"><div class="stat-num" id="statTags">0</div><div class="muted">标签数</div></div>
+          </div>
+        </div>
+        <div class="cap">最近运行</div>
+        <div class="log-hint" id="globalLogHint"></div>
+        <div class="records" id="globalRecords"></div>
+      </div>
+      <!-- 详情页 -->
+      <div class="page" id="detailPage" hidden>
+        <div class="card detail-card">
+          <div class="detail-header">
+            <span class="alias" id="detailAlias"></span>
+            <span class="badges" id="detailBadges"></span>
+            <span class="grow"></span>
+            <button class="btn primary" id="runBtn" data-ico="play">▶ 运行</button>
+            <button class="btn ghost" id="blockedBtn" hidden>▶ 运行</button>
+            <button class="btn" id="editBtn">✎ 编辑</button>
+          </div>
+          <div class="muted" id="detailMeta"></div>
+          <div class="muted hit-label" id="hitLabel" hidden></div>
+          <div class="note" id="noteLabel" hidden></div>
+          <pre class="code-preview" id="codePreview"></pre>
+          <div class="cap">元信息</div>
+          <div class="meta-grid" id="metaGrid"></div>
+        </div>
+        <div class="cap">执行记录</div>
+        <div class="log-hint" id="detailLogHint"></div>
+        <div class="records" id="detailRecords"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 状态栏 -->
+  <div class="statusbar">
+    <span id="statusInfo" class="status-info"></span>
+    <span id="statusText"></span>
+    <span class="grow"></span>
+    <span id="runningBadge" class="meta-status" hidden></span>
+    <button class="link" id="warnBtn" hidden>配置告警</button>
+  </div>
+</div>
+
+<!-- 工具栏「工具」菜单：统计 / 导出导入 / 文档导出 -->
+<div class="dropdown tools-menu" id="toolsDropdown" hidden>
+  <div class="menu-item" id="importBtn" data-act="import"><span class="mi-ic" data-ico="import"></span><span>导入配置…</span></div>
+  <div class="menu-item" id="exportBtn" data-act="export"><span class="mi-ic" data-ico="export"></span><span>导出配置…</span></div>
+  <div class="menu-sep"></div>
+  <div class="menu-item" data-act="export-md"><span class="mi-ic" data-ico="doc"></span><span>导出 Markdown…</span></div>
+  <div class="menu-item" data-act="export-html"><span class="mi-ic" data-ico="globe"></span><span>导出 HTML（单文件）…</span></div>
+</div>
+
+<!-- 下拉菜单宿主 -->
+<div class="dropdown" id="dropdown" hidden></div>
+<!-- 右键菜单宿主 -->
+<div class="context-menu" id="contextMenu" hidden></div>
+<!-- 点击式选择器宿主（打标签 / 添加到收藏） -->
+<div class="context-menu submenu picker-menu" id="pickerMenu" hidden></div>
+<!-- 模态对话框宿主 -->
+<div class="modal-overlay" id="modalOverlay" hidden>
+  <div class="modal" id="modal"></div>
+</div>
+<!-- 提示宿主 -->
+<div class="toast-host" id="toastHost"></div>
+
+<script src="../../ui-common/ui.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

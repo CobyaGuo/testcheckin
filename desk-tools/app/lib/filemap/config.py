@@ -1,103 +1,110 @@
 # -*- coding: utf-8 -*-
-"""filemap 配置：纯本地 JSON，统一存于 desk-tools/app/cfg/filemap.json。
+"""FileMap（新版）配置：直接沿用 app/cfg/filemap.json。
 
-与便携工具集内其他程序一致：配置与源码同目录，换机器时整个 desk-tools
-目录一起拷贝即可带走标签与链接资产，不引入 %APPDATA% 分流。
+新版将来会直接改名为老版本、老版本文件被删除，因此配置必须与老版本共用
+同一份文件与字段名：读取时兼容旧版 snake_case 并映射为新版 camelCase，
+写入时同时落两套键名，老版本可直接读取，无需任何迁移步骤。
+读取逐字段容错、集中告警；写入原子替换；日志按大小轮转。
 测试与嵌入方可直接覆盖 CFG_DIR / CONFIG_PATH（pathlib.Path）。
-读写异常不再静默吞掉，而是通过 get_warnings() 暴露给 UI 提示。
+
+数据口径与旧版 lib/filemap 对齐（便于需求逐条验收）：
+  tagDefs   {名称: {color, created, note, noteAt}}   "/" 表示层级
+  fileTags  {规范路径: [{"t": 名称, "at": 时间戳}]}
+  links     [{id, name, url, note, tags:[], group, created}]  虚拟链接，不落真实文件
+  favSets   {集合名: [路径, ...]}    "/" 表示嵌套层级
+  smarts    [{id, name, scope, query}]  智能文件夹
+  itemMeta  {"<kind>:<id>": {desc, color, created, ...}}  侧栏条目扩展元数据
+             kind ∈ favSets/smart/link/tag；用于描述、颜色、智能条件组等
+  recentFiles [{path, at}]  最近文档，最多 50
+  ui        {fontScale, navExpanded, navSelected, treeVisible, ...}
 """
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
 try:
     from ..common.atomic import atomic_write_json
-    from ..common.fields import MISSING, as_dict, as_list, as_str, read_json_file
+    from ..common.fields import MISSING, as_bool, as_dict, as_int, as_list, as_str, read_json_file
 except ImportError:                       # 顶层 filemap 包（app/lib 直接入 sys.path）
     from common.atomic import atomic_write_json
-    from common.fields import MISSING, as_dict, as_list, as_str, read_json_file
+    from common.fields import MISSING, as_bool, as_dict, as_int, as_list, as_str, read_json_file
 
-_TOOLS_DIR = Path(__file__).resolve().parents[2]   # desk-tools/
+_TOOLS_DIR = Path(__file__).resolve().parents[2]
 CFG_DIR = _TOOLS_DIR / "cfg"
-CONFIG_PATH = CFG_DIR / "filemap.json"
-LEGACY_CONFIG_PATH = CFG_DIR / "commander.json"   # 品牌改名前的用户配置，首次运行自动接管
+LOG_DIR = _TOOLS_DIR / "logs"
+# 配置路径在下方兼容层统一定义为 filemap.json（与旧版共用同一份）
+LOG_PATH = LOG_DIR / "filemap.log"
+_LOCK = threading.Lock()
 
-# 默认值只存 ~ 占位符：模块导入期就 expanduser 会把当前电脑的用户名固化进
-# 配置，换电脑/换账户后这些绝对路径全部失效。真正的解析放在 load() 里按
-# 当前运行环境完成，必要时按名称回退到系统标准目录。
+RECENT_MAX = 50
+FONT_MIN, FONT_MAX, FONT_DEFAULT = 80, 150, 100    # 字号百分比范围
+
 DEFAULTS = {
-    "favorites": [
+    "theme": "dark",                      # dark | light
+    "showHidden": False,
+    # panes[i].tabs[j]: {path, history, hpos, name, color, lock}
+    #   lock: none | child（仅子目录） | fixed（锁定目录，禁止离开）
+    "panes": [
+        {"tabs": [{"path": "~", "history": [], "hpos": 0, "name": "", "color": "", "lock": "none"}], "activeTab": 0},
+        {"tabs": [{"path": "~", "history": [], "hpos": 0, "name": "", "color": "", "lock": "none"}], "activeTab": 0},
+    ],
+    "activePane": 0,
+    "window": {"w": 1360, "h": 860, "maximized": False, "splitRatio": 0.5},
+    "navWidth": 220,
+    # ---- 数据中心 ----
+    "tagDefs": {},                        # 层级标签定义
+    "fileTags": {},                       # 路径 -> 标签挂载
+    "links": [],                          # 虚拟链接
+    "favorites": [                        # 常用目录（~ 占位，load 时重定位）
         {"name": "桌面", "path": "~/Desktop"},
         {"name": "下载", "path": "~/Downloads"},
         {"name": "文档", "path": "~/Documents"},
     ],
-    "panes": [
-        {"tabs": [{"path": "~"}]},
-        {"tabs": [{"path": "~"}]},
-    ],
-    "active_pane": 0,
-    "show_hidden": False,
-    "single_pane": False,
-    "window": {"w": 1280, "h": 800, "maximized": False},
-    # 链接文件：标准 .url 不携带自定义描述，描述单独存这张表
-    # 虚拟链接：只写本配置，不落真实 .url 文件；links_dir 仅用于生成稳定虚拟路径
-    "links_dir": str(CFG_DIR / "links"),
-    "links": [],
-    "link_notes": {},   # 兼容历史真实 .url 描述
-    # 首次启动引导：三句话讲清标签/搜索/链接这三个核心价值点
-    "onboarding_seen": False,
-    # 「最近文档」：最近打开/查看的文件，每条 {path, at}，最多 RECENT_MAX 条
-    "recent_files": [],
-    "fav_tree": True,          # 标签分区是核心价值，侧栏默认展开而非藏起来
-    # 左侧树状态：收藏树按稳定 key 记录选中/展开，目录树按绝对路径记录选中
-    "ui": {"navSelected": "", "navExpanded": {}, "fsSelected": ""},
-    # 右键「新建」子菜单的文件类型：label 显示名、ext 扩展名（不含点）、
-    # template 初始内容。用户可在 filemap.json 里增删条目或调整顺序。
-    "new_file_types": [
+    "favSets": {},                        # 收藏集（嵌套用 /）
+    "smarts": [],                         # 智能文件夹
+    "itemMeta": {},                       # 侧栏条目扩展元数据 {kind:id -> {...}}
+    "recentFiles": [],                    # 最近文档
+    "ui": {
+        "fontScale": FONT_DEFAULT,
+        "navExpanded": {},
+        "navSelected": "",
+        "treeVisible": True,
+        "singlePane": False,
+        # 本轮新增：目录树/收藏树展开状态、分区收起状态、侧栏搜索条件
+        "treeExpanded": {},
+        "dirExpanded": {},
+        "sectionCollapsed": {},
+        "sidebarFilter": "",
+        "sidebarView": "fav",                 # 侧栏默认打开收藏树（fav=收藏树 / dir=目录树）
+    },
+    "onboardingSeen": False,
+    "syncSystemNew": True,                 # 新建文件菜单同步 Windows 系统右键 ShellNew 注册类型
+    "newFileTypes": [
         {"label": "文本文档", "ext": "txt", "template": ""},
-        {"label": "Markdown 文档", "ext": "md", "template": ""},
-        {"label": "JSON 文件", "ext": "json", "template": ""},
-        {"label": "YAML 文件", "ext": "yml", "template": ""},
-        {"label": "Python 脚本", "ext": "py", "template": ""},
-        {"label": "HTML 文件", "ext": "html", "template": ""},
-        {"label": "CSS 样式表", "ext": "css", "template": ""},
-        {"label": "JavaScript 文件", "ext": "js", "template": ""},
-        {"label": "CSV 表格", "ext": "csv", "template": ""},
-        {"label": "XML 文件", "ext": "xml", "template": ""},
+        {"label": "Markdown", "ext": "md", "template": ""},
+        {"label": "JSON", "ext": "json", "template": "{}"},
+        {"label": "YAML", "ext": "yml", "template": ""},
+        {"label": "Python", "ext": "py", "template": ""},
+        {"label": "HTML", "ext": "html", "template": ""},
+        {"label": "CSS", "ext": "css", "template": ""},
+        {"label": "JavaScript", "ext": "js", "template": ""},
+        {"label": "CSV", "ext": "csv", "template": ""},
+        {"label": "XML", "ext": "xml", "template": ""},
     ],
-    # 是否同步 Windows 系统右键「新建」注册的类型：NullFile 建空文件、
-    # FileName 从系统模板复制、Data 写注册表内数据；Command/Handler 不接管。
-    # 本机装了 Office/WPS 并注册 ShellNew 后会自动多出对应类型；关掉则只显示上面自定义类型。
-    "sync_system_new": True,
 }
-
-
-RECENT_MAX = 50       # 「最近文档」保留条数上限
-
-
-def recent_key(path):
-    """最近文档去重键：Windows 大小写不敏感，Unix 保持大小写敏感。"""
-    raw = str(path or "").strip()
-    if not raw:
-        return ""
-    try:
-        p = os.path.abspath(os.path.expandvars(os.path.expanduser(raw)))
-        return os.path.normcase(p)
-    except Exception:
-        return raw
-
 
 _WARNINGS = []
 
 
-def _warn(msg):
-    if msg not in _WARNINGS:
+def warn(msg):
+    """内部/外部记录一条配置告警（去重），供 UI 启动后集中提示。"""
+    if msg and msg not in _WARNINGS:
         _WARNINGS.append(msg)
 
 
 def get_warnings():
-    """返回本会话累积的配置告警（去重），供 UI 集中提示。"""
     return list(_WARNINGS)
 
 
@@ -105,269 +112,470 @@ def clear_warnings():
     _WARNINGS.clear()
 
 
-def _valid_favorite(fav):
-    return (isinstance(fav, dict)
-            and isinstance(fav.get("name"), str) and fav["name"].strip()
-            and isinstance(fav.get("path"), str) and fav["path"].strip())
+def _log():
+    from .log import get_logger
+    return get_logger()
 
 
-_STANDARD_FOLDERS = (
-    ("桌面", "DesktopLocation"), ("下载", "DownloadLocation"),
-    ("文档", "DocumentsLocation"), ("图片", "PicturesLocation"),
-    ("音乐", "MusicLocation"), ("视频", "VideosLocation"),
+# ---------------- 路径与去重键 ----------------
+
+def recent_key(path):
+    """最近文档去重键：Windows 大小写不敏感，其他平台区分大小写。"""
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(os.path.expandvars(os.path.expanduser(raw))))
+    except Exception:
+        return raw
+
+
+# ---------------- 新旧配置字段兼容 ----------------
+# 新版将直接沿用旧版配置文件 app/cfg/filemap.json，并同时读写两套字段名，
+# 这样改名替换后无需任何迁移：新旧版本都能直接读取同一份配置。
+CONFIG_PATH = CFG_DIR / "filemap.json"
+
+_LEGACY_ALIASES = (
+    ("show_hidden", "showHidden"),
+    ("active_pane", "activePane"),
+    ("tag_defs", "tagDefs"),
+    ("file_tags", "fileTags"),
+    ("fav_sets", "favSets"),
+    ("smart_folders", "smarts"),
+    ("recent_files", "recentFiles"),
+    ("new_file_types", "newFileTypes"),
+    ("sync_system_new", "syncSystemNew"),
+    ("onboarding_seen", "onboardingSeen"),
+)
+def _legacy_favsets(value):
+    """旧版 fav_sets: {名:[{name,path}]} → 新版 favSets: {名:[path]}。"""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for name, arr in value.items():
+        if isinstance(arr, list):
+            out[str(name)] = [str(it.get("path", "")) for it in arr
+                              if isinstance(it, dict) and it.get("path")]
+    return out
+
+
+def _legacy_favsets_write(sets):
+    """新版 favSets → 旧版 fav_sets（值带 name/path，旧版直接认识）。"""
+    if not isinstance(sets, dict):
+        return {}
+    out = {}
+    for name, arr in sets.items():
+        rows = []
+        for p in (arr or []):
+            if isinstance(p, dict) and p.get("path"):
+                rows.append({"name": p.get("name") or os.path.basename(str(p["path"])),
+                             "path": p["path"]})
+            elif isinstance(p, str) and p:
+                rows.append({"name": os.path.basename(p.replace("\\", "/")) or p, "path": p})
+        out[str(name)] = rows
+    return out
+
+
+def _legacy_tagdefs(value):
+    """旧版 tag_defs 的 note_at → 新版 noteAt。"""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for name, info in value.items():
+        if isinstance(info, dict):
+            row = dict(info)
+            if "note_at" in row and "noteAt" not in row:
+                row["noteAt"] = row.pop("note_at")
+            out[str(name)] = row
+    return out
+
+
+def _tagdefs_write(defs):
+    out = {}
+    for name, info in (defs or {}).items():
+        if isinstance(info, dict):
+            row = dict(info)
+            if "noteAt" in row and "note_at" not in row:
+                row["note_at"] = row.pop("noteAt")
+            out[str(name)] = row
+    return out
+
+
+def _legacy_smarts(value):
+    """旧版 smart_folders 没有 id，补齐以便新版识别。"""
+    if not isinstance(value, list):
+        return []
+    out = []
+    for i, s in enumerate(value):
+        if not isinstance(s, dict):
+            continue
+        row = dict(s)
+        row.setdefault("id", "sm%d" % (i + 1))
+        row.setdefault("group", "")
+        out.append(row)
+    return out
+
+
+def _legacy_links(value):
+    """旧版 links 带 path 字段，新版只需 id/url；兼容两边。"""
+    if not isinstance(value, list):
+        return []
+    out = []
+    for i, l in enumerate(value):
+        if not isinstance(l, dict) or not l.get("url"):
+            continue
+        row = dict(l)
+        row.setdefault("id", "ln%d" % (i + 1))
+        row.setdefault("name", "")
+        row.setdefault("tags", [])
+        row.setdefault("group", "")
+        row.setdefault("note", "")
+        out.append(row)
+    return out
+
+
+def _links_write(links):
+    """新版 links 写回旧版：保证 path 字段存在（旧版据此校验）。"""
+    out = []
+    for l in (links or []):
+        if not isinstance(l, dict):
+            continue
+        row = dict(l)
+        if not row.get("path"):
+            row["path"] = "filemap://link/" + str(row.get("id", ""))
+        out.append(row)
+    return out
+
+
+def _merge_legacy(raw):
+    """把旧版 snake_case 字段映射成新版字段名（仅当新字段缺失）。"""
+    merged = dict(raw)
+    # 结构不同的字段要先转换，避免被上面的通用别名直接原样复制
+    converted = {
+        "tag_defs": ("tagDefs", _legacy_tagdefs),
+        "fav_sets": ("favSets", _legacy_favsets),
+        "smart_folders": ("smarts", _legacy_smarts),
+    }
+    for old, (new, fn) in converted.items():
+        if old in merged and new not in merged:
+            merged[new] = fn(merged[old])
+    for old, new in _LEGACY_ALIASES:
+        if old in converted:
+            continue
+        if old in merged and new not in merged:
+            merged[new] = merged[old]
+    if "links" in merged:
+        merged["links"] = _legacy_links(merged["links"])
+    return merged
+
+
+def _with_legacy_keys(cfg):
+    """返回同时包含新版与旧版字段名的字典，供 save 落盘，保证旧版可直接读取。"""
+    out = dict(cfg)
+    for old, new in _LEGACY_ALIASES:
+        if new in out:
+            out[old] = out[new]
+    out["tag_defs"] = _tagdefs_write(out.get("tagDefs", {}))
+    out["fav_sets"] = _legacy_favsets_write(out.get("favSets", {}))
+    out["smart_folders"] = [dict(s) for s in (out.get("smarts") or []) if isinstance(s, dict)]
+    out["links"] = _links_write(out.get("links", []))
+    return out
+
+
+_STANDARD = (
+    ("桌面", "Desktop"), ("下载", "Downloads"), ("文档", "Documents"),
+    ("图片", "Pictures"), ("音乐", "Music"), ("视频", "Videos"),
 )
 
 
-def _standard_folder(name):
-    """按中文收藏名取当前系统的真实位置（覆盖 OneDrive/重定向目录）。"""
+def resolve_path(path, name=None):
+    """展开 ~ / 环境变量；失效时按收藏名回落到当前系统标准目录（换机/OneDrive 重定向）。"""
+    raw = str(path or "").strip()
+    if not raw:
+        return raw
+    resolved = os.path.expandvars(os.path.expanduser(raw))
+    if os.path.isdir(resolved):
+        return resolved
     text = str(name or "")
-    if not text:
-        return ""
-    try:
-        from PySide6.QtCore import QStandardPaths
-        for label, attr in _STANDARD_FOLDERS:
-            if label in text:
-                loc = QStandardPaths.writableLocation(getattr(QStandardPaths, attr))
-                if loc:
-                    return os.path.normpath(loc)
-    except Exception:
-        pass
-    for label, folder in (("桌面", "Desktop"), ("下载", "Downloads"),
-                          ("文档", "Documents"), ("图片", "Pictures"),
-                          ("音乐", "Music"), ("视频", "Videos")):
+    for label, folder in _STANDARD:
         if label in text:
-            return os.path.normpath(os.path.join(os.path.expanduser("~"), folder))
-    return ""
-
-
-def _resolve_favorite_path(path, name=None):
-    """解析收藏路径：先展开 ~ / 环境变量，失效时按名称重定位到当前电脑。"""
-    raw = str(path or "").strip()
-    if not raw:
-        return raw
-    resolved = os.path.expandvars(os.path.expanduser(raw))
-    if os.path.isdir(resolved):
-        return resolved
-    alt = _standard_folder(name)
-    if alt and os.path.isdir(alt):
-        return alt
+            alt = os.path.normpath(os.path.join(os.path.expanduser("~"), folder))
+            if os.path.isdir(alt):
+                return alt
     return resolved
 
 
-def _resolve_pane_path(path):
-    """解析标签页路径；旧机器的 C:\\Users\\<别人> 映射到当前用户同名子目录。"""
-    raw = str(path or "").strip()
-    if not raw:
-        return raw
-    resolved = os.path.expandvars(os.path.expanduser(raw))
-    if os.path.isdir(resolved):
-        return resolved
-    home = os.path.normpath(os.path.expanduser("~"))
-    parent = os.path.dirname(home)
-    try:
-        rel = os.path.relpath(resolved, parent)
-    except ValueError:                       # 跨盘符，无法相对
-        return resolved
-    if rel == ".." or rel.startswith(".." + os.sep):
-        return resolved
-    parts = rel.split(os.sep)
-    if parts and os.path.normcase(parts[0]) != os.path.normcase(os.path.basename(home)):
-        candidate = os.path.normpath(os.path.join(home, *parts[1:]))
-        if os.path.isdir(candidate):
-            return candidate
-    return resolved
+# ---------------- 逐字段容错 ----------------
+
+def _valid_tags(info):
+    return (isinstance(info, dict) and isinstance(info.get("color"), str)
+            and str(info.get("color", "")).startswith("#"))
+
+
+def _bool_map(value):
+    """UI 展开状态允许 dict 或 JSON 字符串（QWebChannel 侧统一传字符串）。"""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): bool(v) for k, v in value.items()}
 
 
 def load(defaults=None):
-    """加载配置。defaults=None 哨兵：在调用时读取当前 DEFAULTS，
-    避免把可变字典写进默认参数而在模块导入时就被求值/共享。"""
     defaults = DEFAULTS if defaults is None else defaults
-    cfg = {}
-    # 品牌改名前的用户配置：新文件不存在而旧文件在时自动接管，标签/收藏/链接资产不丢
-    try:
-        if (Path(CONFIG_PATH) == CFG_DIR / "filemap.json"
-                and not Path(CONFIG_PATH).exists()
-                and Path(LEGACY_CONFIG_PATH).is_file()):
-            cfg = json.loads(Path(LEGACY_CONFIG_PATH).read_text(encoding="utf-8"))
-            if isinstance(cfg, dict):
-                save(cfg)
-                _warn("已自动接管改名前的配置 commander.json，后续使用 filemap.json")
-    except Exception as e:
-        _warn("旧配置接管失败：%s" % e)
-        cfg = {}
+    cfg = json.loads(json.dumps(defaults, ensure_ascii=False))   # 深拷贝
     raw, err = read_json_file(CONFIG_PATH)
-    if raw is MISSING:
-        pass                      # 首次运行，无配置属正常
-    elif err is not None:
-        _warn("配置读取失败，已按默认设置启动：%s" % err)
-        cfg = {}
-    elif not isinstance(raw, dict):
-        _warn("配置读取失败，已按默认设置启动：根节点不是对象")
-        cfg = {}
-    else:
-        cfg = raw
-    merged = json.loads(json.dumps(defaults, ensure_ascii=False))
-    for k, v in cfg.items():
-        merged[k] = v             # 保留 theme/split_sizes/file_tags 等扩展字段
+    if err is not None:
+        warn("配置读取失败，已按默认启动：%s" % err)
+    elif raw is MISSING:
+        pass                                    # 首次运行，无配置正常
+    elif isinstance(raw, dict):
+        # 旧版 snake_case 字段 -> 新版 camelCase；同时保留旧字段不丢
+        merged = _merge_legacy(raw)
+        for k, v in merged.items():
+            cfg[k] = v                           # 保留扩展到字段
+    elif raw is not None:
+        warn("配置根节点不是对象，已按默认启动")
 
-    # 逐字段容错：缺 name/path 的收藏会令树/菜单构建抛 KeyError 而启动崩溃
-    favs = merged.get("favorites")
-    if isinstance(favs, list):
+    # theme / activePane
+    if cfg.get("theme") not in ("dark", "light"):
+        cfg["theme"] = "dark"
+    cfg["showHidden"] = as_bool(cfg.get("showHidden"), False)
+    cfg["navWidth"] = as_int(cfg.get("navWidth"), 220, low=120, high=520)
+    ap = as_int(cfg.get("activePane"), 0, low=0, high=1)
+    cfg["activePane"] = ap
+
+    # window
+    win = as_dict(cfg.get("window"))
+    ratio = win.get("splitRatio", 0.5)
+    try:
+        ratio = float(ratio)
+    except (TypeError, ValueError):
+        ratio = 0.5
+    cfg["window"] = {
+        "w": as_int(win.get("w"), 1360, low=640, high=7680),
+        "h": as_int(win.get("h"), 860, low=480, high=4320),
+        "maximized": as_bool(win.get("maximized"), False),
+        "splitRatio": max(0.22, min(0.78, ratio)),
+    }
+
+    # panes：兼容旧单 tab 格式（{path,history,hpos}）→ 多 tab（{tabs,activeTab}）
+    panes = cfg.get("panes")
+    if not isinstance(panes, list) or len(panes) < 2:
+        warn("面板配置格式错误，已按默认双栏启动")
+        panes = json.loads(json.dumps(defaults.get("panes") or DEFAULTS["panes"]))
+        cfg["panes"] = panes
+    for p in panes:
+        if not isinstance(p, dict):
+            continue
+        if "tabs" not in p:                       # 旧格式：单 tab 直接升级
+            old = {"path": p.get("path", "~"), "history": p.get("history", []),
+                   "hpos": p.get("hpos", 0), "name": "", "color": "", "lock": "none"}
+            p["tabs"] = [old]
+        tabs = p.get("tabs")
+        if not isinstance(tabs, list) or not tabs:
+            tabs = [json.loads(json.dumps(DEFAULTS["panes"][0]["tabs"][0]))]
         good = []
-        for i, fav in enumerate(favs):
-            if _valid_favorite(fav):
-                good.append(fav)
-            else:
-                _warn("已忽略第 %d 条无效收藏（缺少名称或路径）" % (i + 1))
-        merged["favorites"] = good
-    elif favs is not None:
-        _warn("收藏配置格式错误，已按默认常用目录启动")
-        merged["favorites"] = json.loads(json.dumps(
-            defaults.get("favorites") or DEFAULTS.get("favorites", [])))
+        for t in tabs:
+            if not isinstance(t, dict):
+                continue
+            t.setdefault("path", "~"); t.setdefault("history", [])
+            t.setdefault("hpos", 0); t.setdefault("name", "")
+            t.setdefault("color", ""); t.setdefault("lock", "none")
+            t.setdefault("filter", ""); t.setdefault("filterRec", False)
+            t["filter"] = as_str(t.get("filter"), "")
+            t["filterRec"] = as_bool(t.get("filterRec"), False)
+            if t.get("lock") not in ("none", "child", "fixed"):
+                t["lock"] = "none"
+            if t["color"] and not (isinstance(t["color"], str)
+                                   and t["color"].startswith("#")):
+                t["color"] = ""
+            good.append(t)
+        p["tabs"] = good or [json.loads(json.dumps(DEFAULTS["panes"][0]["tabs"][0]))]
+        p["activeTab"] = as_int(p.get("activeTab"), 0, low=0, high=len(p["tabs"]) - 1)
 
-    # 收藏集格式损坏会让切换下拉/右键菜单构建时崩溃，逐项容错
-    sets = merged.get("fav_sets")
-    if sets is not None and not isinstance(sets, dict):
-        _warn("收藏集配置格式错误，已忽略")
-        merged["fav_sets"] = {}
-    elif isinstance(sets, dict):
-        merged["fav_sets"] = {k: v for k, v in as_dict(sets).items() if isinstance(v, list)}
+    # ui 子字段：保留旧版扩展键（fsSelected 等），再覆盖新版标准键
+    ui = as_dict(cfg.get("ui"))
+    cfg["ui"] = dict(ui)
+    cfg["ui"].update({
+        "fontScale": as_int(ui.get("fontScale"), FONT_DEFAULT, low=FONT_MIN, high=FONT_MAX),
+        "navExpanded": {k: bool(v) for k, v in as_dict(ui.get("navExpanded")).items()
+                        if isinstance(k, str)},
+        "navSelected": as_str(ui.get("navSelected"), ""),
+        "treeVisible": as_bool(ui.get("treeVisible"), True),
+        "singlePane": as_bool(ui.get("singlePane"), False),
+        "treeExpanded": _bool_map(ui.get("treeExpanded")),
+        "dirExpanded": _bool_map(ui.get("dirExpanded")),
+        "sectionCollapsed": _bool_map(ui.get("sectionCollapsed")),
+        "sidebarFilter": as_str(ui.get("sidebarFilter"), ""),
+        "sidebarView": "dir" if as_str(ui.get("sidebarView"), "fav") == "dir" else "fav",
+    })
 
-    # 链接描述表损坏时忽略，避免 tooltip 组装抛异常
-    notes = merged.get("link_notes")
-    if notes is not None and not isinstance(notes, dict):
-        _warn("链接描述配置格式错误，已忽略")
-        merged["link_notes"] = {}
-    elif isinstance(notes, dict):
-        merged["link_notes"] = {k: v for k, v in as_dict(notes).items()
-                                if isinstance(k, str) and isinstance(v, str)}
-    # 虚拟链接表：只接受字段完整的条目，损坏时忽略，避免 UI 组装抛异常
-    links = merged.get("links")
+    # 标签定义：只接受名称合法 + 颜色合法
+    tag_defs = cfg.get("tagDefs")
+    if tag_defs is not None and not isinstance(tag_defs, dict):
+        warn("标签定义格式错误，已忽略"); cfg["tagDefs"] = {}
+    elif isinstance(tag_defs, dict):
+        good = {}
+        for name, info in tag_defs.items():
+            nm = str(name or "").strip().strip("/")
+            if nm and _valid_tags(info):
+                good[nm] = {
+                    "color": str(info["color"]).lower(),
+                    "created": as_str(info.get("created"), ""),
+                    "note": as_str(info.get("note"), ""),
+                    "noteAt": as_str(info.get("noteAt"), ""),
+                }
+        cfg["tagDefs"] = good
+
+    # 文件标签：路径 -> [{t,at}]
+    file_tags = cfg.get("fileTags")
+    if file_tags is not None and not isinstance(file_tags, dict):
+        warn("文件标签格式错误，已忽略"); cfg["fileTags"] = {}
+    elif isinstance(file_tags, dict):
+        good = {}
+        for path, arr in file_tags.items():
+            if not isinstance(path, str) or not isinstance(arr, list):
+                continue
+            marks = [m for m in arr if isinstance(m, dict)
+                     and isinstance(m.get("t"), str) and m.get("t").strip()]
+            for m in marks:
+                try:
+                    m["at"] = float(m.get("at", time.time()))
+                except (TypeError, ValueError):
+                    m["at"] = time.time()
+            if marks:
+                good[os.path.normcase(os.path.abspath(os.path.expanduser(path)))] = marks
+        cfg["fileTags"] = good
+
+    # 虚拟链接：字段完整才保留
+    links = cfg.get("links")
     if links is not None and not isinstance(links, list):
-        _warn("虚拟链接配置格式错误，已忽略")
-        merged["links"] = []
+        warn("虚拟链接格式错误，已忽略"); cfg["links"] = []
     elif isinstance(links, list):
-        merged["links"] = [x for x in as_list(links)
-                           if isinstance(x, dict) and x.get("path") and x.get("url")]
-    # 最近文档：只接受路径+时间完整的记录，去重并截断到 50 条；
-    # 坏数据若留到 UI 会在构造虚拟视图时抛异常。
-    recent = merged.get("recent_files")
+        good = []
+        seen = set()
+        for x in links:
+            if not isinstance(x, dict) or not x.get("url") or not isinstance(x.get("url"), str):
+                continue
+            lid = as_str(x.get("id"), "") or ("ln%d" % (len(good) + 1))
+            if lid in seen:
+                lid = lid + "_%d" % (len(good) + 1)
+            seen.add(lid)
+            good.append({
+                "id": lid, "name": as_str(x.get("name"), ""),
+                "url": str(x["url"]), "note": as_str(x.get("note"), ""),
+                "tags": [t for t in as_list(x.get("tags")) if isinstance(t, str)],
+                "group": as_str(x.get("group"), ""),
+                "created": as_str(x.get("created"), ""),
+            })
+        cfg["links"] = good
+
+    # 收藏常用目录
+    favs = cfg.get("favorites")
+    if favs is not None and not isinstance(favs, list):
+        warn("收藏配置格式错误，已按默认恢复")
+        cfg["favorites"] = json.loads(json.dumps(DEFAULTS["favorites"]))
+    elif isinstance(favs, list):
+        cfg["favorites"] = [f for f in favs if isinstance(f, dict)
+                            and isinstance(f.get("name"), str) and f["name"].strip()
+                            and isinstance(f.get("path"), str) and f["path"].strip()]
+
+    # 收藏集：{名称: [路径]}
+    sets = cfg.get("favSets")
+    if sets is not None and not isinstance(sets, dict):
+        warn("收藏集格式错误，已忽略"); cfg["favSets"] = {}
+    elif isinstance(sets, dict):
+        cfg["favSets"] = {str(k): [p for p in as_list(v) if isinstance(p, str)]
+                          for k, v in sets.items()}
+
+    # 智能文件夹
+    smarts = cfg.get("smarts")
+    if smarts is not None and not isinstance(smarts, list):
+        warn("智能文件夹格式错误，已忽略"); cfg["smarts"] = []
+    elif isinstance(smarts, list):
+        cfg["smarts"] = [s for s in smarts if isinstance(s, dict)
+                         and isinstance(s.get("name"), str) and s["name"].strip()]
+
+    # 侧栏条目扩展元数据：{"kind:id": {desc,color,created,...}}
+    imeta = cfg.get("itemMeta")
+    if imeta is not None and not isinstance(imeta, dict):
+        warn("条目元数据格式错误，已忽略"); cfg["itemMeta"] = {}
+    elif isinstance(imeta, dict):
+        cfg["itemMeta"] = {str(k): v for k, v in imeta.items() if isinstance(v, dict)}
+    else:
+        cfg["itemMeta"] = {}
+
+    # 最近文档：去重 + 截断 + 时限
+    recent = cfg.get("recentFiles")
     if recent is not None and not isinstance(recent, list):
-        _warn("最近文档配置格式错误，已忽略")
-        merged["recent_files"] = []
+        warn("最近文档格式错误，已忽略"); cfg["recentFiles"] = []
     elif isinstance(recent, list):
         good, seen = [], set()
         for item in recent:
-            if not isinstance(item, dict):
-                continue
-            path = item.get("path")
-            if not isinstance(path, str) or not path.strip():
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
                 continue
             try:
                 at = float(item.get("at"))
             except (TypeError, ValueError):
                 continue
-            key = recent_key(path)
+            key = recent_key(item["path"])
             if not key or key in seen:
                 continue
             seen.add(key)
-            good.append({"path": path, "at": at})
-        merged["recent_files"] = good[:RECENT_MAX]
+            good.append({"path": item["path"], "at": at})
+        good.sort(key=lambda x: x["at"], reverse=True)
+        cfg["recentFiles"] = good[:RECENT_MAX]
 
-    if as_str(merged.get("links_dir"), None) is None:
-        # DEFAULTS 可能被测试/嵌入方替换成最小字典，不能假设键一定存在
-        merged["links_dir"] = defaults.get("links_dir") or os.path.join(
-            os.path.expanduser("~"), "Links")
-
-    # 右键「新建」文件类型：缺字段/格式坏的通通剔除，别让菜单构建时抛异常。
-    nft = merged.get("new_file_types")
-    default_nft = defaults.get("new_file_types") or DEFAULTS.get("new_file_types", [])
-    if nft is None:
-        merged["new_file_types"] = json.loads(json.dumps(default_nft))
-    elif not isinstance(nft, list):
-        _warn("新建文件类型配置格式错误，已按默认列表启动")
-        merged["new_file_types"] = json.loads(json.dumps(default_nft))
+    # 新建文件类型
+    nft = cfg.get("newFileTypes")
+    if not isinstance(nft, list) or not nft:
+        cfg["newFileTypes"] = json.loads(json.dumps(DEFAULTS["newFileTypes"]))
     else:
         good = []
-        for i, item in enumerate(nft):
+        for item in nft:
             if not isinstance(item, dict):
-                _warn("已忽略第 %d 条新建文件类型（格式错误）" % (i + 1))
                 continue
             label = as_str(item.get("label"), "")
             ext = as_str(item.get("ext"), "").strip().lstrip(".")
-            tpl = as_str(item.get("template"), "")
-            if not label or "/" in ext or "\\" in ext or ".." in ext:
-                _warn("已忽略第 %d 条新建文件类型（缺少名称或扩展名非法）" % (i + 1))
-                continue
-            good.append({"label": label, "ext": ext, "template": tpl})
-        merged["new_file_types"] = good
+            if label and ext and "/" not in ext and "\\" not in ext:
+                good.append({"label": label, "ext": ext, "template": as_str(item.get("template"), "")})
+        cfg["newFileTypes"] = good or json.loads(json.dumps(DEFAULTS["newFileTypes"]))
 
-    # panes 结构损坏同样会导致主窗口构建失败
-    panes = merged.get("panes")
-    if (not isinstance(panes, list) or len(panes) != 2
-            or any(not isinstance(p, dict) or not isinstance(p.get("tabs"), list)
-                   for p in panes)):
-        _warn("面板配置格式错误，已按默认布局启动")
-        merged["panes"] = json.loads(json.dumps(
-            defaults.get("panes") or DEFAULTS.get("panes", [])))
+    cfg["onboardingSeen"] = as_bool(cfg.get("onboardingSeen"), False)
 
-    # active_pane 越界会让 MainWindow.active_pane() 直接 IndexError 启动失败。
-    # 统一在 load 阶段归一到 [0, 1]（双栏布局），main 侧再做一次防御。
-    active = merged.get("active_pane", 0)
-    try:
-        idx = int(active)
-    except (TypeError, ValueError):
-        idx = 0
-    if idx != active or idx not in (0, 1):
-        _warn("活动面板配置无效（%r），已归一到 %d" % (active, max(0, min(1, idx))))
-    merged["active_pane"] = max(0, min(1, idx))
-
-    # 路径统一在此解析一次（覆盖用户配置与兜底默认值）：~ 占位符展开，
-    # 旧电脑的绝对路径按收藏名/用户目录重定位到当前电脑，避免换机后点不动。
-    for fav in merged.get("favorites", []):
-        if isinstance(fav, dict) and isinstance(fav.get("path"), str):
-            fav["path"] = _resolve_favorite_path(fav["path"], fav.get("name"))
-    for pane in merged.get("panes", []):
+    # 路径重定位：~ 展开 + 失效按名称回落
+    for fav in cfg["favorites"]:
+        fav["path"] = resolve_path(fav["path"], fav.get("name"))
+    for pane in cfg["panes"][:2]:
         if not isinstance(pane, dict):
             continue
         for tab in pane.get("tabs", []):
-            if isinstance(tab, dict) and isinstance(tab.get("path"), str):
-                tab["path"] = _resolve_pane_path(tab["path"])
+            tab["path"] = resolve_path(tab.get("path", "~"))
+            hist = [resolve_path(p) for p in as_list(tab.get("history")) if isinstance(p, str)]
+            if not hist:
+                hist = [tab["path"]]
+            tab["history"] = hist
+            tab["hpos"] = max(0, min(as_int(tab.get("hpos"), 0, low=0), len(hist) - 1))
+            tab["path"] = hist[tab["hpos"]]
 
-    # 旧颜色标签 → 命名层级标签：启动时一次性迁移并落盘
-    from . import tags
-    if tags.migrate(merged):
-        save(merged)
-    return merged
+    return cfg
 
 
 def save(cfg):
-    """原子写入：同目录临时文件 → flush → fsync → os.replace。
-
-    filemap.json 存的是标签/链接/面板等用户资产，掉电时不能以「已替换但内容
-    未落盘」的状态损坏；与 commandmap / sshmap 的原子写保持同一强度。
-    失败时记录告警并返回 False（不再静默丢弃用户改动）。
-    """
+    """原子写：同时落新版 camelCase 与旧版 snake_case 键，两边版本都能直接用。"""
+    payload = _with_legacy_keys(cfg)
     err = atomic_write_json(
-        Path(CONFIG_PATH), cfg,
-        on_error=lambda text: _warn("配置保存失败，本次改动未落盘：%s" % text))
+        CONFIG_PATH, payload,
+        on_error=lambda text: warn("配置保存失败，本次改动未落盘：%s" % text))
     return err is None
 
 
-def clear_recent(cfg, persist=True):
-    """清空最近文档记录（不动任何文件）。"""
-    if isinstance(cfg, dict):
-        cfg["recent_files"] = []
-    if persist:
-        save(cfg)
-
-
 def add_recent(cfg, path, when=None, persist=True):
-    """记录一次文件访问：去重前置、最多 50 条、立即落盘。
-
-    只收真实文件（目录/虚拟链接不进「最近文档」）；路径不存在时静默跳过，
-    避免删除后的文件反复污染列表。返回是否真的记了一条。
-    """
+    """记录一次访问：仅真实文件、去重前置、上限 50、立即落盘。返回是否新增。"""
     raw = str(path or "").strip()
     if not raw:
         return False
@@ -377,23 +585,38 @@ def add_recent(cfg, path, when=None, persist=True):
     key = recent_key(resolved)
     if not key:
         return False
-    try:
-        at = float(when) if when is not None else time.time()
-    except (TypeError, ValueError):
-        at = time.time()
-    items = cfg.get("recent_files") if isinstance(cfg, dict) else None
-    items = items if isinstance(items, list) else []
-    out = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        old = str(item.get("path") or "")
-        if old and recent_key(old) == key:
-            continue                       # 同名路径只留最新一次
-        out.append(item)
-    out.insert(0, {"path": resolved, "at": at})
-    if isinstance(cfg, dict):
-        cfg["recent_files"] = out[:RECENT_MAX]
+    files = cfg.setdefault("recentFiles", [])
+    files[:] = [f for f in files if not (isinstance(f, dict) and recent_key(f.get("path")) == key)]
+    files.insert(0, {"path": resolved, "at": float(when) if when is not None else time.time()})
+    del files[RECENT_MAX:]
     if persist:
         save(cfg)
     return True
+
+
+def clear_recent(cfg, persist=True):
+    cfg["recentFiles"] = []
+    if persist:
+        save(cfg)
+
+
+def remove_recent(cfg, path, persist=True):
+    """从最近文档移除单条记录（不删除真实文件）。"""
+    key = recent_key(path)
+    files = cfg.get("recentFiles", [])
+    kept = [f for f in files
+            if not (isinstance(f, dict) and recent_key(f.get("path", "")) == key)]
+    if len(kept) == len(files):
+        return False
+    cfg["recentFiles"] = kept
+    if persist:
+        save(cfg)
+    return True
+
+
+def set_font_scale(cfg, value, persist=True):
+    scale = as_int(value, FONT_DEFAULT, low=FONT_MIN, high=FONT_MAX)
+    cfg.setdefault("ui", {})["fontScale"] = scale
+    if persist:
+        save(cfg)
+    return scale

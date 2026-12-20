@@ -1,0 +1,4689 @@
+/* FileMap New 前端逻辑
+   - 通过 QWebChannel 调用 api；后端信号推结果
+   - 双栏各自维护路径/历史/选择/筛选；拖放复制移动；键盘操作；右键菜单
+   - 交互遵循 apple-design：spring 动效、pointer-down 反馈、可打断 */
+(function () {
+  'use strict';
+  const FMUI = window.FMUI;
+  // 纯数据/路径/格式化助手与菜单定义已拆到 model.js / menu-defs.js
+  const {
+    norm, fileName, parentOf, pathRoot, pathParts, joinPath, dirKey,
+    typeLabel, treeFileIconName, humanSize, hexRgba, placeGlyph, menuLabelHtml,
+    emptyHint, treeMatch, parseBoolMap, entryPath, entryVirtual, snapVirtual,
+    mkEntry, entryKey, sameEntry, pushHistory, pushAggregate,
+  } = window.FMModel;
+  const MENU_DEFS = window.FMMenuDefs;
+
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+  const app = $('#app');
+
+  let api = null;
+  let boot = null;
+  // 运行期 tab 状态含 selected(Set)/filter/entries，持久化时由 tabPayload 剔除
+  function newTab(path) {
+    return { path: path || '', history: [], hpos: 0, selected: new Set(), anchor: null,
+             filter: '', filterRec: false, entries: [], name: '', color: '', lock: 'none', virtual: null,
+             // 聚合来源标签：进入真实子目录后仍保留标签/智能文件夹名与图标
+             aggLabel: null,
+             // 列排序：每个 tab 独立，key 为空表示不排序（保持后端默认：文件夹在前、名称升序）
+             sort: { key: '', dir: 1 } };
+  }
+  function normalizeSort(s) {
+    return s && (s.key === 'name' || s.key === 'size' || s.key === 'time')
+      ? { key: s.key, dir: s.dir === -1 ? -1 : 1 }
+      : { key: '', dir: 1 };
+  }
+  /* 导航历史条目：{ p: 路径, v: 聚合视图快照或 null }
+     聚合视图（标签/收藏）作为历史中的「位置」参与后退/前进，
+     和真实目录一样：点进聚合里的子目录后，后退会回到聚合。 */
+  // 离屏/嵌入环境下 innerWidth 可能为 0，回退到文档/默认值
+  function vpW() { return window.innerWidth || document.documentElement.clientWidth || 1280; }
+  function vpH() { return window.innerHeight || document.documentElement.clientHeight || 820; }
+  // 菜单先显示再测量尺寸，避免 offsetHeight=0 导致贴底菜单被截断
+  const placeMenu = FMUI.placeMenu;
+  function closeMenus() {
+    const cm = $('#contextMenu'); if (cm) cm.style.display = 'none';
+    hideSubMenu();
+  }
+  // 当前 tab 的聚合视图（每个 tab 独立，切换标签时各自恢复）
+  function vcur(idx) {
+    const t = cur(idx == null ? state.active : idx);
+    return t ? t.virtual : null;
+  }
+  // 当前 tab
+  function cur(idx) { const p = state.panes[idx == null ? state.active : idx]; return p.tabs[p.activeTab]; }
+  const state = {
+    panes: [
+      { tabs: [newTab('')], activeTab: 0 },
+      { tabs: [newTab('')], activeTab: 0 },
+    ],
+    active: 0,
+    clip: null,          // { paths:[], mode:'copy'|'cut' }
+    showHidden: false,
+    busy: false,
+    // 数据中心（标签/链接/收藏/智能文件夹/最近文档）
+    data: { tags: [], tagDefs: {}, fileTags: {}, links: [], favorites: [],
+            favSets: {}, smarts: [], itemMeta: {}, recentFiles: [], newFileTypes: [] },
+    virtual: null,       // 当前虚拟视图: {kind, name, ...}
+    treeExpanded: {},    // 收藏树/标签展开状态
+    pathKinds: {},       // 路径类型缓存: norm(path) -> {isDir, exists}，用于收藏集子项图标
+    dirExpanded: {},     // 目录树展开状态（持久化）
+    sectionCollapsed: {},// 侧栏大类收起状态
+    sidebarFilter: '',   // 侧栏搜索：按名称/描述过滤收藏树
+    splitRatio: 0.5,     // 双栏分栏比例（持久化）
+    sidebarView: 'fav',  // 侧栏视图：fav=收藏树 / dir=目录树（默认收藏树）
+    dirExpanded: {},     // 目录树展开状态: path -> true
+    dirCache: {},        // 目录树子目录缓存: path -> entries
+    dirRoot: '',         // 目录树根路径
+    dragPaths: null,     // 拖拽中的源路径（跨栏共享）
+    dragLinkIds: null,   // 拖拽中的虚拟链接 id（拖到链接组改分组）
+    dragFromPane: null,  // 拖拽源栏
+    treeLitPath: '',     // 收藏树当前高亮的祖先路径（方案B：整条路径点亮）
+    typeBuf: '',         // 字母快速定位缓冲区
+    typeAt: 0,           // 上次按键时间（超时后清空缓冲）
+    typeCycle: 0,        // 连续相同字母时循环下一个匹配
+    typeTimer: null,
+  };
+  // state.virtual 兼容旧调用：实际存放在「当前 tab」上，切标签各自恢复。
+  Object.defineProperty(state, 'virtual', {
+    configurable: true,
+    get() { const p = state.panes[state.active]; const t = p && p.tabs[p.activeTab]; return t ? (t.virtual || null) : null; },
+    set(v) { const p = state.panes[state.active]; const t = p && p.tabs[p.activeTab]; if (t) t.virtual = v; },
+  });
+
+  /* ---------- 工具 ---------- */
+  const esc = FMUI.esc;
+
+  /* ---------- 统一线性 SVG 图标库（无 emoji） ----------
+     全部为 24x24 描边路径，stroke=currentColor，随主题自动变色。
+     ico(name) 为统一入口，旧调用点无需改动。 */
+  const ico = FMUI.ico;
+  // 快捷入口位置图标（线性 SVG，保留色调 class 供激活态使用）
+  const badgeIcon = FMUI.badgeIcon;
+
+  // 系统文件夹式慢双击：同一项在 600ms~3000ms 内再次单击（且已选中）才改名，
+  // 快速双击仍走 dblclick「打开/进入」，和 FileMap 的判定口径一致。
+  const SLOW_RENAME_MIN_MS = 600;
+  const SLOW_RENAME_MAX_MS = 3000;
+  let _lastRowClick = { path: null, at: 0 };
+
+  /* ---------- 橡皮筋框选（空白处拖动） ---------- */
+  let _rubber = null;          // { list, x0, y0, base:Set, idx, moved:bool }
+  function ensureRubberBand() {
+    let band = $('#rubberBand');
+    if (!band) {
+      band = document.createElement('div');
+      band.id = 'rubberBand'; band.className = 'rubber-band';
+      document.body.appendChild(band);
+    }
+    return band;
+  }
+  function applyRubberSelection(list, idx, rect, base) {
+    const want = new Set(base);
+    $$('.row', list).forEach((row) => {
+      const r = row.getBoundingClientRect();
+      const hit = !(r.right < rect.left || r.left > rect.right || r.bottom < rect.top || r.top > rect.bottom);
+      if (hit) want.add(row.dataset.path);
+      else want.delete(row.dataset.path);
+    });
+    const p = cur(idx);
+    p.selected = want;
+    syncSelection(idx);
+  }
+
+  function toast(msg, level) {
+    const el = document.createElement('div');
+    el.className = 'toast' + (level ? ' ' + level : '');
+    el.textContent = msg;
+    $('#toastHost').appendChild(el);
+    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 260); }, 2600);
+  }
+
+  // 底部只展示临时操作状态（复制/移动/完成/错误），项目与选中信息由每栏状态条负责。
+  let _statusTimer = 0;
+  function setStatus(text) {
+    const el = $('#statusText'); if (!el) return;
+    clearTimeout(_statusTimer);
+    if (!text || text === '就绪') { el.hidden = true; el.textContent = ''; return; }
+    el.textContent = text;
+    el.hidden = false;
+    if (String(text).indexOf('初始化失败') !== 0) {
+      _statusTimer = setTimeout(() => { el.hidden = true; el.textContent = ''; }, 2600);
+    }
+  }
+
+  function fileIcon(e) {
+    if (e.isDir) {
+      const c = getDirColor(e.path);
+      // 有颜色时用实心文件夹（fill=currentColor），无颜色保持线性轮廓
+      return `<span class="fico dir"${c ? ` style="color:${esc(c)}"` : ''}>${ico(c ? 'folderSolid' : 'folder')}</span>`;
+    }
+    if (e.isLink) return `<span class="fico link">${ico('link')}</span>`;
+    return `<span class="fico file"><span class="type-badge">${esc(typeLabel(e.name))}</span></span>`;
+  }
+
+  /* ---------- pywebview js_api 桥 ----------
+     前端调用 window.pywebview.api.<name>(...) 返回 Promise；
+     后端推送走 window.__fmEmit(name, argsJson) 由 main.py 注入调用。 */
+  // 后端推送分发表：由 wireSignals 注册，__fmEmit 按信号名分发
+  const _signalHandlers = {};
+
+  function connect() {
+    return new Promise((resolve) => {
+      const ready = () => {
+        api = window.pywebview.api;
+        // 暴露给后端的统一推送入口（main.py 通过 evaluate_js 调用）
+        window.__fmEmit = (name, args) => {
+          const h = _signalHandlers[name];
+          if (typeof h === 'function') {
+            try { h.apply(null, Array.isArray(args) ? args : []); }
+            catch (e) { console.error('__fmEmit ' + name, e); }
+          }
+        };
+        wireSignals();
+        resolve();
+      };
+      if (window.pywebview && window.pywebview.api) ready();
+      else window.addEventListener('pywebviewready', ready, { once: true });
+    });
+  }
+
+  function wireSignals() {
+    _signalHandlers.directoryChanged = (path) => {
+      // 目录内容变了：清掉目录树缓存里受影响的分支，让树与列表一起刷新
+      if (path === '*') state.dirCache = {};
+      else {
+        const np = norm(path);
+        Object.keys(state.dirCache).forEach((k) => {
+          if (k === np || k.indexOf(np + '/') === 0) delete state.dirCache[k];
+        });
+      }
+      if (state.sidebarView === 'dir') renderDirTree();
+      // 只刷两栏「当前可见」的 tab；隐藏 tab 打脏标记，切回时再刷。
+      scheduleChange(path, false);
+    };
+    _signalHandlers.jobProgress = onJobProgress;
+    _signalHandlers.jobFinished = onJobFinished;
+    _signalHandlers.jobResult = onJobResult;
+    _signalHandlers.toast = (m, l) => toast(m, l);
+    // 标签/收藏/链接等数据中心变化：聚合 tab 必须重建条目，不能只重拉数据。
+    _signalHandlers.storeChanged = () => scheduleChange('*', true);
+    _signalHandlers.undoStateChanged = syncUndoState;
+  }
+
+  /* ---------- 变更刷新的可见性调度 ----------
+     批量打标签/连续改收藏会产生一串 storeChanged；70ms 合并成一次快照与重绘。
+     聚合视图的查询（尤其 smart）比普通目录列表贵，绝不能对后台 tab 跑。 */
+  let _changeTimer = null, _changePath = '', _changeStore = false;
+  function scheduleChange(path, withStore) {
+    if (path === '*' || _changePath === '*') _changePath = '*';
+    else if (!_changePath) _changePath = path;
+    _changeStore = _changeStore || !!withStore;
+    if (_changeTimer) return;
+    _changeTimer = setTimeout(() => {
+      _changeTimer = null;
+      const p = _changePath, s = _changeStore;
+      _changePath = ''; _changeStore = false;
+      refreshForChange(p, s);
+    }, 70);
+  }
+  function markStale(t) {
+    if (!t) return;
+    if (t.virtual) t.virtualStale = true;
+    else t.dirStale = true;
+  }
+  async function refreshForChange(path, withStore) {
+    if (withStore) {
+      const d = await call('storeSnapshot');
+      applyData(d);
+      renderSidebarTrees();
+    }
+    for (let i = 0; i < state.panes.length; i++) {
+      const t = cur(i);
+      if (!t) continue;
+      // 数据中心变化会影响所有聚合；目录变化只影响该目录与聚合结果。
+      const relevant = path === '*' || norm(t.path) === norm(path) || !!t.virtual;
+      if (!relevant) continue;
+      if (t.virtual) {
+        await hydrateViewEntries(t.virtual, t);
+        t.virtualStale = false;
+        t.dirStale = false;
+        if (cur(i) === t) renderVirtual(i);
+      } else {
+        await refreshPane(i, true);
+        t.dirStale = false;
+      }
+    }
+    // 隐藏 tab 不查询、不重绘；仅标记过期，切回时由 switchTab 补刷。
+    state.panes.forEach((pane, i) => pane.tabs.forEach((t) => {
+      if (t === cur(i)) return;
+      if (path === '*' || !!t.virtual || norm(t.path) === norm(path)) markStale(t);
+    }));
+  }
+
+  // 把两栏当前可见目录同步给后端轮询监视器，实现外部改动自动刷新
+  function syncWatch() {
+    const paths = state.panes.map((p) => {
+      const t = p.tabs[p.activeTab];
+      return t ? t.path : '';
+    }).filter(Boolean);
+    fire('watchPaths', JSON.stringify(paths));
+  }
+
+  async function call(name, ...args) {
+    if (!api || typeof api[name] !== 'function') return null;
+    try {
+      const r = await api[name](...args);
+      if (r == null) return null;
+      try { return typeof r === 'string' ? JSON.parse(r) : r; }
+      catch (_) { return r; }
+    } catch (e) {
+      console.error('api ' + name, e);
+      return null;
+    }
+  }
+  // 无返回值的方法：调用但不等待结果
+  function fire(name, ...args) {
+    if (api && typeof api[name] === 'function') {
+      try { api[name](...args); } catch (e) { console.error('fire ' + name, e); }
+    }
+  }
+
+  /* ---------- 引导 ---------- */
+  // 把 HTML 里所有 data-ico 占位元素填充为统一 SVG 图标
+  function hydrateStaticIcons() {
+    $$('[data-ico]').forEach((el) => { el.innerHTML = ico(el.getAttribute('data-ico')); });
+  }
+
+  async function init() {
+    hydrateStaticIcons();
+    await connect();
+    boot = await call('bootstrap');
+    if (!boot) {
+      // 共享主题令牌靠 html[data-theme] 生效；index.html 已预置 dark 作为首屏兜底，
+      // 这里只提示桥接失败，绝不能让页面停留在无主题的裸 HTML 状态。
+      setStatus('初始化失败：无法加载配置', 0);
+      return;
+    }
+    applyTheme(boot.theme || 'dark');
+    document.documentElement.style.setProperty('--nav-w', (boot.navWidth || 220) + 'px');
+    const uiCfg = boot.ui || {};
+    applyFontScale(uiCfg.fontScale || 100);
+    state.sidebarView = uiCfg.sidebarView === 'dir' ? 'dir' : 'fav';
+    state.treeExpanded = parseBoolMap(uiCfg.treeExpanded);
+    state.dirExpanded = parseBoolMap(uiCfg.dirExpanded);
+    state.sectionCollapsed = parseBoolMap(uiCfg.sectionCollapsed);
+    state.sidebarFilter = String(uiCfg.sidebarFilter || '');
+    state.splitRatio = Number((boot.window || {}).splitRatio) || .5;
+    state.showHidden = !!boot.showHidden;
+    syncHiddenLabel();
+    applyData(boot);
+    const panes = boot.panes || [];
+    state.active = boot.activePane || 0;
+    renderPlaces(boot.places || []);
+    state.panes.forEach((pane, i) => {
+      const saved = panes[i] || {};
+      const tabs = Array.isArray(saved.tabs) && saved.tabs.length ? saved.tabs : [saved];
+      pane.tabs = tabs.map((t) => {
+        const nt = newTab(t.path || boot.home || '');
+        // 兼容旧版纯字符串历史；统一转为 {p,v} 条目
+        const hist = Array.isArray(t.history) && t.history.length ? t.history.slice() : [nt.path];
+        nt.history = hist.map((h) => (h && typeof h === 'object') ?
+          { p: h.p || '', v: h.v || null } : mkEntry(String(h || ''), null));
+        nt.hpos = Math.min(t.hpos || 0, nt.history.length - 1);
+        nt.path = entryPath(nt.history[nt.hpos]) || nt.path;
+        nt.name = t.name || ''; nt.color = t.color || ''; nt.lock = t.lock || 'none';
+        nt.aggLabel = t.aggLabel || null;
+        nt.filter = String(t.filter || '');
+        nt.filterRec = !!t.filterRec;
+        nt.sort = normalizeSort(t.sort);
+        if (t.virtual) {
+          const v = t.virtual;
+          nt.virtual = { kind: v.kind, name: v.name, id: v.id, color: v.color,
+                         group: v.group, parent: v.parent, scope: v.scope, query: v.query,
+                         _returnPath: v.returnPath || '', entries: [] };
+        }
+        return nt;
+      });
+      pane.activeTab = Math.min(saved.activeTab || 0, pane.tabs.length - 1);
+    });
+    state.panes.forEach((_, i) => enforceTabLimit(i));
+    bindUI();
+    applySplitRatio();
+    await Promise.all([refreshPane(0), refreshPane(1)]);
+    state.panes.forEach((pane, i) => {
+      const t = pane.tabs[pane.activeTab], paneEl = $(`.pane[data-side="${i}"]`);
+      const input = $('.filter-input', paneEl), scopeBtn = $('.filter-scope', paneEl);
+      if (input) input.value = t.filter || '';
+      if (scopeBtn) scopeBtn.classList.toggle('on', !!t.filterRec);
+    });
+    await hydrateVirtualTabs();
+    setActive(state.active);
+    updateDisk();
+    renderSidebarTrees();
+    applySectionCollapsed();
+    bindTreeSwitch();
+    setSidebarView(state.sidebarView);
+    renderAllTabBars();
+    syncWatch();
+    if (api.undoState) call('undoState').then(syncUndoState);
+    maybeOnboarding();
+  }
+
+  // 给前端构造的聚合条目（收藏集/最近文档）补大小与修改时间，和真实目录列表一致
+  async function enrichStatTexts(entries) {
+    const need = (entries || []).filter(e => e && e.path && e.path.indexOf('filemap://') !== 0 &&
+      (e.sizeText === '' || e.mtimeText === ''));
+    if (!need.length) return entries;
+    const stats = await call('statPaths', JSON.stringify(need.map(e => e.path)));
+    if (!Array.isArray(stats)) return entries;
+    const map = {};
+    stats.forEach(s => {
+      if (!s || !s.path) return;
+      map[s.path] = s;
+      // 顺手缓存类型，侧栏收藏集子项图标直接复用，避免重复 stat
+      state.pathKinds[norm(s.path)] = { isDir: !!s.isDir, exists: s.exists !== false };
+    });
+    need.forEach(e => {
+      const s = map[e.path]; if (!s) return;
+      if (s.exists === false) e.exists = false;
+      if (typeof s.isDir === 'boolean') e.isDir = s.isDir;
+      if (s.sizeText) e.sizeText = s.sizeText;
+      if (s.mtimeText) e.mtimeText = s.mtimeText;
+    });
+    return entries;
+  }
+  // 只查询缓存里没有的路径（收藏集已展开的可见子项），结果写缓存；
+  // 返回是否新增了数据，供渲染函数决定是否重绘一次。
+  async function ensurePathKinds(paths) {
+    const need = [], seen = new Set();
+    (paths || []).forEach((p) => {
+      if (!p || typeof p !== 'string' || /^filemap:\/\//i.test(p)) return;
+      const k = norm(p);
+      if (seen.has(k) || Object.prototype.hasOwnProperty.call(state.pathKinds, k)) return;
+      seen.add(k); need.push(p);
+    });
+    if (!need.length) return false;
+    const stats = await call('statPaths', JSON.stringify(need));
+    if (!Array.isArray(stats)) return false;
+    let changed = false;
+    stats.forEach((s) => {
+      if (!s || !s.path) return;
+      state.pathKinds[norm(s.path)] = { isDir: !!s.isDir, exists: s.exists !== false };
+      changed = true;
+    });
+    return changed;
+  }
+  // 重建聚合视图条目（查询类重新执行，静态类从快照还原）
+  // 供重启恢复与「后退回到聚合」共用。
+  async function hydrateViewEntries(v, tab) {
+    if (!v) return;
+    if (v.kind === 'smart') {
+      const tags = collectTags();
+      const r = await call('runQuery', v.query || '',
+        JSON.stringify([v.scope || v._returnPath || (tab && tab.path) || '']), JSON.stringify(tags));
+      v.jobId = r && r.jobId; v.entries = [];
+    } else if (v.kind === 'tag') {
+      v.entries = (await call('taggedPaths', v.id || v.name)) || [];
+    } else if (v.kind === 'favset') {
+      v.entries = (state.data.favSets[v.id || v.name] || []).map((p) => ({
+        path: p, name: fileName(p), isDir: true, sizeText: '', mtimeText: '', exists: true }));
+      await enrichStatTexts(v.entries);
+    } else if (v.kind === 'links' || v.kind === 'linkgrp') {
+      const pool = v.kind === 'linkgrp' ? linksInGroup(v.group) : (state.data.links || []);
+      v.entries = pool.map((l) => ({ path: 'filemap://link/' + l.id,
+        name: l.name || l.url, isLink: true, sizeText: '', mtimeText: l.created || '',
+        url: l.url, link: l, exists: true }));
+    } else if (v.kind === 'recent') {
+      const r = await call('recentDocs');
+      v.entries = ((r && r.entries) || state.data.recentFiles || []).map((f) => ({
+        path: f.path, name: fileName(f.path), isDir: false, sizeText: '',
+        mtimeText: new Date(f.at * 1000).toLocaleString('zh-CN'), exists: true }));
+      await enrichStatTexts(v.entries);
+    }
+  }
+  // 重启后重建持久化的聚合 tab 内容；隐藏 tab 只打脏标记，切回时再查。
+  async function hydrateVirtualTabs() {
+    for (let i = 0; i < state.panes.length; i++) {
+      for (const t of state.panes[i].tabs) {
+        if (t.virtual) {
+          // 聚合目录是历史首站：旧配置里若带进入前的真实目录，恢复时收敛掉，
+          // 保证「后退置灰」在重启后同样成立。
+          const curEntry = t.history[t.hpos];
+          if (entryVirtual(curEntry)) { t.history = [curEntry]; t.hpos = 0; }
+          if (state.panes[i].tabs[state.panes[i].activeTab] === t) {
+            await hydrateViewEntries(t.virtual, t);
+          } else {
+            t.virtualStale = true;
+          }
+        }
+      }
+    }
+    renderAllTabBars();
+    state.panes.forEach((_, i) => {
+      const t = cur(i);
+      if (t && t.virtual) renderVirtual(i);
+    });
+  }
+  function collectTags() {
+    const tags = {};
+    Object.keys(state.data.fileTags || {}).forEach((k) => {
+      const ms = state.data.fileTags[k];
+      if (ms && ms.length) tags[k.toLowerCase()] = ms.map((m) => m.t);
+    });
+    return tags;
+  }
+
+  /* ---------- 数据中心 ---------- */
+  function applyData(d) {
+    if (!d) return;
+    for (const k of ['tags', 'tagDefs', 'fileTags', 'links', 'favorites',
+                     'favSets', 'smarts', 'itemMeta', 'recentFiles', 'newFileTypes']) {
+      if (d[k] != null) state.data[k] = d[k];
+    }
+  }
+  async function refreshData() {
+    await refreshForChange('*', true);
+  }
+  function applyFontScale(scale) {
+    document.documentElement.style.fontSize = (scale || 100) + '%';
+  }
+
+  /* ---------- 侧栏 ---------- */
+  // 所有常用位置统一放到快捷入口行（第三行）：桌面/下载/文档/图片/音乐/视频/主目录 + 各磁盘
+  function renderPlaces(places) {
+    renderQuickPlaces(places);
+  }
+
+  function renderQuickPlaces(places) {
+    const host = $('#quickPlaces'); if (!host) return;
+    const prevActive = $('.quick-chip.active', host)?.dataset.path;
+    host.innerHTML = '';
+    // 分组留白：用户目录 | 盘符 | 主目录，避免一排图标挤在一起看不出层级
+    const sep = () => { const s = document.createElement('span'); s.className = 'quick-sep'; host.appendChild(s); };
+    let driveSep = false, homeSep = false;
+    (places || []).forEach((pl) => {
+      const isDrive = pl.kind === 'drive' || /^[A-Za-z]:\\?$/.test(String(pl.path || ''));
+      if (isDrive && !driveSep) { sep(); driveSep = true; }
+      if (pl.name === '主目录' && !homeSep) { sep(); homeSep = true; }
+      const b = document.createElement('button');
+      b.className = 'quick-chip place-chip' + (isDrive ? ' is-drive' : '');
+      b.dataset.path = pl.path;
+      const g = placeGlyph(pl);
+      // 盘符只保留字母：系统动态生成、不过分突出，也更整齐
+      if (isDrive) {
+        const letter = String(pl.path || '').replace(/[:\\/].*$/, '').toUpperCase() || '?';
+        b.innerHTML = `<span class="drive-letter">${esc(letter)}</span>`;
+      } else {
+        b.innerHTML = badgeIcon(g.name, g.tone);
+      }
+      b.title = (isDrive ? '磁盘 ' : '') + pl.name + '（点击前往）';
+      b.setAttribute('aria-label', pl.name);
+      if (prevActive && norm(prevActive) === norm(pl.path)) b.classList.add('active');
+      b.addEventListener('click', () => {
+        $$('.quick-chip.active').forEach(x => x.classList.remove('active'));
+        b.classList.add('active');
+        navigate(state.active, pl.path);
+      });
+      host.appendChild(b);
+    });
+  }
+
+  /* ---------- 侧栏视图切换：目录树 / 收藏树 ---------- */
+  function setSidebarView(view) {
+    state.sidebarView = view === 'fav' ? 'fav' : 'dir';
+    $$('[data-tree-view]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tree-view') === state.sidebarView));
+    const dirView = $('#dirView'), favView = $('#favView');
+    if (dirView) dirView.hidden = state.sidebarView !== 'dir';
+    if (favView) favView.hidden = state.sidebarView !== 'fav';
+    const sidebar = $('#sidebar'); if (sidebar) sidebar.classList.remove('collapsed');
+    if (state.sidebarView === 'dir') renderDirTree();
+    fire('setUiPref', 'sidebarView', state.sidebarView);
+  }
+  function bindTreeSwitch() {
+    $$('[data-tree-view]').forEach((b) => b.addEventListener('click', () => setSidebarView(b.getAttribute('data-tree-view'))));
+  }
+
+  /* ---------- 目录树（文件系统，懒加载） ---------- */
+  async function loadDirChildren(path) {
+    const key = dirKey(path);
+    if (Object.prototype.hasOwnProperty.call(state.dirCache, key)) return state.dirCache[key];
+    const r = await call('listDir', path);
+    const dirs = ((r && r.entries) || []).filter(e => e.isDir)
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    state.dirCache[key] = dirs;
+    return dirs;
+  }
+
+  let _dirRenderToken = 0;   // 防止多次并发渲染互相清空 host
+  // 把当前目录滚到树视口上方约 1/3 处（Finder / macOS 的 reveal 习惯：
+  // 既不贴边，也保证后续子目录仍有可视空间），仅滚动容器，不抢键盘焦点。
+  function revealTreeTarget(target) {
+    if (!target) return;
+    const scroller = $('#sidebar .sidebar-scroll');
+    if (!scroller || typeof target.getBoundingClientRect !== 'function') return;
+    const t = target.getBoundingClientRect();
+    const s = scroller.getBoundingClientRect();
+    const wantedTop = s.top + Math.max(0, s.height / 3 - t.height / 2);
+    const delta = t.top - wantedTop;
+    const limit = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const next = Math.min(limit, Math.max(0, scroller.scrollTop + delta));
+    if (Math.abs(next - scroller.scrollTop) < 1) return;
+    try { scroller.scrollTo({ top: next, behavior: 'smooth' }); }
+    catch (_) { scroller.scrollTop = next; }
+  }
+  async function renderDirTree() {
+    const host = $('#dirTree'); if (!host) return;
+    const token = ++_dirRenderToken;   // 本次渲染的令牌，过期即中止
+    // 根节点：当前活动路径所在盘符（或 /）
+    const current = cur(state.active).path || (boot && boot.home) || '';
+    const root = pathRoot(current);
+    state.dirRoot = root;
+    host.innerHTML = '';
+    const isRootCurrent = !!current && norm(current) === norm(root);
+    const rootNode = mkTreeNode({
+      label: root.replace(/\\$/, ''), icon: 'drive', depth: 0,
+      color: getDirColor(root),
+      active: isRootCurrent,
+      expanded: !!state.dirExpanded[dirKey(root)],
+      onToggle: () => {
+        const k = dirKey(root); state.dirExpanded[k] = !state.dirExpanded[k];
+        renderDirTree(); scheduleUiSave();
+      },
+      onClick: () => navigate(state.active, root),
+    });
+    bindTreeMenu(rootNode, (x, y) => showSimpleMenu(x, y, [
+      { ico: 'sparkle', label: '目录颜色…', act: 'dircolor:' + root },
+      { ico: 'refresh', label: '刷新', act: 'dirrefresh:' + root },
+      { ico: 'explorer', label: '在文件管理器中打开', act: 'opendir:' + root },
+    ], (act) => {
+      if (act && act.indexOf('dirrefresh:') === 0) { delete state.dirCache[dirKey(root)]; renderDirTree(); }
+      else if (act && act.indexOf('opendir:') === 0) call('openInExplorer', act.slice(8));
+      else if (act && act.indexOf('dircolor:') === 0) showDirColorMenu(x, y, act.slice(9));
+    }));
+    if (isRootCurrent) rootNode.classList.add('reveal-current');
+    host.appendChild(rootNode);
+
+    if (state.dirExpanded[dirKey(root)]) {
+      await drawDirChildren(host, root, 1, current, token);
+    }
+    if (token !== _dirRenderToken) return;   // 渲染已被更新的请求取代
+    // 自动把「当前目录」滚到树视口上 1/3 附近，仅聚焦不抢键盘焦点
+    revealTreeTarget($('.reveal-current', host));
+  }
+
+  async function drawDirChildren(host, parentPath, depth, revealPath, token) {
+    const dirs = await loadDirChildren(parentPath);
+    if (token !== undefined && token !== _dirRenderToken) return;
+    const revealSeg = revealPath && norm(revealPath).indexOf(norm(parentPath) + '/') === 0
+      ? pathParts(revealPath)[pathParts(parentPath).length] : '';
+    for (const d of dirs) {
+      const childPath = joinPath(parentPath, d.name);
+      const ck = dirKey(childPath);
+      const isReveal = revealSeg && norm(d.name) === norm(revealSeg);
+      // 只有「当前目录的父级」展开；当前目录自身不展开，但要标记为选中并可聚焦
+      const expanded = !!state.dirExpanded[ck] || !!isReveal;
+      const isCurrent = revealPath && norm(childPath) === norm(revealPath);
+      const node = mkTreeNode({
+        label: d.name, icon: expanded ? 'explorer' : 'folder', depth,
+        color: getDirColor(childPath),
+        expanded, active: !!isCurrent,
+        onToggle: () => {
+          state.dirExpanded[ck] = !state.dirExpanded[ck];
+          renderDirTree(); scheduleUiSave();
+        },
+        onClick: () => navigate(state.active, childPath),
+      });
+      if (isCurrent) node.classList.add('reveal-current');
+      bindTreeMenu(node, (x, y) => showSimpleMenu(x, y, [
+        { ico: 'explorer', label: '打开', act: 'nav:' + childPath },
+        { ico: 'sparkle', label: '目录颜色…', act: 'dircolor:' + childPath },
+        { ico: 'refresh', label: '刷新', act: 'dirrefresh:' + childPath },
+        { ico: 'explorer', label: '在文件管理器中打开', act: 'opendir:' + childPath },
+      ], (act) => {
+        if (act && act.indexOf('dirrefresh:') === 0) { delete state.dirCache[dirKey(act.slice(11))]; renderDirTree(); }
+        else if (act && act.indexOf('opendir:') === 0) call('openInExplorer', act.slice(8));
+        else if (act && act.indexOf('dircolor:') === 0) showDirColorMenu(x, y, act.slice(9));
+        else if (act && act.indexOf('nav:') === 0) navigate(state.active, act.slice(4));
+      }));
+      host.appendChild(node);
+      if (token !== undefined && token !== _dirRenderToken) return;
+      if (expanded && depth < 12) await drawDirChildren(host, childPath, depth + 1, revealPath, token);
+    }
+  }
+
+  function refreshDirTreeForPath() {
+    if (state.sidebarView !== 'dir') return;
+    // 自动展开到当前路径：把从根到当前路径的祖先加入展开集
+    const current = cur(state.active).path || '';
+    const root = pathRoot(current);
+    state.dirExpanded[dirKey(root)] = true;
+    const nc = norm(current), nr = norm(root);
+    if (nc !== nr && nc.indexOf(nr + '/') === 0) {
+      const segs = current.replace(/\\/g, '/').slice(nr.length).split('/').filter(Boolean);
+      let acc = root;
+      // 只展开到当前目录的父级（当前目录自身不必展开）
+      for (let i = 0; i < segs.length - 1 && i < 12; i++) {
+        acc = joinPath(acc, segs[i]);
+        state.dirExpanded[dirKey(acc)] = true;
+      }
+    }
+    scheduleUiSave();
+    renderDirTree();
+  }
+
+  /* ---------- 收藏树（收藏集/智能文件夹/最近文档/链接/标签） ---------- */
+  // 条目扩展元数据：名称之外的 描述/颜色/智能条件组
+  const META_COLORS = [
+    ['蓝灰', '#6b7280'], ['青灰', '#5b7180'], ['绿', '#178a54'], ['黄', '#c98a0b'],
+    ['橙', '#e06c28'], ['红', '#c23b3b'], ['紫', '#8b5cf6'], ['灰', '#7b8798'],
+  ];
+  function itemMetaKey(kind, id) {
+    const map = { favset: 'favSets', smart: 'smart', link: 'link', tag: 'tag', fav: 'favorite' };
+    return (map[kind] || kind) + ':' + id;
+  }
+  function getMeta(kind, id) {
+    return (state.data.itemMeta || {})[itemMetaKey(kind, id)] || {};
+  }
+  async function setMeta(kind, id, meta) {
+    await call('setItemMeta', itemMetaKey(kind, id), JSON.stringify(meta || {}));
+  }
+
+  // hover 信息卡：描述/颜色/范围/网址/路径/条件摘要
+  function metaRowsHtml(kind, data, meta) {
+    const swatch = meta.color
+      ? `<span class="tip-swatch" style="background:${esc(meta.color)}"></span>${esc(meta.color)}` : '默认';
+    let rows = [];
+    if (kind === 'favset') {
+      rows = [['类型', '收藏集'], ['层级', data.parent ? esc(data.parent) + ' / ' + esc(data.name) : '根级'],
+              ['颜色', swatch], ['包含', (data.count || 0) + ' 项']];
+    } else if (kind === 'smart') {
+      const g = meta.groups || [];
+      const n = g.reduce((a, x) => a + ((x.rows || []).length), 0);
+      rows = [['类型', '智能文件夹'], ['范围', esc(data.scope || '—')], ['颜色', swatch],
+              ['条件', g.length + ' 组 / ' + n + ' 条']];
+    } else if (kind === 'link') {
+      rows = [['类型', '链接'], ['网址', esc(data.url || '')], ['分组', esc(data.group || '未分组')], ['颜色', swatch]];
+    } else if (kind === 'tag') {
+      rows = [['类型', '标签'], ['颜色', swatch], ['文件', (data.count || 0) + ' 项']];
+    } else {
+      rows = [['类型', '最近文档'], ['路径', esc(data.path || '')], ['打开', esc(data.at || '')]];
+    }
+    if (meta.created) rows.push(['创建', esc(meta.created)]);
+    return rows;
+  }
+  function showTreeTip(kind, data, meta, e) {
+    const tip = $('#treeTip'); if (!tip) return;
+    const name = data.name || fileName(data.path || '');
+    let html = `<div class="tt"><span class="tip-swatch" style="background:${esc(meta.color || 'var(--text-3)')}"></span>${esc(name)}</div>`;
+    html += `<div class="td">${meta.desc ? esc(meta.desc) : '<span style="color:var(--text-3)">暂无描述</span>'}</div>`;
+    html += '<div class="tm">' + metaRowsHtml(kind, data, meta).map(r =>
+      `<span class="k">${r[0]}</span><span class="v">${r[1]}</span>`).join('') + '</div>';
+    if (kind === 'smart') {
+      const q = smartQuery(meta);
+      if (q) html += `<div class="tq">${esc(q)}</div>`;
+    }
+    tip.innerHTML = html; tip.classList.add('show'); moveTreeTip(e);
+  }
+  function moveTreeTip(e) {
+    const tip = $('#treeTip'); if (!tip || !tip.classList.contains('show')) return;
+    let x = e.clientX + 16, y = e.clientY + 14;
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    if (x + w > window.innerWidth - 12) x = e.clientX - w - 14;
+    if (y + h > window.innerHeight - 12) y = window.innerHeight - h - 12;
+    if (y < 8) y = 8;
+    tip.style.left = x + 'px'; tip.style.top = y + 'px';
+  }
+  function hideTreeTip() { const t = $('#treeTip'); if (t) t.classList.remove('show'); }
+  function bindTreeTip(node, kind, data, meta) {
+    node.addEventListener('mouseenter', (e) => showTreeTip(kind, data, meta, e));
+    node.addEventListener('mousemove', moveTreeTip);
+    node.addEventListener('mouseleave', hideTreeTip);
+  }
+
+  function updateSectionCounts() {
+    const counts = {
+      favsets: (state.data.favorites || []).length + Object.keys(state.data.favSets || {}).length,
+      smarts: (state.data.smarts || []).length,
+      recent: (state.data.recentFiles || []).length,
+      links: (state.data.links || []).length,
+      tags: (state.data.tags || []).length,
+    };
+    Object.keys(counts).forEach((k) => {
+      const el = $(`[data-sec-count="${k}"]`); if (el) el.textContent = counts[k] || '';
+    });
+  }
+
+  // 侧栏过滤：名称/描述/路径/分组任一命中即显示；空查询返回全部。
+  function sidebarQuery() {
+    return String(state.sidebarFilter || '').trim().toLowerCase();
+  }
+  // 父节点默认展开；只有用户显式收起（false）时才折叠，搜索命中时强制展开。
+  function treeExpanded(key, force) {
+    return !!force || state.treeExpanded[key] !== false;
+  }
+  // 每个 tab 的过滤条件/递归开关也随 pane 一起落盘，重启后原样恢复。
+  function saveUiState() {
+    fire('setUiPref', 'treeExpanded', JSON.stringify(state.treeExpanded));
+    fire('setUiPref', 'dirExpanded', JSON.stringify(state.dirExpanded));
+    fire('setUiPref', 'sectionCollapsed', JSON.stringify(state.sectionCollapsed));
+    fire('setUiPref', 'sidebarFilter', state.sidebarFilter || '');
+  }
+  let _uiSaveTimer = null;
+  function scheduleUiSave() {
+    clearTimeout(_uiSaveTimer);
+    _uiSaveTimer = setTimeout(saveUiState, 180);
+  }
+  function collectSectionCollapsed() {
+    const out = {};
+    $$('[data-tree-label]').forEach((el) => {
+      out[el.getAttribute('data-tree-label')] = el.classList.contains('collapsed');
+    });
+    state.sectionCollapsed = out;
+  }
+  function applySectionCollapsed() {
+    $$('[data-tree-label]').forEach((el) => {
+      const key = el.getAttribute('data-tree-label');
+      const collapsed = !!state.sectionCollapsed[key];
+      el.classList.toggle('collapsed', collapsed);
+      const box = $(`[data-tree="${key}"] .tree-box`);
+      if (box) box.classList.toggle('collapsed', collapsed);
+      const sec = el.closest('.sidebar-section');
+      if (sec) sec.classList.toggle('collapsed', collapsed);
+    });
+  }
+  function applySplitRatio() {
+    const panes = $('#panes');
+    const left = $('.pane[data-side="0"]'), right = $('.pane[data-side="1"]');
+    if (!panes || !left || !right) return;
+    const ratio = Math.max(.22, Math.min(.78, Number(state.splitRatio) || .5));
+    left.style.flex = `0 0 ${ratio * 100}%`;
+    right.style.flex = '1 1 0';
+  }
+  function renderSidebarTrees() {
+    // 与 index.html 分区顺序一致：收藏集 / 智能文件夹 / 标签 / 链接 / 最近文档
+    renderFavTree();
+    renderSmartTree();
+    renderTagTree();
+    renderLinkTree();
+    renderRecentTree();
+    updateSectionCounts();
+    bindTreeLabels();
+  }
+
+  function bindTreeLabels() {
+    $$('[data-tree-label]').forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest('.sec-add')) return;
+        const key = el.getAttribute('data-tree-label');
+        el.classList.toggle('collapsed');
+        const box = $(`[data-tree="${key}"] .tree-box`);
+        if (box) box.classList.toggle('collapsed');
+        const sec = el.closest('.sidebar-section');
+        if (sec) sec.classList.toggle('collapsed', el.classList.contains('collapsed'));
+        collectSectionCollapsed(); scheduleUiSave();
+      };
+    });
+    // 分区“＋/✕”按钮
+    $$('[data-tree-add]').forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const kind = b.getAttribute('data-tree-add');
+        const r = b.getBoundingClientRect();
+        if (kind === 'favset') promptNewFavSet();
+        else if (kind === 'smart') promptNewSmart();
+        else if (kind === 'link') promptNewLink();
+        else if (kind === 'tag') promptNewTag();
+        else if (kind === 'recentclear') call('clearRecent').then(() => toast('已清空最近文档'));
+      };
+    });
+  }
+
+  function renderFavTree() {
+    const host = $('#favTree'); if (!host) return;
+    host.innerHTML = '';
+    const q = sidebarQuery();
+    const visiblePaths = []; // 已展开可见的收藏集子项，按需补查类型（缓存命中不再 stat）
+    (state.data.favorites || []).filter((f) => treeMatch(q, f.name, f.path)).forEach((f) => {
+      const meta = getMeta('fav', f.path);
+      // 描述只在 hover 信息卡显示（bindTreeTip），列表内不再内联副标题。
+      const n = mkTreeNode({ label: f.name, color: meta.color, icon: 'star', path: f.path, depth: 0,
+        onEdit: () => openItemEditor('fav', f.path, { path: f.path, name: f.name }, meta),
+        onClick: () => navigate(state.active, f.path) });
+      bindTreeTip(n, 'favset', { name: f.name, path: f.path, count: 1 }, meta);
+      bindTreeMenu(n, (x, y) => showFavNodeMenu(x, y, f));
+      host.appendChild(n);
+    });
+    const sets = state.data.favSets || {};
+    Object.keys(sets).sort().forEach((name) => {
+      const meta = getMeta('favset', name);
+      const allPaths = sets[name] || [];
+      const paths = q ? allPaths.filter((p) => treeMatch(q, fileName(p), p)) : allPaths;
+      if (q && !treeMatch(q, name, meta.desc) && !paths.length) return;
+      const key = 'set:' + name;
+      const node = mkTreeNode({ label: name, color: meta.color, icon: 'folder', depth: 0,
+        className: 'tree-group tree-group-root',
+        count: paths.length,
+        expanded: treeExpanded(key, q),
+        chevronSlot: true, tkey: key,
+        onEdit: () => openItemEditor('favset', name, { name, count: allPaths.length, parent: meta.parent || '' }, meta),
+        onToggle: () => { state.treeExpanded[key] = !treeExpanded(key); renderFavTree(); scheduleUiSave(); },
+        onClick: () => openFavSetView(name, allPaths) });
+      bindTreeTip(node, 'favset', { name, parent: meta.parent || '', count: allPaths.length }, meta);
+      bindTreeMenu(node, (x, y) => showFavSetMenu(x, y, name, allPaths));
+      bindTreeDrop(node, (paths) => {
+        Promise.all(paths.map(p => call('addToSet', name, p))).then(() => toast(`已加入收藏集「${name}」`));
+      });
+      host.appendChild(node);
+      if (treeExpanded(key, q)) {
+        paths.forEach((p, pi) => {
+          const kind = state.pathKinds[norm(p)];
+          const missing = kind && kind.exists === false;
+          // 目录显示文件夹，普通文件按扩展名取语义图标；不存在的路径保留 link + ghost 提示。
+          const icon = missing ? 'link' : (kind && kind.isDir ? 'folder' : treeFileIconName(fileName(p)));
+          const child = mkTreeNode({ label: fileName(p), icon, path: p, depth: 1,
+            ghost: !!missing,
+            chevronSlot: true, tkey: key + '/' + p, tparent: key,
+            guides: guideGeom(1, [pi === paths.length - 1]),
+            onClick: () => newTabAt(state.active, p) });
+          bindTreeMenu(child, (x, y) => showSetItemMenu(x, y, name, p));
+          host.appendChild(child);
+          visiblePaths.push(p);
+        });
+      }
+    });
+    if (visiblePaths.length) {
+      // 首次看到新路径时异步补一次 stat；拿到 isDir 后仅重绘一次，后续命中缓存不再查询。
+      ensurePathKinds(visiblePaths).then((changed) => { if (changed) renderFavTree(); });
+    }
+    if (!host.children.length) host.innerHTML = emptyHint(q ? '没有匹配的收藏' : '右键或点 ＋ 新建收藏集');
+  }
+
+  function renderSmartTree() {
+    const host = $('#smartTree'); if (!host) return;
+    host.innerHTML = '';
+    const q = sidebarQuery();
+    const drawLeaf = (s, depth, lastFlags, parentKey) => {
+      const meta = getMeta('smart', s.id);
+      const key = 'smart:' + s.id;
+      const n = mkTreeNode({ label: s.name, color: meta.color, icon: 'sparkle', depth,
+        guides: depth ? guideGeom(depth, lastFlags || []) : null,
+        chevronSlot: true, tkey: key, tparent: parentKey || '',
+        onEdit: () => openItemEditor('smart', s.id, s, meta),
+        onClick: () => openSmartView(s) });
+      bindTreeTip(n, 'smart', { name: s.name, scope: s.scope }, meta);
+      bindTreeMenu(n, (x, y) => showSmartMenu(x, y, s));
+      host.appendChild(n);
+    };
+    const smarts = (state.data.smarts || []).filter((s) => {
+      const meta = getMeta('smart', s.id);
+      return treeMatch(q, s.name, s.query, s.scope, s.group, meta.group, meta.desc);
+    });
+    const grouped = smarts.filter(s => s.group || getMeta('smart', s.id).group);
+    if (grouped.length) {
+      drawGroupedItems(smarts.map(s => Object.assign({}, s, {
+        group: s.group || getMeta('smart', s.id).group || '' })), s => s.group,
+        drawLeaf, host, 'smartgrp');
+    } else smarts.forEach(s => drawLeaf(s, 0));
+    if (!host.children.length) host.innerHTML = emptyHint(q ? '没有匹配的智能文件夹' : '点 ＋ 新建智能文件夹');
+  }
+
+  function renderRecentTree() {
+    const host = $('#recentTree'); if (!host) return;
+    host.innerHTML = '';
+    const q = sidebarQuery();
+    const items = (state.data.recentFiles || []).slice().reverse()
+      .filter((f) => treeMatch(q, f.path, fileName(f.path))).slice(0, 30);
+    items.forEach((f) => {
+      const n = mkTreeNode({ label: fileName(f.path), icon: 'clock', path: f.path, depth: 0,
+        count: '', ghost: !fsExists(f.path), onClick: () => {
+          if (state.data.recentFiles.some(x => norm(x.path) === norm(f.path))) openPathSmart(f.path);
+        } });
+      bindTreeTip(n, 'recent', { path: f.path, at: f.at ? new Date(f.at * 1000).toLocaleString('zh-CN') : '' }, {});
+      bindTreeMenu(n, (x, y) => showRecentMenu(x, y, f));
+      host.appendChild(n);
+    });
+    if (!host.children.length) host.innerHTML = emptyHint(q ? '没有匹配的记录' : '打开过的文件会出现在这里');
+  }
+
+  // 按 group 字段构建层级树（分组名用 / 表示层级）。
+  // 分组节点只有子分组时也要能折叠：只要含直属条目或子分组，就显示展开箭头。
+  function drawGroupedItems(items, getGroup, drawLeaf, host, keyPrefix, opts) {
+    opts = opts || {};
+    host.innerHTML = '';
+    const q = sidebarQuery();
+    const roots = {};
+    items.forEach((item) => {
+      const parts = String(getGroup(item) || '').split('/').map(s => s.trim()).filter(Boolean);
+      let curMap = roots, node = null;
+      parts.forEach((seg) => {
+        curMap[seg] = curMap[seg] || { _children: {} };
+        node = curMap[seg];
+        curMap = node._children;
+      });
+      if (!node) node = roots['(未分组)'] = roots['(未分组)'] || { _children: {} };
+      (node._items = node._items || []).push(item);
+    });
+    const countItems = (node) =>
+      (node._items || []).length + Object.values(node._children || {}).reduce((a, x) => a + countItems(x), 0);
+    const redraw = () => drawGroupedItems(items, getGroup, drawLeaf, host, keyPrefix, opts);
+    const draw = (map, depth, prefix, lastFlags, parentKey) => {
+      const segs = Object.keys(map).sort((a, b) => a.localeCompare(b));
+      segs.forEach((seg, si) => {
+        const node = map[seg];
+        const full = prefix ? prefix + '/' + seg : seg;
+        const key = keyPrefix + ':' + full;
+        const flags = (lastFlags || []).concat([si === segs.length - 1]);
+        const total = countItems(node);
+        const hasKids = total > 0;
+        const expanded = treeExpanded(key, q);
+        const toggle = () => { state.treeExpanded[key] = !expanded; redraw(); scheduleUiSave(); };
+        const n = mkTreeNode({
+          label: seg, icon: 'folder', depth,
+          className: 'tree-group' + (depth === 0 ? ' tree-group-root' : ''),
+          count: total,
+          // 末子收口按「当前节点是否是兄弟中的最后一个」判断（flags 含自身位），
+          // 不能用父级 lastFlags，否则末子竖线会越过最后一个子项继续往下画。
+          guides: depth ? guideGeom(depth, flags) : null,
+          chevronSlot: true, tkey: key, tparent: parentKey || '',
+          expanded: hasKids ? expanded : undefined,
+          editSlot: true,   // 与其他树的 .tn-edit 占位对齐：分组计数右端一致
+          onToggle: hasKids ? toggle : null,
+          onClick: opts.groupClick ? (() => opts.groupClick(full, total)) : (hasKids ? toggle : null),
+        });
+        // 链接分区：组即「虚拟目录」，点击直接打开该组的链接文件列表
+        if (opts.groupMenu) bindTreeMenu(n, (x, y) => opts.groupMenu(x, y, full, total));
+        if (opts.groupDrop) bindLinkGroupDrop(n, full);
+        host.appendChild(n);
+        if (hasKids && expanded) {
+          draw(node._children, depth + 1, full, flags, key);
+          // linksOnly：最底层的链接不在侧栏列出，改在组对应的虚拟目录里显示
+          if (!opts.linksOnly) {
+            const leafArr = node._items || [];
+            leafArr.forEach((item, li) => drawLeaf(item, depth + 1, flags.concat([li === leafArr.length - 1]), key));
+          }
+        }
+      });
+    };
+    draw(roots, 0, '', [], '');
+  }
+
+  function renderLinkTree() {
+    const host = $('#linkTree'); if (!host) return;
+    host.innerHTML = '';
+    const q = sidebarQuery();
+    // 链接侧栏只显示组/目录层级；具体链接作为「虚拟链接文件」放在组的虚拟目录里。
+    // 未分组的链接统一收进「未分组」虚拟目录，避免无处可点。
+    const drawLeaf = () => {};
+    const links = (state.data.links || []).filter((l) => {
+      const meta = getMeta('link', l.id);
+      return treeMatch(q, l.name, l.url, l.note, l.group, meta.group, meta.desc);
+    });
+    const items = links.map(l => Object.assign({}, l, { group: l.group || '未分组' }));
+    if (items.length) {
+      drawGroupedItems(items, l => l.group, drawLeaf, host, 'linkgrp', {
+        linksOnly: true,
+        groupClick: (full) => openLinkGroupView(full),
+        groupMenu: (x, y, full, count) => showLinkGroupMenu(x, y, full, count),
+        groupDrop: true,
+      });
+    }
+    if (!host.children.length) host.innerHTML = emptyHint(q ? '没有匹配的链接' : '点 ＋ 新建链接，或拖网址到这里');
+  }
+
+  // 链接组 = 虚拟目录：里面是该组（含子组）的链接，以虚拟链接文件呈现
+  function linksInGroup(group) {
+    const g = String(group || '');
+    return (state.data.links || []).filter(l => {
+      const lg = String(l.group || '未分组');
+      if (g === '未分组') return !l.group;
+      return lg === g || lg.indexOf(g + '/') === 0;
+    });
+  }
+  async function openLinkGroupView(group) {
+    const meta = getMeta('linkgrp', group);
+    const entries = linksInGroup(group).map(l => ({
+      path: 'filemap://link/' + l.id, name: l.name || l.url,
+      isLink: true, sizeText: '', mtimeText: l.created || '', url: l.url, link: l, exists: true,
+    }));
+    const view = { kind: 'linkgrp', name: group, id: 'group:' + group,
+                   color: meta.color || '', group: group, entries };
+    await openVirtualTab(view);
+  }
+  function showLinkGroupMenu(x, y, group, count) {
+    showTreeMenu(x, y, [
+      { label: `打开「${group}」虚拟目录`, act: `linkgroup:${group}` },
+      { label: `在此组新建链接…`, act: `linkgroupnew:${group}` },
+      { sep: true },
+      { label: `打开组内全部链接（系统默认）`, act: `linkgroupall:${group}` },
+    ]);
+  }
+
+  function renderTagTree() {
+    const host = $('#tagTree'); if (!host) return;
+    host.innerHTML = '';
+    const q = sidebarQuery();
+    const tags = (state.data.tags || []).filter((t) => {
+      const meta = getMeta('tag', t.name);
+      const def = state.data.tagDefs[t.name] || {};
+      return treeMatch(q, t.name, meta.desc, def.note);
+    });
+    const roots = {};
+    tags.forEach((t) => {
+      const parts = t.name.split('/');
+      let cur = roots;
+      parts.forEach((seg, i) => {
+        cur[seg] = cur[seg] || { _children: {}, _tag: i === parts.length - 1 ? t : null };
+        cur = cur[seg]._children;
+      });
+    });
+    const draw = (map, depth, prefix, lastFlags, parentKey) => {
+      const segs = Object.keys(map).sort((a, b) => a.localeCompare(b));
+      segs.forEach((seg, si) => {
+        const item = map[seg];
+        const tag = item._tag;
+        const full = prefix ? prefix + '/' + seg : seg;
+        const flags = (lastFlags || []).concat([si === segs.length - 1]);
+        const hasKids = Object.keys(item._children).length > 0;
+        const key = 'tag:' + full;
+        const tmeta = tag ? getMeta('tag', tag.name) : {};
+        const def = tag ? (state.data.tagDefs[tag.name] || {}) : {};
+        const expanded = treeExpanded(key, q);
+        const node = mkTreeNode({
+          label: seg,   // 描述只在 hover 信息卡（bindTreeTip）展示，列表保持单行
+          color: tmeta.color || def.color, depth,
+          className: tag ? '' : ('tree-group' + (depth === 0 ? ' tree-group-root' : '')),
+          icon: tag ? '' : 'folder',
+          dot: tag ? (def.color || '#6b7280') : null,
+          count: tag ? tag.count : null,
+          // flags 包含本节点在兄弟中的末子位；父级 lastFlags 会让末子导轨继续向下延伸
+          guides: depth ? guideGeom(depth, flags) : null,
+          chevronSlot: true, tkey: key, tparent: parentKey || '',
+          expanded: hasKids ? expanded : undefined,
+          onEdit: tag ? () => openItemEditor('tag', tag.name,
+            { name: tag.name.split('/').pop(), count: tag.count, parent: tag.name.includes('/') ? tag.name.replace(/\/[^/]*$/, '') : '' },
+            Object.assign({}, tmeta, { parent: tmeta.parent || (tag.name.includes('/') ? tag.name.replace(/\/[^/]*$/, '') : '') })) : null,
+          onToggle: hasKids ? () => { state.treeExpanded[key] = !expanded; renderTagTree(); scheduleUiSave(); } : null,
+          onClick: () => openTagView(tag ? tag.name : full),
+        });
+        bindTreeTip(node, 'tag', { name: tag ? tag.name : full, count: tag ? tag.count : 0 },
+          Object.assign({ created: def.created }, tmeta,
+            { desc: tmeta.desc || def.note, color: tmeta.color || def.color }));
+        bindTreeMenu(node, (x, y) => showTagMenu2(x, y, full, !!tag));
+        bindTreeDrop(node, (paths) => call('toggleTags', JSON.stringify(paths), full)
+          .then(() => toast(`已打标签「${full}」`)));
+        host.appendChild(node);
+        if (hasKids && expanded) draw(item._children, depth + 1, full, flags, key);
+      });
+    };
+    draw(roots, 0, '', [], '');
+    if (!host.children.length) host.innerHTML = emptyHint(q ? '没有匹配的标签' : '点 ＋ 新建标签');
+  }
+
+  function fsExists(path) {
+    // 最近文档仅做展示提示，存在性由后端 healthCheck 提供；此处保守返回 true
+    return true;
+  }
+  function openPathSmart(path) {
+    call('openPath', path).then((r) => {
+      if (r && r.error) call('locatePath', path).then((loc) => {
+        if (loc && loc.ok) navigate(state.active, loc.dir).then(() => selectOnly(state.active, path));
+        else toast((loc && loc.error) || '文件不存在', 'error');
+      });
+    });
+  }
+  function bindTreeMenu(node, handler) {
+    node.addEventListener('contextmenu', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      setActive(state.active);
+      handler(e.clientX, e.clientY);
+    });
+  }
+  function bindTreeDrop(node, onDrop) {
+    node.addEventListener('dragover', (e) => {
+      const types = e.dataTransfer ? Array.from(e.dataTransfer.types || []) : [];
+      if (types.indexOf(MIME_INTERNAL) < 0 && !state.dragPaths) return;
+      e.preventDefault(); e.stopPropagation();
+      e.dataTransfer.dropEffect = 'copy';
+      node.classList.add('drop-target');
+    });
+    node.addEventListener('dragleave', () => node.classList.remove('drop-target'));
+    node.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      node.classList.remove('drop-target');
+      let paths = state.dragPaths;
+      if (!paths) { try { paths = JSON.parse(e.dataTransfer.getData(MIME_INTERNAL)); } catch (_) {} }
+      if (paths && paths.length) { state.dragPaths = null; onDrop(paths); }
+    });
+  }
+
+  // 链接组节点：接收从聚合视图拖来的链接，移动其分组
+  function bindLinkGroupDrop(node, group) {
+    node.addEventListener('dragover', (e) => {
+      const types = e.dataTransfer ? Array.from(e.dataTransfer.types || []) : [];
+      const isLink = types.indexOf(MIME_LINK) >= 0 || !!(state.dragLinkIds && state.dragLinkIds.length);
+      if (!isLink) return;
+      e.preventDefault(); e.stopPropagation();
+      e.dataTransfer.dropEffect = 'move';
+      node.classList.add('drop-target');
+    });
+    node.addEventListener('dragleave', () => node.classList.remove('drop-target'));
+    node.addEventListener('drop', (e) => {
+      let ids = state.dragLinkIds;
+      if (!ids) { try { ids = JSON.parse(e.dataTransfer.getData(MIME_LINK)); } catch (_) {} }
+      if (!ids || !ids.length) return;
+      e.preventDefault(); e.stopPropagation();
+      node.classList.remove('drop-target');
+      state.dragLinkIds = null;
+      const targetGroup = group === '未分组' ? '' : group;
+      Promise.all(ids.map((id) => {
+        const l = (state.data.links || []).find((x) => x.id === id);
+        if (!l) return Promise.resolve(null);
+        return call('updateLink', id, l.name || l.url, l.url, l.note || '',
+          l.tags ? JSON.stringify(l.tags) : '[]', targetGroup);
+      })).then(() => {
+        toast(`已移动 ${ids.length} 个链接到「${group}」`);
+        if (vcur(state.active)) refreshVirtualView(state.active);
+        refreshData();
+      });
+    });
+  }
+
+  // 方案B 导轨几何：每层竖线的 x（对齐该层父项 chevron 中心），close 表示末子收口
+  const guideGeom = FMUI.guideGeom;
+  // 方案B 高亮整条祖先路径：选中项 + 所有祖先一起点亮成主色
+  const lightTreePath = FMUI.lightTreePath;
+  const mkTreeNode = FMUI.mkTreeNode;
+
+  async function updateDisk() {
+    const r = await call('diskCapacity', cur(state.active).path || boot.home);
+    if (!r || !r.ok) return;
+    const pct = Math.round(r.used * 100 / r.total);
+    $('#diskInfo').innerHTML =
+      `可用 ${esc(r.freeText)} / ${esc(r.totalText)}<div class="disk-bar"><i style="width:${pct}%"></i></div>`;
+    $('#diskBadge').textContent = '已用 ' + pct + '%';
+  }
+
+  // 聚合视图改名/移动后必须重建条目：refreshPane 的聚合分支只同步数据层，
+  // 不重新 hydrate 列表，旧 path 会作为幽灵条目留在聚合里。
+  async function refreshVirtualView(idx) {
+    const t = cur(idx);
+    if (!t || !t.virtual) return refreshPane(idx, true);
+    await hydrateViewEntries(t.virtual, t);
+    t.virtualStale = false;
+    renderVirtual(idx);
+  }
+  // 标签关闭/移动后只重绘每栏可见的活动 tab，后台 tab 保持原样。
+  async function refreshVisibleAfterTabChange(idx) {
+    const t = cur(idx);
+    if (!t) return;
+    if (t.virtual) {
+      if (t.virtualStale) {
+        await hydrateViewEntries(t.virtual, t);
+        t.virtualStale = false;
+      }
+      renderVirtual(idx);
+    } else await refreshPane(idx, true);
+  }
+
+  // 聚合条目可编辑性：幽灵条目（最近文档里已删除）与虚拟链接（filemap://）不是真实文件，
+  // 不能改名/拖动/作为放置目标；其余（标签/收藏集/智能文件夹/真实子目录）都是真实路径。
+  function virtualEntryEditable(idx, path) {
+    const v = vcur(idx);
+    if (!v) return true;                       // 真实目录：沿用原逻辑
+    if (/^filemap:\/\//.test(path)) return false;
+    const e = (v.entries || []).find((x) => x.path === path);
+    return !(e && e.exists === false);
+  }
+
+  // 虚拟链接条目：path 形如 filemap://link/<id>，从当前 tab 的聚合条目里找 link 对象
+  function virtualLinkAt(idx, path) {
+    const v = vcur(idx);
+    if (!v || path.indexOf('filemap://link/') !== 0) return null;
+    const e = (v.entries || []).find((x) => x.path === path);
+    return e && e.link ? e.link : null;
+  }
+
+  // 向聚合视图写入统一拦截：粘贴/新建/压缩/解压缩等都会落到 cur().path
+  // （进入聚合前的真实目录），必须显式禁止，否则用户以为写进聚合、实则写到别处。
+  function denyVirtualWrite(what) {
+    if (!vcur(state.active)) return false;
+    toast('聚合视图中不能' + (what || '写入') + '，请返回真实目录后操作', 'warn');
+    return true;
+  }
+
+  /* ---------- 目录导航 ---------- */
+  async function refreshPane(idx, silent) {
+    // 该标签处于聚合视图时只刷新数据，不覆盖聚合列表（nocache 场景）
+    const vTab = cur(idx);
+    if (vTab && vTab.virtual) {
+      const d = await call('storeSnapshot'); applyData(d);
+      return;
+    }
+    const p = cur(idx);
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    const list = $('[data-role="filelist"]', paneEl);
+    const vb = $('[data-role="vbanner"]', paneEl); if (vb) vb.remove();
+    if (!silent) list.innerHTML = '<div class="empty-state"><div class="big">' + ico('clock') + '</div><div>读取中…</div></div>';
+
+    const data = await call('listDir', p.path);
+    if (!data || !data.ok) {
+      list.innerHTML = `<div class="empty-state"><div class="big">${ico('warn')}</div><div>${esc((data && data.error) || '无法读取目录')}</div></div>`;
+      $('[data-role="status"]', paneEl).innerHTML = '';
+      return;
+    }
+    p.entries = data.entries || [];
+    p.filterResults = null;
+    const q = (p.filter || '').trim().toLowerCase();
+    if (q && !(/[:()]|\bOR\b|\|\||[*?]/.test(q)) && !p.filterRec) {
+      renderList(idx, p.entries.filter(e => e.name.toLowerCase().includes(q)));
+    } else if (q) {
+      renderList(idx, []); applyFilter(idx);
+    } else {
+      renderList(idx, p.entries);
+    }
+    renderPathbar(idx, data.path);
+    p.path = data.path;
+    updateStatusDetail(idx);
+    // 过滤时补一句筛选提示（updateStatusDetail 已写基础信息）
+    if (q) {
+      const st = $('[data-role="status"]', paneEl);
+      if (st) st.insertAdjacentHTML('beforeend', `<span class="ps-sub">· 筛选自 ${p.entries.length} 项</span>`);
+    }
+    updateNavButtons(idx);
+  }
+
+  // 统一过滤器：空查询用本地名字匹配；带条件/递归查询交给后端 runQueryEx。
+  async function applyFilter(idx) {
+    const p = cur(idx);
+    const q = (p.filter || '').trim();
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    if (!q) { renderList(idx, p.entries); return; }
+    const advanced = /[:()]|\bOR\b|\|\||[*?]/.test(q);
+    if (!advanced && !(p.filterRec && q)) {
+      const low = q.toLowerCase();
+      renderList(idx, p.entries.filter(e => e.name.toLowerCase().includes(low)));
+      return;
+    }
+    const options = JSON.stringify({ recursive: !!p.filterRec, dirs: true, hidden: !!state.showHidden, max: 5000 });
+    const r = await call('runQueryEx', q, JSON.stringify([p.path]), JSON.stringify(collectTags()), options);
+    if (r && r.empty) { renderList(idx, []); return; }
+    if (!r || !r.jobId) return;
+    // 结果回填到本栏（记录 job -> idx），返回真实目录时自动作废
+    state.filterJobs = state.filterJobs || {};
+    state.filterJobs[r.jobId] = idx;
+  }
+
+  // 大目录窗口化：首屏只渲染 LIST_PAGE 行，滚动到底部再追加一页，避免万级
+  // 目录一次性生成上万个 DOM 节点。选择/键盘/定位一律以完整 entries 为准，
+  // 不受已渲染行数影响；"加载更多"按钮只是无滚动条环境下的兜底入口。
+  const LIST_PAGE = 400;
+  const LIST_STEP = 400;
+
+  function listEntries(idx) {
+    const p = cur(idx);
+    return p._listEntries || p.entries || [];
+  }
+
+  function makeListRow(idx, e) {
+    const row = document.createElement('div');
+    row.className = 'row' + (cur(idx).selected.has(e.path) ? ' selected' : '');
+    row.dataset.path = e.path;
+    row.dataset.idx = idx;
+    row.dataset.isdir = e.isDir ? '1' : '';
+    row.draggable = true;               // 关键：不设置 draggable，dragstart 永不触发
+    row.innerHTML =
+      `<span class="r-name">${fileIcon(e)}<span class="label">${esc(e.name)}</span></span>` +
+      `<span class="r-size">${esc(e.sizeText)}</span>` +
+      `<span class="r-time">${esc(e.mtimeText)}</span>`;
+    return row;
+  }
+
+  function listMoreEl(list) {
+    return list.querySelector('[data-role="more"]');
+  }
+
+  function updateListMore(idx) {
+    const list = $('[data-role="filelist"]', $(`.pane[data-side="${idx}"]`));
+    if (!list) return;
+    const p = cur(idx);
+    const all = listEntries(idx);
+    const limit = p._listLimit || 0;
+    let more = listMoreEl(list);
+    if (limit >= all.length) {
+      if (more) more.remove();
+      return;
+    }
+    if (!more) {
+      more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'list-more';
+      more.dataset.role = 'more';
+      more.addEventListener('click', (ev) => { ev.stopPropagation(); appendListPage(idx); });
+      list.appendChild(more);
+    }
+    more.textContent = `加载更多（还有 ${all.length - limit} 项）`;
+  }
+
+  function appendListPage(idx) {
+    const p = cur(idx);
+    const list = $('[data-role="filelist"]', $(`.pane[data-side="${idx}"]`));
+    if (!list) return;
+    const all = listEntries(idx);
+    const from = p._listLimit || 0;
+    if (from >= all.length) return;
+    const to = Math.min(all.length, from + LIST_STEP);
+    const frag = document.createDocumentFragment();
+    for (let i = from; i < to; i++) frag.appendChild(makeListRow(idx, all[i]));
+    const more = listMoreEl(list);
+    if (more) list.insertBefore(frag, more); else list.appendChild(frag);
+    p._listLimit = to;
+    updateListMore(idx);
+  }
+
+  function ensureListPath(idx, path) {
+    const all = listEntries(idx);
+    const i = all.findIndex(e => e.path === path);
+    if (i < 0) return null;
+    const p = cur(idx);
+    let guard = 0;
+    while ((p._listLimit || 0) <= i && guard++ < 1000) appendListPage(idx);
+    const list = $('[data-role="filelist"]', $(`.pane[data-side="${idx}"]`));
+    const sel = CSS.escape ? CSS.escape(path) : path;
+    return list ? list.querySelector(`.row[data-path="${sel}"]`) : null;
+  }
+
+  // 排序只作用于当前 tab 的列表快照；key 为空时保持后端默认顺序（不排序）。
+  // 文件夹始终排在文件前面，方向只作用于所选列，避免文件夹被埋进文件里。
+  function sortEntries(idx, entries) {
+    const s = normalizeSort((cur(idx) || {}).sort);
+    const all = entries || [];
+    if (!s.key) return all;
+    return all.slice().sort((a, b) => {
+      const da = a.isDir ? 0 : 1, db = b.isDir ? 0 : 1;
+      if (da !== db) return da - db;   // 文件夹始终在前，不受升降序影响
+      let r = 0;
+      if (s.key === 'size') r = (Number(a.size) || 0) - (Number(b.size) || 0);
+      else if (s.key === 'time') r = (Number(a.mtime) || 0) - (Number(b.mtime) || 0);
+      else r = String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN', { numeric: true });
+      if (r) return r * s.dir;
+      return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN', { numeric: true });
+    });
+  }
+
+  function updateSortHeads(idx) {
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    if (!paneEl) return;
+    const s = normalizeSort((cur(idx) || {}).sort);
+    $$('.list-head [data-sort-key]', paneEl).forEach((h) => {
+      if (h.dataset.sortKey === s.key && s.key) h.setAttribute('data-sort', s.dir === 1 ? 'asc' : 'desc');
+      else h.removeAttribute('data-sort');
+    });
+  }
+
+  function renderList(idx, entries) {
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    const list = $('[data-role="filelist"]', paneEl);
+    const p = cur(idx);
+    p._listEntries = sortEntries(idx, entries);
+    p._listLimit = 0;
+    updateSortHeads(idx);
+    if (!p._listEntries.length) {
+      list.innerHTML = `<div class="empty-state"><div class="big">${ico('folder')}</div><div>${p.filter ? '没有匹配项' : '此文件夹为空'}</div></div>`;
+      return;
+    }
+    list.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    const limit = Math.min(p._listEntries.length, LIST_PAGE);
+    for (let i = 0; i < limit; i++) frag.appendChild(makeListRow(idx, p._listEntries[i]));
+    list.appendChild(frag);
+    p._listLimit = limit;
+    updateListMore(idx);
+  }
+
+  function renderPathbar(idx, path) {
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    const bar = $('[data-role="pathbar"]', paneEl);
+    if (bar.classList.contains('editing')) return;
+    bar.innerHTML = '';
+    const parts = path.replace(/\\/g, '/').split('/').filter(Boolean);
+    const drive = parts.length && /^[A-Za-z]:$/.test(parts[0]) ? parts.shift() : '';
+    const crumbs = [];
+    let acc = drive ? drive + '\\' : '/';
+    if (drive) crumbs.push({ label: drive, path: drive + '\\' });
+    parts.forEach((seg) => {
+      acc = acc.replace(/\/$/, '') + (drive || acc === '/' ? '' : '/') + seg;
+      if (drive) acc = drive + '\\' + parts.slice(0, parts.indexOf(seg) + 1).join('\\');
+      crumbs.push({ label: seg, path: acc });
+    });
+    if (!crumbs.length) crumbs.push({ label: path, path });
+    crumbs.forEach((c, i) => {
+      if (i) { const s = document.createElement('span'); s.className = 'crumb-sep'; s.innerHTML = ico('chevron'); bar.appendChild(s); }
+      const el = document.createElement('span');
+      el.className = 'crumb'; el.textContent = c.label; el.dataset.path = c.path;
+      el.title = c.path;
+      el.addEventListener('click', (ev) => { ev.stopPropagation(); navigate(idx, c.path); });
+      bar.appendChild(el);
+      // 每段右侧下拉：列出该目录的直接子文件夹（仿原软件 UiAddressBar）
+      if (i < crumbs.length - 1 || norm(c.path) === norm(path)) {
+        const caret = document.createElement('button');
+        caret.className = 'crumb-caret'; caret.type = 'button';
+        caret.title = '列出子文件夹'; caret.innerHTML = ico('expand');
+        caret.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          const r = await call('listDir', c.path);
+          const dirs = (r && r.entries || []).filter(e => e.isDir)
+            .sort((a, b) => a.name.localeCompare(b.name));
+          const items = dirs.slice(0, 200).map(d => ({ label: d.name, act: 'nav:' + d.path }));
+          if (!items.length) items.push({ label: '（无子文件夹）', disabled: true });
+          const rect = caret.getBoundingClientRect();
+          showSimpleMenu(rect.left, rect.bottom + 3, items);
+        });
+        bar.appendChild(caret);
+      }
+    });
+    bar.title = path;
+  }
+
+  // 地址栏原位编辑：直接把面包屑替换成输入框，不弹窗
+  function editPath(idx) {
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    const bar = $('[data-role="pathbar"]', paneEl);
+    if (!bar || bar.classList.contains('editing')) return;
+    const current = cur(idx).path || boot.home || '';
+    bar.classList.add('editing');
+    bar.innerHTML = `<span class="path-edit-ic">${ico('folder')}</span>` +
+      `<input class="path-edit-input" spellcheck="false" value="${esc(current)}" aria-label="编辑路径">` +
+      `<button class="path-edit-ok" title="前往（也可按回车）">${ico('check')} 前往</button>` +
+      `<button class="path-edit-cancel" title="取消（Esc）">${ico('close')}</button>`;
+    const input = $('.path-edit-input', bar);
+    let done = false;
+    const finish = async (commit) => {
+      if (done) return; done = true;
+      const v = (input.value || '').trim();
+      let target = null;
+      if (commit && v && norm(v) !== norm(current)) {
+        const r = await call('listDir', v);
+        if (r && r.ok) target = r.path || v;
+        else toast((r && r.error) || '路径不存在', 'error');
+      }
+      // 关键：先退出编辑态再导航。否则 renderPathbar() 会因 .editing 直接
+      // return，导航后地址栏永远停在输入框，后续后退/前进也看不到更新。
+      bar.classList.remove('editing');
+      renderPathbar(idx, cur(idx).path);
+      if (target) await navigateHere(idx, target);
+    };
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+    $('.path-edit-ok', bar).addEventListener('click', () => finish(true));
+    $('.path-edit-cancel', bar).addEventListener('click', () => finish(false));
+    input.focus(); input.select();
+  }
+
+  // 地址栏动作使用的真实路径：聚合视图下回落到进入前的目录，避免把
+  // filemap:// 之类的虚拟标识传给系统文件管理器导致「打开失败」。
+  function effectivePath(idx) {
+    const p = cur(idx);
+    const v = vcur(idx);
+    if (v && v._returnPath) return v._returnPath;
+    return p.path || (boot && boot.home) || '';
+  }
+
+  // 复制文本：Qt 后端 + 浏览器 API 双写，任一成功即可；返回是否成功。
+  // 只写 Qt 剪贴板在某些 WebEngine 环境下会被页面侧覆盖，故两侧都尝试。
+  async function copyText(text) {
+    let ok = false;
+    try {
+      const r = await call('copyToClipboard', text);
+      if (r && r.ok) ok = true;
+    } catch (_) {}
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch (_) {}
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+        document.body.appendChild(ta); ta.select();
+        ok = !!document.execCommand('copy'); ta.remove();
+      } catch (_) {}
+    }
+    return ok;
+  }
+
+  function updateNavButtons(idx) {
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    const p = cur(idx);
+    $('[data-nav="back"]', paneEl).disabled = p.hpos <= 0;
+    $('[data-nav="forward"]', paneEl).disabled = p.hpos >= p.history.length - 1;
+    $('[data-nav="up"]', paneEl).disabled = norm(p.path) === norm(parentOf(p.path));
+  }
+
+  /* ---------- 虚拟视图（每个 tab 独立） ---------- */
+  function setAggLabel(t, view) {
+    if (!t || !view || !view.name) return;
+    // 记住聚合来源，进入其下真实子目录后 tab 仍显示标签/智能文件夹名。
+    // id/returnPath 用于本栏去重：即使下钻到子目录也能再点同一聚合回到本栏这个 tab。
+    const prev = t.aggLabel || {};
+    t.aggLabel = { name: view.name, color: view.color || '', kind: view.kind || '',
+                   id: view.id || view.name, returnPath: prev.returnPath || view._returnPath || '' };
+  }
+  function enterVirtual(view) {
+    closeMenus();   // 点击侧栏标签/收藏目录后收起仍打开的选择器
+    const idx = state.active;
+    const t = cur(idx);
+    if (!t.virtual) view._returnPath = t.path;
+    t.virtual = view;
+    t.virtualStale = false;
+    // 虚拟 tab 名称与颜色跟随条目设置（收藏集/智能文件夹/标签统一）
+    if (view.name) t.name = view.name;
+    if (view.color) t.color = view.color;
+    setAggLabel(t, view);
+    // 聚合位置作为历史中的一站：后退/前进与真实目录一致
+    pushAggregate(t, view._returnPath || t.path, view);
+    renderVirtual(idx);
+    renderAllTabBars(); savePane(idx);
+  }
+  function leaveVirtual() {
+    const idx = state.active;
+    const t = cur(idx);
+    if (!t || !t.virtual) return;
+    const back = t.virtual._returnPath;
+    // 上一站是真实目录时沿历史后退，保留「前进」可回到聚合
+    const prev = t.history[t.hpos - 1];
+    if (prev && !entryVirtual(prev) && norm(entryPath(prev)) === norm(back || '')) {
+      goHistory(idx, -1); return;
+    }
+    t.virtual = null; t.name = ''; t.color = ''; t.aggLabel = null;
+    renderAllTabBars(); savePane(idx);
+    if (back) navigate(idx, back, { keepFilter: true });
+    else { refreshPane(idx); syncWatch(); }
+  }
+  // 历史跳转：聚合条目与真实目录统一处理
+  async function goHistory(idx, delta) {
+    const t = cur(idx);
+    if (!t) return;
+    const np = t.hpos + delta;
+    if (np < 0 || np >= t.history.length) return;
+    t.hpos = np;
+    const e = t.history[np];
+    const v = entryVirtual(e);
+    const path = entryPath(e);
+    t.path = path; t.selected.clear(); t.anchor = null;
+    if (v) {
+      t.virtual = Object.assign({}, v, { _returnPath: v._returnPath || path, entries: [] });
+      t.name = t.virtual.name || ''; t.color = t.virtual.color || '';
+      renderAllTabBars();
+      await hydrateViewEntries(t.virtual, t);
+      t.virtualStale = false;
+      if (cur(idx) === t) renderVirtual(idx);
+    } else {
+      t.virtual = null;
+      // 聚合来源 tab 即使沿历史回到真实目录，也继续显示标签/智能文件夹名
+      if (!t.aggLabel) { t.name = ''; t.color = ''; }
+      renderAllTabBars();
+      await navigate(idx, path, { keepFilter: true, noHistory: true });
+    }
+    savePane(idx); updateNavButtons(idx); syncWatch();
+  }
+  // 虚拟视图身份：同一视图在每栏（左/右各自）只保留一个 tab。
+  function virtualKey(v) {
+    if (!v) return '';
+    return (v.kind || '') + ':' + (v.id || v.name || '');
+  }
+  // tab 的聚合身份：正在显示聚合，或虽已下钻到其下真实目录但来源仍是该聚合。
+  function tabAggKey(t) {
+    if (!t) return '';
+    if (t.virtual) return virtualKey(t.virtual);
+    if (t.aggLabel) return (t.aggLabel.kind || '') + ':' + (t.aggLabel.id || t.aggLabel.name || '');
+    return '';
+  }
+  // 打开聚合视图：同一栏（左或右各自）内只保留一个同名聚合 tab；
+  // 左右两栏互不影响，可在左栏和右栏同时打开同一个标签/收藏聚合。
+  async function openVirtualTab(view) {
+    closeMenus();   // 点击侧栏标签/收藏目录后收起仍打开的选择器
+    const idx = state.active;
+    const pane = state.panes[idx];
+    const key = virtualKey(view);
+    if (key) {
+      const found = pane.tabs.findIndex(t => tabAggKey(t) === key);
+      if (found >= 0) {
+        const t = pane.tabs[found];
+        const wasVirtual = !!t.virtual;
+        const returnPath = (t.virtual && t.virtual._returnPath) ||
+          (t.aggLabel && t.aggLabel.returnPath) || t.path;
+        pane.activeTab = found;
+        // 已下钻到真实目录时重新进入聚合：仍用本栏这个 tab，不新建
+        if (!wasVirtual) {
+          t.virtual = Object.assign({}, view, { _returnPath: returnPath });
+          t.path = returnPath;
+          // 历史里若已有该聚合站则回到那一站，避免重复压栈
+          const h = t.history.findIndex(e => entryVirtual(e) && entryKey(e) === 'v:' + key);
+          if (h >= 0) t.hpos = h;
+          else pushAggregate(t, returnPath, t.virtual);
+        } else {
+          // 数据可能已变化，刷新视图但保留返回路径与 tab 身份。
+          t.virtual = Object.assign({}, view, { _returnPath: returnPath });
+        }
+        if (view.name) t.name = view.name;
+        if (view.color) t.color = view.color;
+        setAggLabel(t, view);
+        if (t.aggLabel) t.aggLabel.returnPath = returnPath;
+        renderAllTabBars(); savePane(idx); setActive(idx);
+        // 再次点同一个标签/收藏集也取一次最新条目，避免沿用旧快照。
+        await hydrateViewEntries(t.virtual, t);
+        t.virtualStale = false;
+        renderVirtual(idx);
+        return found;
+      }
+    }
+    await newTabAt(idx, null, { skipLimit: true });
+    const t = cur(idx);
+    view._returnPath = t.path;   // 聚合从当前目录进入
+    t.virtual = view;
+    if (view.name) t.name = view.name;
+    if (view.color) t.color = view.color;
+    setAggLabel(t, view);
+    if (t.aggLabel) t.aggLabel.returnPath = view._returnPath;
+    // 历史首站即聚合位置：后退回到进入前的目录，前进再回聚合
+    pushAggregate(t, t.path, view);
+    renderAllTabBars(); savePane(idx);
+    t.virtualStale = false;
+    renderVirtual(idx);
+  }
+  async function openTagView(name, opts) {
+    const entries = await call('taggedPaths', name);
+    const meta = Object.assign({}, getMeta('tag', name), state.data.tagDefs[name] || {});
+    const view = { kind: 'tag', name, id: name, color: meta.color || '',
+                   entries: entries || [] };
+    if (opts && opts.sameTab) enterVirtual(view);
+    else await openVirtualTab(view);
+  }
+  async function openLinksView() {
+    const links = state.data.links || [];
+    const entries = links.map((l) => ({ path: 'filemap://link/' + l.id, name: l.name,
+      isLink: true, sizeText: '', mtimeText: l.created || '', url: l.url, link: l, exists: true }));
+    enterVirtual({ kind: 'links', name: '全部链接', entries });
+  }
+  async function openRecentView() {
+    const r = await call('recentDocs');
+    const entries = ((r && r.entries) || state.data.recentFiles || []).map((f) => ({
+      path: f.path, name: fileName(f.path), isDir: false,
+      sizeText: '', mtimeText: new Date(f.at * 1000).toLocaleString('zh-CN'),
+      exists: true,
+    }));
+    await enrichStatTexts(entries);
+    enterVirtual({ kind: 'recent', name: '最近文档', entries });
+  }
+  async function openSmartView(smart, opts) {
+    const scopes = [smart.scope || cur(state.active).path];
+    const tags = {};
+    Object.keys(state.data.fileTags || {}).forEach((k) => {
+      const ms = state.data.fileTags[k];
+      if (ms && ms.length) tags[k.toLowerCase()] = ms.map((m) => m.t);
+    });
+    const r = await call('runQuery', smart.query, JSON.stringify(scopes), JSON.stringify(tags));
+    const meta = getMeta('smart', smart.id);
+    const view = { kind: 'smart', name: smart.name, id: smart.id,
+                   color: meta.color || '', group: smart.group || meta.group || '',
+                   jobId: r && r.jobId, entries: [] };
+    if (opts && opts.sameTab) enterVirtual(view);
+    else await openVirtualTab(view);
+  }
+  // 收藏集：把集合内的路径作为聚合结果打开为虚拟 tab
+  async function openFavSetView(name, paths, opts) {
+    const meta = getMeta('favset', name);
+    const entries = (paths || state.data.favSets[name] || []).map((p) => ({
+      path: p, name: fileName(p), isDir: true, sizeText: '', mtimeText: '', exists: true,
+    }));
+    await enrichStatTexts(entries);
+    const view = { kind: 'favset', name, id: name, color: meta.color || '',
+                   parent: meta.parent || '', entries };
+    if (opts && opts.sameTab) enterVirtual(view);
+    else await openVirtualTab(view);
+  }
+  function renderVirtual(idx) {
+    idx = idx == null ? state.active : idx;
+    const v = cur(idx) && cur(idx).virtual;
+    if (!v) return;
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    const list = $('[data-role="filelist"]', paneEl);
+    // 面包屑：聚合标识
+    renderPathbar(idx, cur(idx).path);
+    const bar = $('[data-role="pathbar"]', paneEl);
+    bar.innerHTML = `<span class="crumb" style="color:var(--purple)">${esc(v.name)} · 聚合视图</span>`;
+    // 顶部横幅
+    let banner = $('[data-role="vbanner"]', paneEl);
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.setAttribute('data-role', 'vbanner');
+      banner.className = 'virtual-banner';
+      paneEl.insertBefore(banner, list);
+    }
+    banner.innerHTML = `<span>${virtualIcon(v)} 这是聚合结果，不是真实目录</span>` +
+      `<button class="vb-back">返回真实目录</button>`;
+    $('.vb-back', banner).onclick = leaveVirtual;
+    renderVirtualList(idx, v.entries || []);
+    $('[data-role="status"]', paneEl).textContent = `${(v.entries || []).length} 项（聚合）`;
+    updateNavButtons(idx);
+  }
+  function renderVirtualList(idx, entries) {
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    const list = $('[data-role="filelist"]', paneEl);
+    const p = cur(idx);
+    const sorted = sortEntries(idx, entries);
+    updateSortHeads(idx);
+    if (!sorted.length) {
+      list.innerHTML = `<div class="empty-state"><div class="big">${ico('search')}</div><div>搜索中或没有匹配项</div></div>`;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    sorted.forEach((e) => {
+      const row = document.createElement('div');
+      row.className = 'row' + (e.exists === false ? ' ghost' : '') + (p.selected.has(e.path) ? ' selected' : '');
+      row.dataset.path = e.path; row.dataset.idx = idx;
+      // 聚合条目同样可拖动；isdir 仅标记真实目录（虚拟链接 filemap:// 不是放置目标）
+      row.dataset.isdir = (e.isDir && !/^filemap:\/\//.test(e.path)) ? '1' : '';
+      row.draggable = true;
+      const icon = fileIcon(e);
+      row.innerHTML = `<span class="r-name">${icon}<span class="label">${esc(e.name)}</span></span>` +
+        `<span class="r-size">${esc(e.sizeText || '')}</span>` +
+        `<span class="r-time">${esc(e.mtimeText || '')}</span>`;
+      frag.appendChild(row);
+    });
+    list.innerHTML = ''; list.appendChild(frag);
+  }
+  function onJobResult(jobId, resultJson) {
+    // 统一过滤器结果回填
+    if (state.filterJobs && state.filterJobs[jobId] != null) {
+      const fi = state.filterJobs[jobId]; delete state.filterJobs[jobId];
+      let res; try { res = JSON.parse(resultJson); } catch (_) { return; }
+      const ftp = cur(fi);
+      if (ftp && ftp.filter) {
+        ftp.filterResults = (res && res.entries) || [];
+        if (fi === state.active) {
+          renderList(fi, ftp.filterResults);
+          updateStatusDetail(fi);
+          const st = $('[data-role="status"]', $(`.pane[data-side="${fi}"]`));
+          if (st) st.insertAdjacentHTML('beforeend', `<span class="ps-sub">· 筛选结果 ${ftp.filterResults.length} 项${ftp.filterRec ? '（含子目录）' : ''}</span>`);
+        }
+      }
+      return;
+    }
+    // 找到持有该 job 的 tab（可能是非活动栏），避免切标签后结果丢失
+    let owner = null, ownerIdx = -1;
+    state.panes.forEach((pane, i) => pane.tabs.forEach((t) => {
+      if (t.virtual && t.virtual.jobId === jobId) { owner = t; ownerIdx = i; }
+    }));
+    if (!owner) return;
+    let r; try { r = JSON.parse(resultJson); } catch (_) { return; }
+    if (r && r.entries) {
+      owner.entries = undefined;
+      owner.virtual.entries = r.entries;
+      owner.virtual.truncated = r.truncated;
+      if (ownerIdx === state.active && cur(ownerIdx) === owner) renderVirtual(ownerIdx);
+      if (r.truncated) toast('结果过多，已截断显示', 'warn');
+    }
+  }
+
+  async function navigate(idx, path, opts) {
+    const p = cur(idx);
+    const target = path;
+    closeMenus();   // 进入真实目录时收起标签/收藏选择器
+    // 校验在前：任何被拒绝的导航都不能破坏当前聚合视图/标题，否则界面会停在半切换状态
+    // （地址栏还写着「XX · 聚合视图」，列表却没刷新）。
+    // 聚合 tab 进入真实目录属于「同一 tab 继续浏览」，不受同目录标签数上限干扰。
+    if (!p.virtual && !(opts && opts.force) && norm(target) !== norm(p.path) &&
+        sameDirCount(state.panes[idx], target) >= MAX_SAME_DIR_TABS) {
+      toast('同一目录最多打开两个标签', 'warn'); return;
+    }
+    if (p.lock && p.lock !== 'none' && !(opts && opts.unlock)) {
+      const root = entryPath(p.history && p.history[0]) || p.path;
+      const nr = norm(root), nt = norm(target);
+      const inside = nt === nr || nt.startsWith(nr.endsWith('/') ? nr : nr + '/');
+      if (p.lock === 'fixed' && !inside) { toast('标签已锁定，禁止离开该目录', 'warn'); return; }
+      if (p.lock === 'child' && !inside) { toast('标签仅允许进入子目录', 'warn'); return; }
+    }
+    // 校验通过再离开聚合：内容切到真实目录，但保留聚合来源的标签/智能文件夹名与图标。
+    if (p.virtual) {
+      p.virtual = null;
+      if (!p.aggLabel) { p.name = ''; p.color = ''; }
+      renderAllTabBars(); savePane(idx);
+    }
+    if (!(opts && opts.noHistory)) pushHistory(p, target, null);
+    p.path = target;
+    p.selected.clear(); p.anchor = null;
+    if (!(opts && opts.keepFilter)) {
+      p.filter = '';
+      const paneEl = $(`.pane[data-side="${idx}"]`);
+      $('.filter-input', paneEl).value = '';
+    }
+    await refreshPane(idx);
+    // refreshPane 可能把 p.path 规范成 data.path；tab 标题取自 path，必须再渲染一次
+    renderTabBar(idx);
+    savePane(idx);
+    updateDisk();
+    syncWatch();
+    if (idx === state.active) refreshDirTreeForPath();
+  }
+  // 地址栏/浏览选择框始终在当前标签跳转：先退出原位编辑，再强制同 tab 导航
+  // （force 跳过「同目录最多两个标签」限制，避免被误判为需要新开标签）
+  async function navigateHere(idx, path) {
+    const bar = $('[data-role="pathbar"]', $(`.pane[data-side="${idx}"]`));
+    if (bar && bar.classList.contains('editing')) {
+      bar.classList.remove('editing');
+      renderPathbar(idx, cur(idx).path);
+    }
+    await navigate(idx, path, { force: true });
+  }
+
+  function tabPayload(t) {
+    const v = t.virtual ? {
+      kind: t.virtual.kind, name: t.virtual.name || '', id: t.virtual.id || '',
+      color: t.virtual.color || '', group: t.virtual.group || '', parent: t.virtual.parent || '',
+      scope: t.virtual.scope || '', query: t.virtual.query || '',
+      returnPath: t.virtual._returnPath || '',
+    } : null;
+    return { path: t.path,
+             history: t.history.map((e) => ({ p: entryPath(e), v: snapVirtual(entryVirtual(e)) })),
+             hpos: t.hpos,
+             name: t.name || '', color: t.color || '', lock: t.lock || 'none',
+             aggLabel: t.aggLabel || null,
+             filter: t.filter || '', filterRec: !!t.filterRec, virtual: v,
+             sort: normalizeSort(t.sort) };
+  }
+  function savePane(idx) {
+    const pane = state.panes[idx];
+    fire('setPaneState', String(idx), JSON.stringify({
+      tabs: pane.tabs.map(tabPayload), activeTab: pane.activeTab,
+    }));
+  }
+
+  function setActive(idx) {
+    state.active = idx;
+    $('#panes').dataset.active = String(idx);
+    $$('.pane').forEach((el, i) => el.classList.toggle('focused', i === idx));
+    fire('setActivePane', String(idx));
+    updateDisk();
+    syncWatch();
+    updateStatusDetail(idx);
+    refreshDirTreeForPath();
+  }
+
+  /* ---------- 多标签页 ---------- */
+  function tabTitle(t) {
+    if (t.name) return t.name;
+    return fileName(t.path) || '主页';
+  }
+  // 虚拟 tab 的图标跟随来源类型，不再统一用 sparkle
+  function virtualIcon(v) {
+    if (!v) return '';
+    const kind = String(v.kind || '');
+    const icon = {
+      tag: 'tag', smart: 'sparkle', favset: 'star',
+      links: 'link', linkgrp: 'folder', recent: 'clock',
+    }[kind] || 'sparkle';
+    return ico(icon);
+  }
+  function renderTabBar(idx) {
+    const bar = $('[data-role="tabbar"]', $(`.pane[data-side="${idx}"]`));
+    if (!bar) return;
+    bar.innerHTML = '';
+    const pane = state.panes[idx];
+    // 与 FileMap 一致：按可用宽度排，标签最多三行；超出时压宽而不是继续加行。
+    // 行尾固定一个“＋”按钮（点击新建标签），双击空白处新建保留为快捷方式。
+    const slots = Math.max(1, pane.tabs.length);
+    // 给 + 按钮预留 30px（含 gap），避免最后一行标签把它挤出可视区。
+    const avail = Math.max(120, (bar.clientWidth || 480) - 30);
+    let perRow = Math.max(1, Math.floor((avail + 6) / 123)); // 目标标签宽 120px
+    if (Math.ceil(slots / perRow) > 3) perRow = Math.ceil(slots / 3);
+    bar.style.setProperty('--tab-per-row', String(perRow));
+    // 直接把每行宽度写成具体 calc，避免 CSS 变量参与除法在 WebEngine 下被判定为无效值，
+    // 导致所有标签退回内容宽度、挤在同一行。
+    const tabBasis = `calc((100% - 30px - ${(perRow - 1) * 3}px) / ${perRow})`;
+    pane.tabs.forEach((t, i) => {
+      const el = document.createElement('div');
+      el.className = 'tab' + (i === pane.activeTab ? ' active' : '');
+      el.style.flexBasis = tabBasis;
+      el.dataset.tab = String(i);
+      if (t.color) {
+        // 颜色必须落在标签自身背景上，用户才能一眼看到变化；
+        // 只画 2px 下划线/小圆点太不明显，之前表现为「选了没变」。
+        el.style.setProperty('--tab-color', t.color);
+        const active = i === pane.activeTab;
+        el.style.background = hexRgba(t.color, active ? 0.28 : 0.14);
+      }
+      const lockIc = t.lock === 'fixed' ? ico('lock') : (t.lock === 'child' ? ico('download') : '');
+      const vIc = t.virtual ? virtualIcon(t.virtual) : (t.aggLabel ? virtualIcon(t.aggLabel) : '');
+      el.innerHTML =
+        (t.color ? `<span class="tab-dot" style="background:${esc(t.color)}"></span>` : '') +
+        (vIc ? `<span class="tab-virtual" title="聚合标签">${vIc}</span>` : '') +
+        (lockIc ? `<span class="tab-lock">${lockIc}</span>` : '') +
+        `<span class="tab-label">${esc(tabTitle(t))}</span>` +
+        `<span class="tab-x" title="关闭">${ico('close')}</span>`;
+      el.draggable = true;
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('.tab-x')) { e.stopPropagation(); closeTab(idx, i); return; }
+        if ($('.tab-rename-input', el) || e.detail > 1) return;
+        switchTab(idx, i);
+      });
+      // 双击标签直接原地改名，和 FileMap 一样不弹对话框
+      el.addEventListener('dblclick', (e) => {
+        if (e.target.closest('.tab-x')) return;
+        e.preventDefault(); inlineTabRename(idx, i);
+      });
+      el.addEventListener('contextmenu', (e) => { e.preventDefault(); showTabMenu(e.clientX, e.clientY, idx, i); });
+      el.addEventListener('dragstart', (e) => {
+        e.dataTransfer.setData('text/plain', JSON.stringify({ fromPane: idx, fromTab: i }));
+        e.dataTransfer.effectAllowed = 'move';
+      });
+      el.addEventListener('dragover', (e) => e.preventDefault());
+      el.addEventListener('drop', (e) => {
+        e.preventDefault();
+        let d; try { d = JSON.parse(e.dataTransfer.getData('text/plain')); } catch (_) { return; }
+        if (d && typeof d.fromTab === 'number') moveTab(d.fromPane, d.fromTab, idx, i);
+      });
+      bar.appendChild(el);
+    });
+    // 行尾“＋”新建按钮：与双击空白处等价，显式可见避免新用户找不到入口。
+    const addBtn = document.createElement('button');
+    addBtn.className = 'tab-add';
+    addBtn.type = 'button';
+    addBtn.dataset.addTab = String(idx);
+    addBtn.title = '新建标签（Ctrl+T）';
+    addBtn.innerHTML = ico('plus', 'sm');
+    addBtn.addEventListener('click', (e) => { e.stopPropagation(); newTabAt(idx); });
+    bar.appendChild(addBtn);
+    // 双击空白处新建标签；标签自身的 dblclick 留给原地重命名，故在此排除。
+    if (!bar.dataset.newBound) {
+      bar.dataset.newBound = '1';
+      bar.title = '双击空白处新建标签（Ctrl+T）';
+      bar.addEventListener('dblclick', (e) => {
+        if (e.target.closest('.tab') || e.target.closest('.tab-add')) return;
+        e.preventDefault();
+        newTabAt(idx);
+      });
+    }
+  }
+  function renderAllTabBars() { renderTabBar(0); renderTabBar(1); }
+
+  // 标签原地重命名：双击标签或右键菜单都走这里，不弹对话框
+  function inlineTabRename(idx, i) {
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    const tabEl = $(`.tab[data-tab="${i}"]`, paneEl);
+    if (!tabEl) return;
+    const label = $('.tab-label', tabEl);
+    if (!label || $('.tab-rename-input', tabEl)) return;
+    const t = state.panes[idx].tabs[i];
+    const input = document.createElement('input');
+    input.className = 'tab-rename-input';
+    input.value = t.name || tabTitle(t);
+    label.replaceWith(input);
+    input.focus(); input.select();
+    let done = false;
+    const finish = (commit) => {
+      if (done) return; done = true;
+      if (commit) t.name = input.value.trim();
+      renderTabBar(idx); savePane(idx);
+    };
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('blur', () => finish(true));
+  }
+
+  async function switchTab(idx, i) {
+    const pane = state.panes[idx];
+    if (i < 0 || i >= pane.tabs.length) return;
+    pane.activeTab = i;
+    // setActive 内会 syncWatch：后端轮询只跟着两栏「当前可见」目录走。
+    setActive(idx);
+    renderAllTabBars();
+    const t = pane.tabs[i];
+    if (t && t.virtual) {
+      // 隐藏期间的数据中心/目录变化只打了标记，切回来才真正重建聚合条目。
+      if (t.virtualStale) {
+        await hydrateViewEntries(t.virtual, t);
+        t.virtualStale = false;
+      }
+      t.dirStale = false;
+      renderVirtual(idx);
+    } else {
+      await refreshPane(idx);
+      t.dirStale = false;
+    }
+    savePane(idx);
+  }
+  const MAX_SAME_DIR_TABS = 2;
+  function sameDirCount(pane, path) {
+    const key = norm(path);
+    return pane.tabs.reduce((n, t) => n + (!t.virtual && norm(t.path) === key ? 1 : 0), 0);
+  }
+  // 历史配置里可能已经攒了一堆重复目录，启动时裁到 2 个并尽量保留活动标签。
+  function enforceTabLimit(idx) {
+    const pane = state.panes[idx]; if (!pane) return false;
+    const activeTab = pane.tabs[pane.activeTab];
+    const kept = [], counts = {};
+    pane.tabs.forEach((t) => {
+      if (t.virtual) { kept.push(t); return; }
+      const key = norm(t.path);
+      counts[key] = counts[key] || 0;
+      if (counts[key] < MAX_SAME_DIR_TABS) { kept.push(t); counts[key]++; }
+    });
+    let changed = kept.length !== pane.tabs.length;
+    if (activeTab && !kept.includes(activeTab) && !activeTab.virtual) {
+      const matches = [];
+      kept.forEach((t, i) => { if (!t.virtual && norm(t.path) === norm(activeTab.path)) matches.push(i); });
+      if (matches.length) { kept[matches[matches.length - 1]] = activeTab; changed = true; }
+    }
+    if (!changed) return false;
+    pane.tabs = kept;
+    pane.activeTab = Math.max(0, kept.indexOf(activeTab));
+    savePane(idx);
+    return true;
+  }
+  async function newTabAt(idx, path, opts) {
+    const pane = state.panes[idx];
+    const target = path || cur(idx).path || boot.home;
+    // 同一目录普通 tab 最多两个；第三个请求改为切到已有标签。
+    // 虚拟视图不算目录标签，所以 openVirtualTab 显式跳过限制。
+    if (!(opts && opts.skipLimit) && sameDirCount(pane, target) >= MAX_SAME_DIR_TABS) {
+      let existing = -1;
+      pane.tabs.forEach((t, i) => { if (!t.virtual && norm(t.path) === norm(target)) existing = i; });
+      if (existing >= 0) {
+        pane.activeTab = existing;
+        renderAllTabBars();
+        if (idx === state.active) await refreshPane(idx);
+        syncWatch();
+        savePane(idx);
+        toast('同一目录最多打开两个标签，已切换到已有标签', 'warn');
+        return existing;
+      }
+    }
+    pane.tabs.splice(pane.activeTab + 1, 0, newTab(target));
+    pane.activeTab += 1;
+    renderAllTabBars();
+    await refreshPane(idx);
+    syncWatch();
+    savePane(idx);
+    return pane.activeTab;
+  }
+  async function closeTab(idx, i) {
+    const pane = state.panes[idx];
+    const t = pane.tabs[i];
+    if (t && t.lock === 'fixed') {
+      toast('该标签已锁定目录，无法关闭', 'warn'); return;
+    }
+    if (pane.tabs.length <= 1) { toast('至少保留一个标签', 'warn'); return; }
+    pane.tabs.splice(i, 1);
+    if (pane.activeTab >= pane.tabs.length) pane.activeTab = pane.tabs.length - 1;
+    else if (i < pane.activeTab) pane.activeTab--;
+    renderAllTabBars();
+    if (idx === state.active) {
+      const t = cur(idx);
+      if (t && t.virtual) {
+        if (t.virtualStale) {
+          await hydrateViewEntries(t.virtual, t);
+          t.virtualStale = false;
+        }
+        renderVirtual(idx);
+      } else await refreshPane(idx);
+    }
+    syncWatch();
+    savePane(idx);
+  }
+  async function moveTab(fromPane, fromIdx, toPane, toIdx) {
+    if (fromPane === toPane) {
+      const pane = state.panes[fromPane];
+      const [t] = pane.tabs.splice(fromIdx, 1);
+      pane.tabs.splice(toIdx, 0, t);
+      if (pane.activeTab === fromIdx) pane.activeTab = toIdx;
+      savePane(fromPane);
+    } else {
+      // 拖到另一栏
+      const src = state.panes[fromPane], dst = state.panes[toPane];
+      const [t] = src.tabs.splice(fromIdx, 1);
+      dst.tabs.splice(Math.min(toIdx, dst.tabs.length), 0, t);
+      if (src.activeTab >= src.tabs.length) src.activeTab = src.tabs.length - 1;
+      dst.activeTab = Math.min(toIdx, dst.tabs.length - 1);
+      enforceTabLimit(toPane);
+      savePane(fromPane); savePane(toPane);
+    }
+    renderAllTabBars();
+    await refreshVisibleAfterTabChange(fromPane);
+    await refreshVisibleAfterTabChange(toPane);
+    syncWatch();
+  }
+  let _tabMenuPos = { x: 200, y: 100 };
+  function showTabMenu(x, y, idx, i) {
+    _tabMenuPos = { x, y };
+    const pane = state.panes[idx], t = pane.tabs[i];
+    const menu = $('#contextMenu');
+    menu.innerHTML = ''; menu.classList.remove('tag-menu', 'swatch-menu');
+    const items = [
+      { ico: 'edit', label: '重命名标签', act: 'rename' },
+      { ico: 'tag', label: '标签颜色', act: 'color' },
+      { sep: true },
+      { ico: (t.lock === 'none' ? 'unlock' : 'lock'), label: (t.lock === 'none' ? '锁：仅子目录' : (t.lock === 'child' ? '锁：禁止离开' : '解锁')), act: 'lock' },
+      { sep: true },
+      { ico: 'plus', label: '新标签页', act: 'new' },
+      { ico: 'close', label: '关闭', act: 'close' },
+    ];
+    items.forEach((it) => {
+      if (it.sep) { const s = document.createElement('div'); s.className = 'msep'; menu.appendChild(s); return; }
+      const el = document.createElement('div'); el.className = 'mi';
+      el.innerHTML = menuLabelHtml(it);
+      el.addEventListener('click', (ev) => {
+        // 菜单项点击后会同步重建菜单；不阻止冒泡的话 document 的「点空白关闭」
+        // 会把刚弹出的色板关掉，表现为「标签颜色无法修改」。
+        ev.stopPropagation();
+        menu.style.display = 'none'; tabAction(it.act, idx, i);
+      });
+      menu.appendChild(el);
+    });
+    placeMenu(menu, x, y, 180);
+  }
+  function tabAction(act, idx, i) {
+    const pane = state.panes[idx], t = pane.tabs[i];
+    switch (act) {
+      case 'rename': inlineTabRename(idx, i); break;
+      case 'color': showTabColorSwatches(idx, i); break;
+      case 'lock':
+        t.lock = t.lock === 'none' ? 'child' : (t.lock === 'child' ? 'fixed' : 'none');
+        renderAllTabBars(); savePane(idx);
+        toast('导航锁：' + ({ none: '不锁', child: '仅子目录', fixed: '禁止离开' }[t.lock]));
+        break;
+      case 'new': newTabAt(idx); break;
+      case 'close': closeTab(idx, i); break;
+    }
+  }
+
+  // Tab 颜色：右键后直接点色块修改，无需弹输入框
+  function showTabColorSwatches(idx, i) {
+    const menu = $('#contextMenu');
+    const colors = ['#6b7280', '#34C759', '#FF9F0A', '#FF453A', '#5E5CE6', '#FF375F', '#8E93A3', '#30D158', ''];
+    menu.innerHTML = ''; menu.classList.remove('tag-menu'); menu.classList.add('swatch-menu');
+    // 用户要求：色板只显示色块，不要多余文字
+    const row = document.createElement('div'); row.className = 'swatch-row';
+    colors.forEach((c) => {
+      const b = document.createElement('button');
+      b.className = 'swatch' + (c === '' ? ' swatch-none' : '');
+      if (c) b.style.background = c; else b.textContent = '✕';
+      b.title = c || '无颜色';
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        menu.style.display = 'none';
+        state.panes[idx].tabs[i].color = c;
+        renderAllTabBars(); savePane(idx);
+        toast(c ? '已改标签颜色' : '已清除标签颜色');
+      };
+      row.appendChild(b);
+    });
+    menu.appendChild(row);
+    menu.style.left = Math.min(_tabMenuPos.x, window.innerWidth - 250) + 'px';
+    menu.style.top = Math.min(_tabMenuPos.y, window.innerHeight - 90) + 'px';
+    menu.style.display = 'block';
+  }
+
+  /* ---------- 选择 ---------- */
+  function selectOnly(idx, path) {
+    const p = cur(idx);
+    p.selected.clear(); p.selected.add(path); p.anchor = path;
+    syncSelection(idx);
+  }
+  function selectRange(idx, path) {
+    const p = cur(idx);
+    // 用完整数据而非已渲染的 DOM 行，窗口化后跨页范围选择仍然正确
+    const paths = listEntries(idx).map(e => e.path);
+    const a = p.anchor ? paths.indexOf(p.anchor) : -1;
+    const b = paths.indexOf(path);
+    p.selected.clear();
+    if (a < 0 || b < 0) { p.selected.add(path); }
+    else {
+      const [s, e] = a < b ? [a, b] : [b, a];
+      for (let i = s; i <= e; i++) p.selected.add(paths[i]);
+    }
+    syncSelection(idx);
+  }
+  function toggleSelect(idx, path) {
+    const p = cur(idx);
+    if (p.selected.has(path)) p.selected.delete(path);
+    else { p.selected.add(path); p.anchor = path; }
+    syncSelection(idx);
+  }
+  // 人类可读体积
+  // 每栏状态条独立展示项数/文件夹/文件/选中体积；底部单行只留临时状态与路径。
+  function updateStatusDetail(idx) {
+    const p = cur(idx);
+    const sel = Array.from(p.selected);
+    const entries = p.entries || [];
+    const byPath = {};
+    entries.forEach(e => { byPath[e.path.toLowerCase()] = e; });
+    let selSize = 0, dirs = 0, files = 0;
+    entries.forEach(e => {
+      if (e.isDir) dirs++; else files++;
+    });
+    sel.forEach(sp => {
+      const e = byPath[sp.toLowerCase()];
+      if (e && !e.isDir) selSize += Number(e.size) || 0;
+    });
+    const nAll = entries.length, nSel = sel.length;
+    const paneStatus = $(`.pane[data-side="${idx}"] [data-role="status"]`);
+    if (paneStatus) {
+      const left = `<span class="ps-count"><b>${nAll}</b> 项</span>` +
+                   `<span class="ps-sep"></span>` +
+                   `<span class="ps-sub">文件夹 <b>${dirs}</b></span>` +
+                   `<span class="ps-sub">文件 <b>${files}</b></span>`;
+      const right = nSel
+        ? `<span class="ps-sel">选中 <b>${nSel}</b> 项 · <b>${humanSize(selSize)}</b></span>`
+        : '';
+      paneStatus.innerHTML = `<span class="ps-left">${left}</span>` +
+                             (right ? `<span class="ps-right">${right}</span>` : '');
+    }
+    if (idx === state.active) {
+      const pathBadge = $('#pathBadge');
+      if (pathBadge) { pathBadge.textContent = p.path || ''; pathBadge.title = p.path || ''; }
+    }
+  }
+  function syncSelection(idx) {
+    const p = cur(idx);
+    $$('.row', $('[data-role="filelist"]', $(`.pane[data-side="${idx}"]`))).forEach((row) => {
+      row.classList.toggle('selected', p.selected.has(row.dataset.path));
+    });
+    updateStatusDetail(idx);
+  }
+  function selectedPaths(idx) {
+    return Array.from(cur(idx == null ? state.active : idx).selected);
+  }
+
+  /* ---------- 文件操作 ---------- */
+  function needSelection() {
+    const paths = selectedPaths();
+    if (!paths.length) { toast('请先选择文件', 'warn'); return null; }
+    return paths;
+  }
+
+  async function doPaste() {
+    if (denyVirtualWrite('粘贴')) return;
+    if (!state.clip) { toast('剪贴板为空', 'warn'); return; }
+    const dst = cur(state.active).path;
+    state.busy = true;
+    setStatus('正在' + (state.clip.mode === 'cut' ? '移动' : '复制') + '…');
+    await call('copyMove', JSON.stringify(state.clip.paths), dst, state.clip.mode);
+    if (state.clip.mode === 'cut') state.clip = null;
+  }
+
+  async function doRename(path) {
+    const target = path || selectedPaths()[0];
+    if (!target) { toast('请先选择一项', 'warn'); return; }
+    const vLink = virtualLinkAt(state.active, target);
+    if (vLink) { promptLink(vLink); return; }
+    if (!virtualEntryEditable(state.active, target)) { toast('该项不能重命名', 'warn'); return; }
+    openDialog({
+      title: '重命名',
+      desc: '输入新名称：',
+      value: fileName(target),
+      onOk: async (val) => {
+        const r = await call('renamePath', target, val);
+        if (r && r.ok) {
+          toast('已重命名');
+          if (vcur(state.active)) await refreshVirtualView(state.active);
+        } else toast((r && r.error) || '重命名失败', 'error');
+      },
+    });
+  }
+
+  // 慢双击触发的行内改名（F2 仍保留对话框，与 FileMap 一致）
+  function inlineRowRename(idx, path, row) {
+    const vLink = virtualLinkAt(idx, path);
+    if (vLink) { promptLink(vLink); return; }
+    if (!virtualEntryEditable(idx, path)) { toast('该项不能重命名', 'warn'); return; }
+    const label = $('.r-name .label', row);
+    if (!label || $('.row-rename-input', row)) return;
+    const input = document.createElement('input');
+    input.className = 'row-rename-input';
+    input.value = fileName(path);
+    label.replaceWith(input);
+    input.focus();
+    const dot = input.value.lastIndexOf('.');
+    input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
+    let done = false;
+    // 聚合视图改名后需重建条目，否则聚合列表仍显示旧路径（幽灵行）
+    const afterRename = () => (vcur(idx) ? refreshVirtualView(idx) : refreshPane(idx, true));
+    const finish = async (commit) => {
+      if (done) return; done = true;
+      const v = (input.value || '').trim();
+      if (commit && v && v !== fileName(path)) {
+        const r = await call('renamePath', path, v);
+        if (r && r.ok) { toast('已重命名'); await afterRename(); return; }
+        toast((r && r.error) || '重命名失败', 'error');
+      }
+      await afterRename();
+    };
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('dblclick', (e) => e.stopPropagation());
+    input.addEventListener('blur', () => finish(true));
+  }
+
+  async function doMkdir() {
+    if (denyVirtualWrite('新建文件夹')) return;
+    const parent = cur(state.active).path;
+    openDialog({
+      title: '新建文件夹', desc: '文件夹名称：', value: '新建文件夹',
+      onOk: async (val) => {
+        const r = await call('mkdir', parent, val);
+        if (r && r.ok) toast('已创建'); else toast((r && r.error) || '创建失败', 'error');
+      },
+    });
+  }
+
+  function doTrash(purge) {
+    const paths = needSelection(); if (!paths) return;
+    if (purge) {
+      openDialog({
+        title: '永久删除', danger: true, okText: '永久删除',
+        desc: `确定永久删除 ${paths.length} 项？此操作不可恢复。`,
+        onOk: async () => {
+          const r = await call('purgePaths', JSON.stringify(paths));
+          toast(r && r.ok ? '已永久删除' : ((r && r.error) || '删除失败'), r && r.ok ? '' : 'error');
+          cur(state.active).selected.clear();
+        },
+      });
+    } else {
+      call('trashPaths', JSON.stringify(paths)).then((r) => {
+        toast(r && r.ok ? '已移入回收站' : ((r && r.error) || '删除失败'), r && r.ok ? '' : 'error');
+        cur(state.active).selected.clear();
+      });
+    }
+  }
+
+  function doZip() {
+    if (denyVirtualWrite('压缩')) return;
+    const paths = needSelection(); if (!paths) return;
+    const parent = cur(state.active).path;
+    openDialog({
+      title: '压缩为 ZIP', desc: '压缩包文件名：', value: '归档.zip',
+      onOk: async (val) => {
+        const name = /\.zip$/i.test(val) ? val : val + '.zip';
+        await call('zipPaths', JSON.stringify(paths), parent.replace(/\\$/, '') + '\\' + name);
+      },
+    });
+  }
+
+  function doUnzip() {
+    if (denyVirtualWrite('解压缩')) return;
+    const paths = needSelection(); if (!paths) return;
+    const zipPath = paths[0];
+    const dst = cur(state.active).path;
+    call('unzipTo', zipPath, dst);
+  }
+
+  async function doMd5() {
+    const paths = needSelection(); if (!paths) return;
+    const r = await call('md5File', paths[0]);
+    if (r && r.ok) {
+      openDialog({ title: 'MD5 校验', desc: fileName(paths[0]), value: r.md5, readonly: true, okText: '关闭' });
+    } else toast('无法计算 MD5', 'error');
+  }
+
+  /* ---------- 进度 ---------- */
+  const jobs = new Map();
+  function onJobProgress(jobId, done, total, current) {
+    let card = jobs.get(jobId);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'progress-card';
+      card.innerHTML = `<div class="progress-top"><span class="pt">处理中</span><span class="pc">0%</span></div>` +
+        `<div class="progress-track"><div class="progress-fill" style="width:0%"></div></div>` +
+        `<div class="progress-name" style="font-size:11px;color:var(--text-3);margin-top:6px"></div>`;
+      $('#progressHost').appendChild(card);
+      jobs.set(jobId, card);
+    }
+    const pct = total ? Math.round(done * 100 / total) : 0;
+    $('.pc', card).textContent = pct + '%';
+    $('.progress-fill', card).style.width = pct + '%';
+    $('.progress-name', card).textContent = current || '';
+  }
+  function onJobFinished(jobId, ok, message) {
+    const card = jobs.get(jobId);
+    if (card) { card.remove(); jobs.delete(jobId); }
+    if (message) toast(message, ok ? '' : 'warn');
+    if (ok) setStatus(message || '完成');
+    state.busy = false;
+  }
+
+  /* ---------- 对话框 ---------- */
+  function openDialog(opts) {
+    const host = $('#modalHost');
+    host.innerHTML = '';
+    const scrim = document.createElement('div'); scrim.className = 'scrim';
+    const dlg = document.createElement('div'); dlg.className = 'dialog' + (opts.large ? ' dialog-large' : '');
+    // multiline：命令输出等长文本用 textarea 多行展示（原来单行 input 会被挤成一行 + 乱码）
+    const field = opts.multiline
+      ? `<textarea class="dlg-text" rows="${opts.rows || 12}" ${opts.readonly ? 'readonly' : ''}>${esc(opts.value || '')}</textarea>`
+      : `<input type="text" ${opts.readonly ? 'readonly' : ''} value="${esc(opts.value || '')}">`;
+    // select：统一「新建收藏/新建标签」这类需要先选类型或父级的场景。
+    // 支持单个对象（旧调用）或数组（多个下拉），顺序与 options 一致。
+    const selectDefs = opts.select
+      ? (Array.isArray(opts.select) ? opts.select : [opts.select]) : [];
+    const selectHtml = selectDefs.map((s) =>
+      `<div class="dialog-field"><label>${esc(s.label || '类型')}</label>` +
+      `<select class="dlg-select">${(s.options || []).map(o =>
+        `<option value="${esc(o.v)}"${o.v === s.value ? ' selected' : ''}>${esc(o.t)}</option>`).join('')}</select></div>`
+    ).join('');
+    dlg.innerHTML = `<h3>${esc(opts.title || '')}</h3><p>${esc(opts.desc || '')}</p>` +
+      selectHtml + field +
+      `<div class="dialog-actions">` +
+      `<button class="dbtn ghost">取消</button>` +
+      `<button class="dbtn ${opts.danger ? 'danger' : 'primary'}">${esc(opts.okText || '确定')}</button></div>`;
+    host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
+    const input = $('input, textarea', dlg);
+    if (input && !opts.readonly) { input.focus(); input.select(); }
+    const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+    $('.dbtn.ghost', dlg).addEventListener('click', close);
+    scrim.addEventListener('click', close);
+    const ok = () => {
+      const v = input ? input.value : '';
+      const sels = $$('.dlg-select', dlg);
+      // 兼容：单个 select 仍回传字符串；多个 select 回传值数组
+      const selVals = sels.map(s => s.value);
+      const selArg = selectDefs.length <= 1 ? selVals[0] : selVals;
+      close();
+      if (opts.onOk) opts.onOk(v, selArg);
+    };
+    $('.dbtn.primary, .dbtn.danger', dlg).addEventListener('click', ok);
+    if (input) input.addEventListener('keydown', (e) => {
+      // 多行文本域保留换行，Ctrl+Enter 提交；单行 input 仍用回车提交
+      if (e.key === 'Enter' && (!opts.multiline || e.ctrlKey || e.metaKey)) { e.preventDefault(); ok(); }
+      if (e.key === 'Escape') close();
+    });
+  }
+
+  /* ---------- 新建文件二级菜单（配置 + 系统 ShellNew） ---------- */
+  async function showNewFileSubMenu(anchorEl) {
+    const sub = $('#subMenu'); if (!sub) return;
+    const types = await call('newFileTypes') || [];
+    sub.innerHTML = '';
+    if (!types.length) {
+      const el = document.createElement('div'); el.className = 'mi disabled';
+      el.textContent = '无可新建类型'; sub.appendChild(el);
+    }
+    types.forEach((t) => {
+      const el = document.createElement('div');
+      el.className = 'mi';
+      const ext = String(t.ext || '');
+      el.innerHTML = `<span class="nf-ext">${esc(ext.toUpperCase() || '·')}</span>` +
+        `<span>${esc(t.label || ext)}</span>`;
+      el.addEventListener('mouseenter', () => {
+        $$('.mi', sub).forEach(m => m.classList.remove('active-hover'));
+        el.classList.add('active-hover');
+      });
+      el.addEventListener('click', async () => {
+        sub.style.display = 'none';
+        if (denyVirtualWrite('新建文件')) return;
+        const parent = cur(state.active).path;
+        const spec = JSON.stringify({ label: t.label, ext: t.ext, template: t.template || '' });
+        const r = await call('newFile', parent, t.ext, spec);
+        if (r && r.ok) {
+          toast('已新建：' + fileName(r.path));
+          await refreshPane(state.active);
+          // 建完即选中并进入重命名，沿用资源管理器习惯
+          if (r.path && cur(state.active).selected) {
+            selectOnly(state.active, r.path);
+            const row = ensureListPath(state.active, r.path);
+            if (row) inlineRowRename(state.active, r.path, row);
+          }
+        } else toast((r && r.error) || '新建失败', 'error');
+      });
+      sub.appendChild(el);
+    });
+    const ar = anchorEl.getBoundingClientRect();
+    sub.style.minWidth = '190px';
+    placeMenu(sub, ar.right + 2, ar.top - 4, 190);
+  }
+
+  /* ---------- 通用目标选择器：点击打开 / 显式关闭（收藏、标签共用） ----------
+     旧版二级菜单仅靠 hover 展开，移到面板途中或点到别处都无法可靠关闭；
+     这里改为点击切换 + 标题栏关闭按钮 + Esc / 点击外部关闭。 */
+  let _pickerOpen = false, _pickerAnchor = null, _suppressDocClick = false;
+  function resetSubMenu() {
+    const sub = $('#subMenu'); if (!sub) return null;
+    sub.className = 'context-menu submenu';
+    sub.innerHTML = '';
+    return sub;
+  }
+  function hideSubMenu() {
+    const s = $('#subMenu'); if (s) s.style.display = 'none';
+    _pickerOpen = false;
+    if (_pickerAnchor) { _pickerAnchor.classList.remove('picker-on'); _pickerAnchor = null; }
+  }
+  function closePicker() { hideSubMenu(); }
+  function togglePicker(anchorEl, build) {
+    const sub = $('#subMenu'); if (!sub) return;
+    if (_pickerOpen && _pickerAnchor === anchorEl) { closePicker(); return; }
+    hideSubMenu(); resetSubMenu();
+    sub.classList.add('picker-menu');
+    _pickerOpen = true; _pickerAnchor = anchorEl;
+    anchorEl.classList.add('picker-on');
+    build(sub);
+    const ar = anchorEl.getBoundingClientRect();
+    sub.style.display = 'block'; sub.style.left = '0px'; sub.style.top = '0px';
+    const w = sub.offsetWidth || 286, h = sub.offsetHeight;
+    let left = ar.right + 2;
+    if (left + w > vpW() - 8) left = ar.left - w - 2;
+    sub.style.left = Math.max(6, Math.min(left, vpW() - w - 8)) + 'px';
+    sub.style.top = Math.max(6, Math.min(ar.top - 4, vpH() - h - 8)) + 'px';
+    // 本次点击冒泡到 document 时不要立刻关掉刚打开的选择器
+    _suppressDocClick = true;
+    setTimeout(() => { _suppressDocClick = false; }, 0);
+  }
+  function pickerHead(sub, title, subtitle) {
+    const head = document.createElement('div');
+    head.className = 'picker-head';
+    head.innerHTML = `<span class="picker-title">${esc(title)}</span>` +
+      (subtitle ? `<span class="picker-sub">${esc(subtitle)}</span>` : '') +
+      `<button class="picker-x" title="关闭 (Esc)">${ico('close', 'sm')}</button>`;
+    $('.picker-x', head).addEventListener('click', (e) => { e.stopPropagation(); closePicker(); });
+    sub.appendChild(head);
+  }
+  function pickerSearch(sub, list, placeholder) {
+    const wrap = document.createElement('div'); wrap.className = 'picker-search';
+    wrap.innerHTML = ico('search', 'sm') + `<input type="text" placeholder="${esc(placeholder)}" />`;
+    sub.appendChild(wrap);
+    const input = $('input', wrap);
+    input.addEventListener('input', () => {
+      const q = input.value.trim().toLowerCase();
+      $$('.picker-row', list).forEach((r) => {
+        r.style.display = !q || (r.dataset.filter || '').toLowerCase().includes(q) ? '' : 'none';
+      });
+    });
+    input.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') closePicker(); });
+    setTimeout(() => input.focus(), 0);
+  }
+  function pickerGroup(list, text) {
+    const h = document.createElement('div'); h.className = 'picker-group'; h.textContent = text; list.appendChild(h);
+  }
+  function pickerRow(list, opt) {
+    const el = document.createElement('div');
+    el.className = 'picker-row' + (opt.on ? ' on' : '') + (opt.cls ? ' ' + opt.cls : '');
+    el.dataset.filter = opt.filter || opt.label;
+    el.title = opt.title || opt.label;
+    el.innerHTML = (opt.dot ? `<span class="tag-dot" style="background:${esc(opt.dot)}"></span>`
+      : (opt.icon ? ico(opt.icon, 'sm') : '')) +
+      `<span class="mi-label">${esc(opt.label)}</span>` +
+      (opt.on ? '<span class="mk">✓</span>' : '');
+    el.addEventListener('click', (e) => { e.stopPropagation(); if (opt.onClick) opt.onClick(el); });
+    list.appendChild(el);
+    return el;
+  }
+  function pickerFoot(sub, text, action) {
+    const foot = document.createElement('div'); foot.className = 'picker-foot';
+    foot.innerHTML = `<span>${esc(text)}</span>`;
+    if (action) {
+      const btn = document.createElement('button');
+      btn.className = 'picker-done'; btn.textContent = action.label;
+      btn.addEventListener('click', (e) => { e.stopPropagation(); action.onClick(); });
+      foot.appendChild(btn);
+    }
+    sub.appendChild(foot);
+  }
+  // 父级下拉：新建收藏 / 新建标签共用，第一项为「根级」
+  function setParentOptions() {
+    const opts = [{ v: '', t: '（根级，不放在任何收藏集下）' }];
+    Object.keys(state.data.favSets || {}).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+      .forEach((name) => {
+        const depth = Math.max(0, String(name).split('/').length - 1);
+        opts.push({ v: name, t: (depth ? '　'.repeat(depth) + '└ ' : '') + name });
+      });
+    return opts;
+  }
+  function tagParentOptions() {
+    const opts = [{ v: '', t: '（根级，不放在任何标签下）' }];
+    (state.data.tags || []).slice().sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+      .forEach((t) => {
+        const depth = Math.max(0, String(t.name).split('/').length - 1);
+        opts.push({ v: t.name, t: (depth ? '　'.repeat(depth) + '└ ' : '') + t.name });
+      });
+    return opts;
+  }
+  // 收藏目标选择器：直接收藏为入口，或加入任意收藏集/新建收藏集。
+  function showFavTargetMenu(anchorEl, paths) {
+    const targets = (paths || []).filter(Boolean);
+    if (!targets.length) { toast('请先选择目标', 'warn'); return; }
+    togglePicker(anchorEl, (sub) => {
+      pickerHead(sub, '添加到收藏', `${targets.length} 项`);
+      const list = document.createElement('div'); list.className = 'picker-list'; sub.appendChild(list);
+      pickerSearch(sub, list, '搜索收藏夹 / 收藏集…');
+      const done = async (r, msg) => {
+        if (r && r.ok) {
+          closePicker(); // 先立即收起，再刷新数据（点击反馈更利落）
+          applyData(await call('storeSnapshot'));
+          renderSidebarTrees(); toast(msg);
+        } else toast((r && r.error) || '加入收藏失败', 'error');
+      };
+      pickerGroup(list, '收藏夹');
+      (state.data.favorites || []).forEach((f) => {
+        pickerRow(list, { icon: 'star', label: f.name, title: '加入收藏夹：' + f.name,
+          onClick: async () => {
+            const results = await Promise.all(targets.map(p => call('addFavorite', f.name, p)));
+            const ok = results.filter((x) => x && x.ok).length;
+            await done(ok ? { ok: true } : results.find((x) => x && !x.ok),
+              ok ? `已加入收藏夹「${f.name}」 ${ok} 项` : '');
+          } });
+      });
+      // 新建入口统一收敛为一个「新建收藏…」，与新建标签一致：可选类型 + 所属收藏集
+      pickerRow(list, { icon: 'plus', label: '新建收藏…', cls: 'create',
+        title: '新建收藏夹或收藏集，并选所属收藏集',
+        onClick: () => { closePicker(); openDialog({
+          title: '新建收藏', desc: '选择类型与所属收藏集，填写名称后即把所选项目加入：',
+          value: targets.length === 1 ? fileName(targets[0]) : '',
+          select: [
+            { label: '类型', value: 'set', options: [
+              { v: 'set', t: '收藏集' }, { v: 'fav', t: '收藏夹' }] },
+            { label: '所属收藏集', value: '', options: setParentOptions() },
+          ],
+          onOk: async (name, vals) => {
+            const nm = String(name || '').trim(); if (!nm) return;
+            const [kind = 'set', parent = ''] = Array.isArray(vals) ? vals : [vals, ''];
+            // 收藏集用 / 表示层级；名称本身已含 / 时不重复加父级
+            const full = parent && !nm.includes('/') ? parent + '/' + nm : nm;
+            if (kind === 'fav') {
+              const results = await Promise.all(targets.map(p => call('addFavorite', nm, p)));
+              const ok = results.filter(x => x && x.ok).length;
+              applyData(await call('storeSnapshot')); renderSidebarTrees();
+              toast(ok ? `已加入收藏夹「${nm}」 ${ok} 项` : ((results[0] && results[0].error) || '加入失败'), ok ? '' : 'error');
+            } else {
+              await Promise.all(targets.map(p => call('addToSet', full, p)));
+              applyData(await call('storeSnapshot')); renderSidebarTrees();
+              toast(`已加入收藏集「${full}」`);
+            }
+          } }); } });
+      pickerGroup(list, '收藏集');
+      const setNames = Object.keys(state.data.favSets || {}).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+      setNames.forEach((name) => {
+        const depth = Math.max(0, String(name).split('/').length - 1);
+        const shown = depth ? String(name).split('/').pop() : name;
+        pickerRow(list, { icon: 'folder', label: shown, title: '加入收藏集：' + name, cls: depth ? 'child' : 'root',
+          onClick: async () => {
+            const results = await Promise.all(targets.map(p => call('addToSet', name, p)));
+            await done(results.find((x) => x && x.ok) || results[0], `已加入收藏集「${name}」 ${targets.length} 项`);
+          } });
+      });
+      pickerFoot(sub, '点击目标即加入，Esc 关闭');
+    });
+  }
+
+  /* ---------- 右键菜单 ---------- */
+  function showContextMenu(x, y, idx, path) {
+    const menu = $('#contextMenu');
+    hideSubMenu();
+    menu.innerHTML = '';
+    // 目录可用 OneDrive 式颜色标记；判断目标是否为目录（含聚合视图条目）
+    const targetIsDir = !!path && (() => {
+      const e = (cur(idx).entries || []).find(x => norm(x.path) === norm(path)) ||
+                ((vcur(idx) && vcur(idx).entries) || []).find(x => norm(x.path) === norm(path));
+      return !!(e && e.isDir);
+    })();
+    // 虚拟链接条目：用链接专属菜单（改名/改组/打开/删除），而不是真实文件的复制/压缩菜单
+    const vLink = path ? virtualLinkAt(idx, path) : null;
+    const items = vLink ? [
+      { ico: 'globe', label: '打开链接', act: 'linkopen', key: 'Enter' },
+      { ico: 'edit', label: '编辑（改名 / 网址 / 分组）…', act: 'linkedit', key: 'F2' },
+      { ico: 'folder', label: '移动到链接组…', act: 'linkmove' },
+      { sep: true },
+      { ico: 'copy', label: '复制网址', act: 'linkcopyurl' },
+      { sep: true },
+      { ico: 'trash', label: '删除链接', act: 'linkdel', key: 'Del', danger: true },
+    ] : path ? [
+      { ico: 'explorer', label: '打开', act: 'open', key: 'Enter' },
+      { ico: 'search', label: '查看（快速预览）', act: 'view', key: 'F3' },
+      { ico: 'copy', label: '复制完整路径', act: 'copypath', key: 'Ctrl+Alt+I' },
+      { sep: true },
+      { ico: 'copy', label: '复制', act: 'copy', key: 'Ctrl+C' },
+      { ico: 'cut', label: '移动', act: 'cut', key: 'Ctrl+X' },
+      { sep: true },
+      { ico: 'edit', label: '重命名', act: 'rename', key: 'F2' },
+      { ico: 'tag', label: '打标签…', act: 'tagmenu', key: 'Ctrl+T' },
+      { ico: 'star', label: '添加到收藏…', sub: 'favmenu' },
+      ...(targetIsDir ? [{ ico: 'sparkle', label: '目录颜色…', sub: 'dircolor' }] : []),
+      { ico: 'text', label: '批量重命名…', act: 'batchrename' },
+      { ico: 'zip', label: '压缩为 ZIP', act: 'zip' },
+      { ico: 'key', label: 'MD5 校验', act: 'md5' },
+      { sep: true },
+      { ico: 'trash', label: '删除到回收站', act: 'trash', key: 'Del', danger: true },
+      { ico: 'warn', label: '永久删除…', act: 'purge', danger: true },
+    ] : [
+      { ico: 'folder', label: '新建文件夹', act: 'newfolder', key: 'F7' },
+      { ico: 'file', label: '新建文件', sub: 'newfile' },
+      { ico: 'paste', label: '粘贴', act: 'paste', key: 'Ctrl+V' },
+      { ico: 'star', label: '添加当前位置到收藏…', sub: 'favmenu-current' },
+      { ico: 'sparkle', label: '当前目录颜色…', sub: 'dircolor-current' },
+      { sep: true },
+      { ico: 'refresh', label: '刷新', act: 'refresh', key: 'Ctrl+R' },
+      { ico: 'terminal', label: '在此处打开终端', act: 'terminal' },
+    ];
+    items.forEach((it) => {
+      if (it.sep) { const s = document.createElement('div'); s.className = 'msep'; menu.appendChild(s); return; }
+      const el = document.createElement('div');
+      el.className = 'mi' + (it.danger ? ' danger' : '') + (it.sub ? ' has-sub' : '');
+      el.innerHTML = menuLabelHtml(it) + (it.key ? `<span class="mk">${esc(it.key)}</span>` : '');
+      if (it.sub === 'newfile') {
+        el.addEventListener('mouseenter', () => showNewFileSubMenu(el));
+      } else if (it.sub === 'dircolor') {
+        // 目录颜色：与打标签/收藏一致——一级菜单保持可见，色板作为选择器锚定菜单项
+        el.addEventListener('click', () => showDirColorPicker(el, path));
+      } else if (it.sub === 'dircolor-current') {
+        el.addEventListener('click', () => showDirColorPicker(el, cur(idx).path));
+      } else if (it.sub === 'favmenu') {
+        // 点击切换（不再 hover 自动展开），可再次点击或用 Esc / 关闭按钮收起
+        el.addEventListener('click', () => showFavTargetMenu(el, path ? [path] : selectedPaths()));
+      } else if (it.sub === 'favmenu-current') {
+        el.addEventListener('click', () => showFavTargetMenu(el, [cur(idx).path].filter(Boolean)));
+      } else if (it.act === 'tagmenu') {
+        // 与「添加到收藏」一致：点开选择器时保留一级菜单，两个面板同时可见。
+        // 以可见菜单项为锚点定位（隐藏元素 rect 为 0 会跑到左上角）。
+        el.addEventListener('click', () => showTagMenu(el, 0, path ? [path] : null));
+      } else {
+        el.addEventListener('click', (ev) => {
+          menu.style.display = 'none'; hideSubMenu();
+          // 传坐标给色板等需要定位的动作（不依赖全局 event）
+          runAction(it.act, path, ev && ev.clientX, ev && ev.clientY);
+        });
+      }
+      menu.appendChild(el);
+    });
+    menu.classList.remove('tag-menu');
+    placeMenu(menu, x, y, 200);
+  }
+
+  /* ---------- 打标签选择器（层级、多选同步、点选后保持打开） ---------- */
+  // anchorEl 为触发它的菜单项；x/y 兼容旧调用（工具栏/快捷键）
+  function showTagMenu(anchorEl, y, explicitPaths) {
+    const paths = (explicitPaths && explicitPaths.length ? explicitPaths : selectedPaths()).slice();
+    if (!paths.length) { toast('请先选择文件', 'warn'); return; }
+    const anchor = anchorEl && anchorEl.getBoundingClientRect ? anchorEl
+      : { getBoundingClientRect: () => ({ right: anchorEl, left: anchorEl, top: y, bottom: y }) };
+    togglePicker(anchor, (sub) => {
+      pickerHead(sub, '打标签', `${paths.length} 项 · 可多选`);
+      const list = document.createElement('div'); list.className = 'picker-list'; sub.appendChild(list);
+      pickerSearch(sub, list, '搜索标签…');
+      const tags = (state.data.tags || []).slice().sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+      if (!tags.length) {
+        const el = document.createElement('div'); el.className = 'picker-empty';
+        el.textContent = '暂无标签，点下方新建'; list.appendChild(el);
+      }
+      for (const t of tags) {
+        const color = (state.data.tagDefs[t.name] || {}).color || '#6b7280';
+        let allHave = true;
+        for (const p of paths) {
+          const marks = state.data.fileTags[Object.keys(state.data.fileTags)
+            .find(k => k.toLowerCase() === p.toLowerCase())] || [];
+          if (!marks.some((m) => m.t === t.name)) { allHave = false; break; }
+        }
+        const depth = Math.max(0, t.name.split('/').length - 1);
+        const label = depth ? t.name.split('/').pop() : t.name;
+        const row = pickerRow(list, { dot: color, label, title: t.name, on: allHave,
+          filter: t.name, cls: depth ? 'child' : 'root',
+          onClick: async (el) => {
+            const r = await call('toggleTags', JSON.stringify(paths), t.name);
+            if (r && r.ok) {
+              applyData(await call('storeSnapshot'));
+              renderSidebarTrees();
+              // 就地点选状态反馈，不关闭选择器，便于连续多打
+              const has = !!r.action && r.action === 'added';
+              el.classList.toggle('on', has);
+              const mk = $('.mk', el);
+              if (has && !mk) el.insertAdjacentHTML('beforeend', '<span class="mk">✓</span>');
+              if (!has && mk) mk.remove();
+              toast(has ? ('已打标签「' + t.name + '」') : ('已取消标签「' + t.name + '」'));
+            } else toast((r && r.error) || '打标签失败', 'error');
+          } });
+        if (depth) row.style.paddingLeft = (10 + depth * 14) + 'px';
+      }
+      pickerRow(list, { icon: 'plus', label: '新建标签…', cls: 'create',
+        title: '用 A/B 形式可指定所属层级',
+        onClick: () => { closePicker(); promptNewTagOnPaths(paths); } });
+      pickerFoot(sub, '点选即可加入/取消，Esc 关闭', { label: '完成', onClick: closePicker });
+    });
+  }
+  function promptNewTagOnPaths(paths) {
+    openDialog({ title: '新建标签并加入', desc: '选择所属标签并填写名称，所选项目将打上该标签：', value: '',
+      select: { label: '所属标签', value: '', options: tagParentOptions() },
+      onOk: async (val, parent) => {
+        const name = String(val || '').trim();
+        if (!name) return;
+        // 与新建收藏一致：父级 + 名称组成层级标签；名称本身已含 / 时不重复加父级
+        const full = parent && !name.includes('/') ? parent + '/' + name : name;
+        const r = await call('toggleTags', JSON.stringify(paths), full);
+        if (r && r.ok) {
+          applyData(await call('storeSnapshot'));
+          renderSidebarTrees();
+          toast('已新建并打标签：' + full);
+        } else toast((r && r.error) || '失败', 'error');
+      } });
+  }
+
+  /* ---------- 动作分发 ---------- */
+  function runAction(act, path, ax, ay) {
+    setActive(state.active);
+    switch (act) {
+      case 'copypath':
+        if (path) copyText(path).then((ok) => toast(ok ? ('已复制完整路径：' + path) : '复制失败', ok ? '' : 'error'));
+        break;
+      case 'copy': {
+        const p = needSelection(); if (!p) return;
+        state.clip = { paths: p, mode: 'copy' }; toast('已复制 ' + p.length + ' 项'); break;
+      }
+      case 'cut': {
+        const p = path ? [path] : needSelection(); if (!p) return;
+        state.clip = { paths: p, mode: 'cut' }; toast('已剪切 ' + p.length + ' 项'); break;
+      }
+      case 'paste': doPaste(); break;
+      case 'newfolder': doMkdir(); break;
+      case 'rename': doRename(path); break;
+      case 'trash': {
+        if (path) { cur(state.active).selected = new Set([path]); }
+        doTrash(false); break;
+      }
+      case 'purge': {
+        if (path) { cur(state.active).selected = new Set([path]); }
+        doTrash(true); break;
+      }
+      case 'zip': doZip(); break;
+      case 'unzip': doUnzip(); break;
+      case 'md5': {
+        if (path) { cur(state.active).selected = new Set([path]); }
+        doMd5(); break;
+      }
+      case 'linkopen': {
+        const l = virtualLinkAt(state.active, path) ||
+          (state.data.links || []).find((x) => x.id === path);
+        if (l && l.url) call('openPath', l.url);
+        break;
+      }
+      case 'linkedit': {
+        const l = virtualLinkAt(state.active, path) ||
+          (state.data.links || []).find((x) => x.id === path);
+        if (l) promptLink(l);
+        break;
+      }
+      case 'linkcopyurl': {
+        const l = virtualLinkAt(state.active, path) ||
+          (state.data.links || []).find((x) => x.id === path);
+        if (l && l.url) copyText(l.url).then((ok) => toast(ok ? '已复制网址' : '复制失败', ok ? '' : 'error'));
+        break;
+      }
+      case 'linkmove': {
+        const l = virtualLinkAt(state.active, path) ||
+          (state.data.links || []).find((x) => x.id === path);
+        if (!l) break;
+        showLinkMoveMenu(l);
+        break;
+      }
+      case 'linkdel': {
+        const l = virtualLinkAt(state.active, path) ||
+          (state.data.links || []).find((x) => x.id === path);
+        if (!l) break;
+        call('deleteLink', l.id).then(() => {
+          toast('已删除链接');
+          if (vcur(state.active)) refreshVirtualView(state.active);
+        });
+        break;
+      }
+      case 'open': {
+        if (path) call('openPath', path); break;
+      }
+      case 'view': {
+        if (path) quickPreview(path); else quickPreview(); break;
+      }
+      case 'tagmenu': {
+        // 第二行工具条已移除：优先锚定菜单栏「更多」，其次用文件列表左上角
+        const btn = $('#moreBtn') || $('.tbtn[data-act="tagmenu"]');
+        const anchor = btn || { getBoundingClientRect: () => {
+          const r = $('.pane[data-side="' + state.active + '"]').getBoundingClientRect();
+          return { left: r.left + 16, right: r.left + 16, top: r.top + 34, bottom: r.top + 34 };
+        } };
+        showTagMenu(anchor, 0); break;
+      }
+      case 'dircolor': {
+        if (path) showDirColorMenu(ax || 200, ay || 120, path);
+        break;
+      }
+      case 'dircolor-current': {
+        showDirColorMenu(ax || 200, ay || 120, cur(state.active).path);
+        break;
+      }
+      case 'search': openSearchWindow(); break;
+      case 'refresh': refreshPane(state.active); break;
+    }
+  }
+
+  // 目录颜色（OneDrive 风格）：把颜色写进 itemMeta 的 dir:<规范路径>，
+  // 列表/目录树读取该颜色给文件夹图标上色；清除选「无颜色」。
+  const DIR_COLORS = ['#6b7280', '#5b7180', '#178a54', '#c98a0b',
+    '#e06c28', '#c23b3b', '#8b5cf6', '#7b8798', ''];
+  function dirColorKey(path) { return 'dir:' + norm(path); }
+  function getDirColor(path) { return (getMeta('dir', norm(path)) || {}).color || ''; }
+  // 构造色板内容（供一级菜单选择器与树菜单共用）
+  function buildSwatchRow(sub, path) {
+    const row = document.createElement('div'); row.className = 'swatch-row';
+    const current = getDirColor(path);
+    DIR_COLORS.forEach((c) => {
+      const b = document.createElement('button');
+      b.className = 'swatch' + (c === '' ? ' swatch-none' : '') + (c && c === current ? ' on' : '');
+      if (c) b.style.background = c;
+      b.title = c || '无颜色';
+      b.onclick = async (ev) => {
+        ev.stopPropagation();
+        const meta = Object.assign({}, getMeta('dir', norm(path)));
+        if (c) meta.color = c; else delete meta.color;
+        await setMeta('dir', norm(path), meta);
+        applyData(await call('storeSnapshot'));
+        // 实心文件夹：重绘列表与目录树；一级菜单与色板保持打开，便于连续改色
+        if (cur(state.active) && cur(state.active).virtual) renderVirtual(state.active);
+        else renderList(state.active, cur(state.active).entries || []);
+        renderDirTree(); renderSidebarTrees();
+        $$('.swatch', row).forEach(x => x.classList.remove('on'));
+        b.classList.add('on');
+        toast(c ? '已设置目录颜色' : '已清除目录颜色');
+      };
+      row.appendChild(b);
+    });
+    return row;
+  }
+  // 一级菜单里的「目录颜色…」：用选择器承载色板，一级菜单不关闭
+  function showDirColorPicker(anchorEl, path) {
+    togglePicker(anchorEl, (sub) => {
+      pickerHead(sub, '目录颜色', fileName(path));
+      sub.appendChild(buildSwatchRow(sub, path));
+    });
+  }
+  // 目录树右键菜单：仍用独立菜单展示，但不再销毁一级菜单节点（改用抑制关闭）
+  function showDirColorMenu(x, y, path) {
+    const menu = $('#contextMenu');
+    menu.innerHTML = ''; menu.classList.remove('tag-menu'); menu.classList.add('swatch-menu');
+    const head = document.createElement('div'); head.className = 'msep';
+    head.textContent = '目录颜色 · ' + fileName(path); menu.appendChild(head);
+    menu.appendChild(buildSwatchRow(menu, path));
+    placeMenu(menu, x, y, 190);
+    _suppressDocClick = true;
+    setTimeout(() => { _suppressDocClick = false; }, 0);
+  }
+
+  /* ---------- 事件绑定 ---------- */
+  function bindUI() {
+    // 顶栏按钮
+    $$('.tbtn').forEach(b => b.addEventListener('click', () => runAction(b.dataset.act)));
+    $('#themeBtn').addEventListener('click', toggleTheme);
+
+    // 侧栏搜索：常驻搜索框，过滤收藏树各分区；输入时切到收藏树方便看到命中结果
+    const sbInput = $('#sidebarSearchInput'), sbClear = $('#sidebarSearchClear');
+    if (sbInput) {
+      const clearSidebarSearch = () => {
+        sbInput.value = ''; state.sidebarFilter = '';
+        renderSidebarTrees(); scheduleUiSave();
+      };
+      sbInput.addEventListener('input', () => {
+        state.sidebarFilter = sbInput.value;
+        if (state.sidebarFilter && state.sidebarView !== 'fav') setSidebarView('fav');
+        renderSidebarTrees(); scheduleUiSave();
+      });
+      sbInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); sbInput.blur(); clearSidebarSearch(); }
+      });
+      if (sbClear) sbClear.addEventListener('click', () => {
+        state.sidebarFilter = ''; sbInput.value = ''; renderSidebarTrees(); scheduleUiSave(); sbInput.focus();
+      });
+      if (state.sidebarFilter) {
+        sbInput.value = state.sidebarFilter;
+        if (state.sidebarView !== 'fav') setSidebarView('fav');
+      }
+    }
+
+    // 菜单栏：hover 展开 / 相邻菜单切换 / 离开按钮与菜单区后收起
+    $$('.menu-top').forEach((m) => {
+      m.addEventListener('click', (e) => {
+        e.stopPropagation();
+        cancelMenuBarHide();
+        const r = m.getBoundingClientRect();
+        const wasOpen = m.classList.contains('open');
+        closeMenuBar();
+        if (!wasOpen) { m.classList.add('open'); showMenuBar(m.dataset.menu, r.left, r.bottom + 2); }
+      });
+      m.addEventListener('mouseenter', () => {
+        cancelMenuBarHide();
+        if (m.classList.contains('open')) return;
+        const r = m.getBoundingClientRect();
+        closeMenuBar();
+        m.classList.add('open'); showMenuBar(m.dataset.menu, r.left, r.bottom + 2);
+      });
+      m.addEventListener('mouseleave', hideMenuBarSoon);
+    });
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.menu-top') && !e.target.closest('#contextMenu')) closeMenuBar();
+    });
+
+    // 快捷入口行
+    $$('.quick-chip[data-act]').forEach(b => b.addEventListener('click', () => {
+      const act = b.dataset.act;
+      if (act === 'search') openSearchWindow();
+      else if (act === 'favsets') {
+        const r = b.getBoundingClientRect();
+        const favs = (state.data.favorites || []).map(f => ({ label: f.name, act: 'nav:' + f.path }));
+        const sets = Object.keys(state.data.favSets || {}).map(n => ({ label: n, act: 'navset:' + n }));
+        showSimpleMenu(r.left, r.bottom + 4, favs.concat([{ sep: true }], sets));
+      } else if (act === 'addfav') addCurrentToFavorites();
+    }));
+
+    // 每栏
+    $$('.pane').forEach((paneEl, idx) => {
+      // 在任何位置点击本栏都切为活动栏，状态一眼可见
+      paneEl.addEventListener('pointerdown', () => setActive(idx), true);
+      // 导航按钮
+      $$('[data-nav]', paneEl).forEach(b => b.addEventListener('click', () => {
+        const p = cur(idx);
+        switch (b.dataset.nav) {
+          case 'back': if (p.hpos > 0) goHistory(idx, -1); break;
+          case 'forward': if (p.hpos < p.history.length - 1) goHistory(idx, 1); break;
+          case 'up': {
+            // 聚合视图视作目录：上一级回到进入前的目录（沿历史后退）
+            if (p.virtual) { if (p.hpos > 0) goHistory(idx, -1); else leaveVirtual(); }
+            else navigate(idx, parentOf(p.path));
+            break;
+          }
+          case 'refresh':
+            b.classList.remove('spin'); void b.offsetWidth; b.classList.add('spin');
+            refreshPane(idx); break;
+          case 'tree': {
+            const sidebar = $('#sidebar');
+            if (sidebar) sidebar.classList.toggle('collapsed');
+            break;
+          }
+          case 'view': {
+            const list = $('[data-role="filelist"]', paneEl);
+            const isGrid = list.classList.toggle('grid-view');
+            toast(isGrid ? '已切换：大图标视图' : '已切换：详细列表');
+            break;
+          }
+          case 'term': call('openTerminal', p.path).then((r) => {
+            if (r && r.error) toast(r.error, 'error');
+          }); break;
+        }
+      }));
+
+      // 地址栏动作
+      $$('[data-addr]', paneEl).forEach(b => b.addEventListener('click', () => {
+        const p = cur(idx);
+        const target = effectivePath(idx);
+        switch (b.dataset.addr) {
+          case 'edit': editPath(idx); break;
+          case 'browse':
+            // 系统文件夹选择框：挑一个目录直接跳转（与地址栏手写路径互补）
+            toast('请选择要前往的文件夹…', 'info');
+            call('browseFolder', target).then((r) => {
+              if (r && r.ok && r.path) { toast('已选择：' + r.path, 'info'); newTabAt(idx, r.path); }
+              else if (r && r.error) toast('浏览失败：' + r.error, 'error');
+            });
+            break;
+          case 'explorer':
+            call('openInExplorer', target).then((r) => {
+              if (r && r.ok) { toast('已在系统文件管理器中打开', 'info'); return; }
+              // 回退：走 openPath 的系统默认打开链路，并把真实错误显示出来
+              const why = (r && r.error) || '未知错误';
+              call('openPath', target).then((r2) => {
+                if (r2 && r2.ok) toast('已在系统文件管理器中打开', 'info');
+                else toast('打开失败：' + ((r2 && r2.error) || why), 'error');
+              });
+            });
+            break;
+          case 'copypath':
+            if (!target) { toast('当前没有可复制的路径', 'warn'); break; }
+            copyText(target).then((ok) => toast(
+              ok ? ('已复制完整路径：' + target) : '复制失败', ok ? '' : 'error'));
+            break;
+          case 'up': navigate(idx, parentOf(target)); break;
+        }
+      }));
+
+      // 地址栏空白处点击 = 编辑完整路径
+      const pathbar = $('[data-role="pathbar"]', paneEl);
+      if (pathbar) pathbar.addEventListener('click', (e) => {
+        if (e.target === pathbar) editPath(idx);
+      });
+
+      // 统一过滤：与搜索共用查询语法，支持「包括子目录」开关
+      const filter = $('.filter-input', paneEl);
+      let filterTimer = null;
+      filter.addEventListener('input', () => {
+        cur(idx).filter = filter.value;
+        clearTimeout(filterTimer);
+        filterTimer = setTimeout(() => { applyFilter(idx); savePane(idx); }, 180);
+      });
+      $('.clear-filter', paneEl).addEventListener('click', () => {
+        filter.value = ''; cur(idx).filter = '';
+        const st = $('[data-role="status"]', paneEl); if (st) st.innerHTML = '';
+        renderList(idx, cur(idx).entries); filter.focus(); savePane(idx);
+      });
+      const scopeBtn = $('.filter-scope', paneEl);
+      if (scopeBtn) scopeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const on = !scopeBtn.classList.contains('on');
+        scopeBtn.classList.toggle('on', on);
+        scopeBtn.title = '包含子目录：' + (on ? '开' : '关') + '（点击切换）';
+        cur(idx).filterRec = on;
+        if (cur(idx).filter && cur(idx).filter.trim()) applyFilter(idx);
+        savePane(idx);
+      });
+
+      // 列头排序：只改当前 tab 的 sort 状态，切到别的 tab 各自保留；落盘随 tab 一起保存
+      $$('.list-head [data-sort-key]', paneEl).forEach((h) => {
+        const sortBy = () => {
+          const key = h.dataset.sortKey;
+          const t = cur(idx);
+          const s = normalizeSort(t.sort);
+          if (s.key === key) s.dir = s.dir === 1 ? -1 : 1;
+          else { s.key = key; s.dir = 1; }
+          t.sort = s;
+          if (t.virtual) renderVirtualList(idx, t.virtual.entries || []);
+          else renderList(idx, t._listEntries || t.entries || []);
+          savePane(idx);
+        };
+        h.addEventListener('click', sortBy);
+        h.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sortBy(); }
+        });
+      });
+
+      // 文件列表：点击 / 双击 / 右键 / 拖放
+      const list = $('[data-role="filelist"]', paneEl);
+      // 窗口化：滚到接近底部自动追加下一页；"加载更多"按钮为无滚动场景兜底
+      list.addEventListener('scroll', () => {
+        if (!listMoreEl(list)) return;
+        if (list.scrollTop + list.clientHeight >= list.scrollHeight - 240) appendListPage(idx);
+      });
+      list.addEventListener('pointerdown', (e) => {
+        setActive(idx);
+        // 空白处（非文件行）左键按下 = 开始橡皮筋框选；文件行按下交给原生拖放
+        if (e.button !== 0 || e.target.closest('.row')) return;
+        const lrect = list.getBoundingClientRect();
+        _rubber = {
+          list, idx, x0: e.clientX, y0: e.clientY, moved: false,
+          base: (e.ctrlKey || e.metaKey || e.shiftKey) ? new Set(cur(idx).selected) : new Set(),
+        };
+        if (!_rubber.base.size && !(e.ctrlKey || e.metaKey || e.shiftKey)) {
+          cur(idx).selected.clear(); syncSelection(idx);
+        }
+      });
+      list.addEventListener('click', (e) => {
+        const row = e.target.closest('.row'); if (!row) return;
+        if ($('.row-rename-input', row)) return;
+        const path = row.dataset.path;
+        const now = Date.now();
+        const wasSelected = cur(idx).selected.has(path);
+        const gap = now - _lastRowClick.at;
+        const slow = wasSelected && _lastRowClick.path === path &&
+          gap >= SLOW_RENAME_MIN_MS && gap <= SLOW_RENAME_MAX_MS &&
+          !e.ctrlKey && !e.metaKey && !e.shiftKey;
+        _lastRowClick = { path, at: now };
+        if (slow) { inlineRowRename(idx, path, row); return; }
+        if (e.ctrlKey || e.metaKey) toggleSelect(idx, path);
+        else if (e.shiftKey) selectRange(idx, path);
+        else selectOnly(idx, path);
+      });
+      list.addEventListener('dblclick', (e) => {
+        const row = e.target.closest('.row'); if (!row) return;
+        // 虚拟视图条目：目录直接进入（与原目录双击一致，tab 变为真实目录名），
+        // 链接用系统浏览器，文件定位到所在目录并选中。
+        if (vcur(idx)) {
+          const ve = (vcur(idx).entries || []).find(x => x.path === row.dataset.path);
+          if (ve && ve.isLink && ve.url) { call('openPath', ve.url); return; }
+          if (ve && ve.isDir) { navigate(idx, ve.path); return; }
+          if (ve) {
+            call('locatePath', ve.path).then((r) => {
+              if (r && r.ok) { navigate(idx, r.dir).then(() => selectOnly(idx, ve.path)); }
+              else toast((r && r.error) || '无法定位', 'error');
+            });
+            return;
+          }
+        }
+        const entry = cur(idx).entries.find(x => x.path === row.dataset.path);
+        if (entry && entry.isDir) { navigate(idx, entry.path); return; }
+        // 双击打开：即时 toast 反馈（对齐旧版「正在打开」提示），失败再单独报错
+        toast('正在打开 ' + fileName(row.dataset.path) + '…', 'info');
+        call('openPath', row.dataset.path).then((r) => {
+          if (r && r.error) toast('打开失败：' + r.error, 'error');
+        });
+      });
+      list.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const row = e.target.closest('.row');
+        if (row && !cur(idx).selected.has(row.dataset.path)) selectOnly(idx, row.dataset.path);
+        setActive(idx);
+        _treeMenuPos = { x: e.clientX, y: e.clientY };
+        showContextMenu(e.clientX, e.clientY, idx, row ? row.dataset.path : null);
+      });
+      bindDragDrop(list, idx);
+    });
+
+    // 隐藏文件
+    $('#hiddenToggle').addEventListener('click', toggleHidden);
+
+    // 命令行
+    bindCmdline();
+
+    // 侧栏虚拟入口（最近文档 / 链接）
+    $$('.virtual-place').forEach((b) => {
+      b.addEventListener('click', () => {
+        $$('.virtual-place').forEach(x => x.classList.remove('active'));
+        b.classList.add('active');
+        if (b.dataset.virtual === 'links') openLinksView();
+        else if (b.dataset.virtual === 'recent') openRecentView();
+      });
+    });
+    // 更多菜单
+    const moreBtn = $('#moreBtn');
+    if (moreBtn) moreBtn.addEventListener('click', (e) => {
+      const r = moreBtn.getBoundingClientRect();
+      showMoreMenu(r.left - 120, r.bottom + 6);
+    });
+
+    // 键盘
+    document.addEventListener('keydown', onKey);
+    // 点空白处关闭菜单 / 取消选择（选择器用点击切换，打开当次点击不处理）
+    document.addEventListener('click', (e) => {
+      if (_suppressDocClick) return;
+      const inCm = e.target.closest('#contextMenu');
+      const inSub = e.target.closest('#subMenu');
+      if (!inCm && !inSub) {
+        if ($('#contextMenu').style.display === 'block') $('#contextMenu').style.display = 'none';
+        if (_pickerOpen) hideSubMenu();
+      }
+    });
+    // 新建文件二级菜单保持 hover 收起；点击式选择器不随鼠标离开关闭
+    $('#contextMenu').addEventListener('mouseenter', () => { if (menuBarOpen) cancelMenuBarHide(); });
+    $('#contextMenu').addEventListener('mouseleave', () => {
+      if (menuBarOpen) hideMenuBarSoon();
+      setTimeout(() => {
+        const s = $('#subMenu');
+        if (!_pickerOpen && s && !s.matches(':hover')) hideSubMenu();
+      }, 120);
+    });
+
+    // 橡皮筋框选：全局跟踪移动与松手
+    document.addEventListener('mousemove', (e) => {
+      if (!_rubber) return;
+      const dx = e.clientX - _rubber.x0, dy = e.clientY - _rubber.y0;
+      if (!_rubber.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+      _rubber.moved = true;
+      const band = ensureRubberBand();
+      const left = Math.min(e.clientX, _rubber.x0), top = Math.min(e.clientY, _rubber.y0);
+      band.style.left = left + 'px'; band.style.top = top + 'px';
+      band.style.width = Math.abs(dx) + 'px'; band.style.height = Math.abs(dy) + 'px';
+      band.style.display = 'block';
+      applyRubberSelection(_rubber.list, _rubber.idx,
+        { left, top, right: left + Math.abs(dx), bottom: top + Math.abs(dy) }, _rubber.base);
+    });
+    document.addEventListener('mouseup', () => {
+      if (!_rubber) return;
+      const band = $('#rubberBand'); if (band) band.style.display = 'none';
+      _rubber = null;
+    });
+
+    // 分隔条拖动
+    bindSplitter();
+    window.addEventListener('resize', () => { saveWindow(); renderAllTabBars(); });
+  }
+
+  // QWebEngine 内部拖拽用的自定义 MIME（跨栏拖放识别），uri-list 供拖出到资源管理器/其他程序
+  const MIME_INTERNAL = 'application/x-filemap-paths';
+  const MIME_LINK = 'application/x-filemap-link';
+  const toUri = (p) => {
+    const s = String(p || '').replace(/\\/g, '/');
+    return 'file:///' + s.split('/').map((seg, i) =>
+      (i === 0 && /^[A-Za-z]:$/.test(seg)) ? seg : encodeURIComponent(seg)).join('/');
+  };
+
+  function bindDragDrop(list, idx) {
+    // 用模块级变量而非闭包：跨栏拖拽时，源栏 dragstart 与目标栏 drop 是两个不同的 list 实例
+    list.addEventListener('dragstart', (e) => {
+      const row = e.target.closest('.row'); if (!row) return;
+      const sel = selectedPaths(idx);
+      let paths = sel.length ? sel : [row.dataset.path];
+      // 虚拟链接条目：拖到左侧链接组节点上可改分组（不写真实文件系统）
+      const linkIds = [];
+      paths.forEach((p) => {
+        const l = virtualLinkAt(idx, p);
+        if (l && l.id && linkIds.indexOf(l.id) < 0) linkIds.push(l.id);
+      });
+      if (linkIds.length && linkIds.length === paths.length) {
+        state.dragLinkIds = linkIds;
+        state.dragFromPane = idx;
+        const dtl = e.dataTransfer;
+        dtl.effectAllowed = 'move';
+        try {
+          dtl.setData(MIME_LINK, JSON.stringify(linkIds));
+          dtl.setData('text/plain', linkIds.join('\n'));
+        } catch (_) {}
+        row.classList.add('dragging');
+        return;
+      }
+      // 过滤幽灵条目与虚拟链接（filemap://），它们不是真实文件，拖出去会生成无效路径
+      paths = paths.filter((p) => p && virtualEntryEditable(idx, p));
+      if (!paths.length) { e.preventDefault(); return; }
+      state.dragPaths = paths;
+      state.dragFromPane = idx;
+      const dt = e.dataTransfer;
+      dt.effectAllowed = 'copyMove';
+      try {
+        dt.setData(MIME_INTERNAL, JSON.stringify(paths));       // 内部识别
+        dt.setData('text/uri-list', paths.map(toUri).join('\r\n') + '\r\n'); // 拖出到外部
+        dt.setData('text/plain', paths.join('\n'));             // 通用纯文本回退
+      } catch (_) {}
+      row.classList.add('dragging');
+    });
+
+    list.addEventListener('dragover', (e) => {
+      // 仅接受我们自己的内部拖拽，避免误接收外部无关内容
+      const types = e.dataTransfer ? Array.from(e.dataTransfer.types || []) : [];
+      if (types.indexOf(MIME_INTERNAL) < 0 && !state.dragPaths) return;
+      const row = e.target.closest('.row');
+      const isDirRow = !!(row && row.dataset.isdir === '1');
+      // 聚合视图禁止写入：只有落在真实子目录行上才接受，其余显示禁止光标且不接收 drop
+      if (vcur(idx) && !isDirRow) {
+        e.dataTransfer.dropEffect = 'none';
+        $$('.row.drop-target', list).forEach(r => r.classList.remove('drop-target'));
+        return;
+      }
+      e.preventDefault();                       // 必须，否则 drop 不触发
+      e.dataTransfer.dropEffect = e.ctrlKey ? 'copy' : 'move';
+      $$('.row.drop-target', list).forEach(r => { if (r !== row) r.classList.remove('drop-target'); });
+      if (isDirRow) row.classList.add('drop-target');
+    });
+
+    list.addEventListener('dragleave', (e) => {
+      // 移出列表边界才清理，避免在同一 row 子元素间移动时闪烁
+      if (!list.contains(e.relatedTarget)) {
+        $$('.row.drop-target', list).forEach(r => r.classList.remove('drop-target'));
+      }
+    });
+
+    list.addEventListener('drop', (e) => {
+      e.preventDefault();
+      let paths = state.dragPaths;
+      if (!paths) {
+        try { paths = JSON.parse(e.dataTransfer.getData(MIME_INTERNAL)); } catch (_) {}
+      }
+      $$('.row.drop-target, .row.dragging', list).forEach(r => r.classList.remove('drop-target', 'dragging'));
+      state.dragPaths = null;
+      if (!paths || !paths.length) return;
+      const row = e.target.closest('.row');
+      const isDirRow = !!(row && row.dataset.isdir === '1');
+      // 聚合视图禁止写入：只有真实子目录行可作落点，空白处/文件行一律拒绝
+      const virtual = vcur(idx);
+      if (virtual && !isDirRow) {
+        toast('聚合视图不能接收文件，请放到其中的真实子目录', 'warn');
+        return;
+      }
+      // 落点为目录行则进入该目录，否则进入当前目录
+      const dst = isDirRow ? row.dataset.path : cur(idx).path;
+      // 后端 core.copy_move 以 mode=='cut' 判定移动；此处必须用 'cut' 而非 'move'
+      const mode = e.ctrlKey ? 'copy' : 'cut';
+      // 原地放下 = 完全无操作。后端已有同样保护，这里提前拦截并给出明确提示，
+      // 避免走到 unique_dst 生成「名字 (2)」而表现为文件被重命名。
+      const inPlace = (p) => norm(p) === norm(dst) || norm(parentOf(p)) === norm(dst);
+      if (mode === 'cut' && paths.every(inPlace)) {
+        toast('已在原位置，文件未作改动', 'info');
+        return;
+      }
+      const rest = mode === 'cut' ? paths.filter(p => !inPlace(p)) : paths;
+      if (!rest.length) return;
+      // 防止把目录拖进自身/子目录（后端也会再校验，这里减少无效请求）
+      const bad = rest.some(p => norm(dst).startsWith(norm(p) + '/'));
+      if (bad && mode === 'cut') { toast('不能把文件夹移动到它自己内部', 'warn'); return; }
+      const fromPane = state.dragFromPane;
+      call('copyMove', JSON.stringify(rest), dst, mode).then((r) => {
+        if (r && r.ok) {
+          // 目标栏聚合时 drop 只落到其中真实子目录，聚合列表本身不变；
+          // 源栏若是聚合则必须重建条目，清掉被移走的旧路径（refreshPane 的聚合分支不重建）。
+          refreshPane(idx);
+          if (typeof fromPane === 'number' && fromPane !== idx) {
+            if (vcur(fromPane)) refreshVirtualView(fromPane);
+            else refreshPane(fromPane);
+          }
+          // 进度/toast 由 jobFinished 统一给出，这里不重复弹「已移动」
+        } else if (r && r.error) {
+          toast(r.error, 'error');
+        }
+      });
+    });
+
+    list.addEventListener('dragend', () => {
+      state.dragPaths = null;
+      state.dragLinkIds = null;
+      $$('.row.drop-target, .row.dragging').forEach(r => r.classList.remove('drop-target', 'dragging'));
+    });
+  }
+
+  function bindSplitter() {
+    const sp = $('#splitter');
+    let dragging = false;
+    sp.addEventListener('pointerdown', (e) => {
+      dragging = true; sp.setPointerCapture(e.pointerId); sp.classList.add('dragging');
+      e.preventDefault();
+    });
+    sp.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const panes = $('#panes');
+      const rect = panes.getBoundingClientRect();
+      let ratio = (e.clientX - rect.left) / rect.width;
+      ratio = Math.max(.22, Math.min(.78, ratio));
+      state.splitRatio = ratio;
+      applySplitRatio();
+    });
+    sp.addEventListener('pointerup', (e) => {
+      if (!dragging) return;
+      dragging = false; sp.classList.remove('dragging');
+      try { sp.releasePointerCapture(e.pointerId); } catch (_) {}
+      saveWindow();
+    });
+  }
+
+  function saveWindow() {
+    if (!api) return;
+    const panes = $('#panes'), left = $('.pane[data-side="0"]');
+    if (panes && left) {
+      const pw = panes.getBoundingClientRect().width || 1;
+      const ratio = left.getBoundingClientRect().width / pw;
+      if (ratio > 0) state.splitRatio = Math.max(.22, Math.min(.78, ratio));
+    }
+    // 只提交分栏比例；w/h/maximized 由原生窗口在关闭时落盘，避免被 JS 视口尺寸覆盖。
+    fire('setWindowState', JSON.stringify({ splitRatio: state.splitRatio }),
+      String(parseInt(getComputedStyle(document.documentElement).getPropertyValue('--nav-w')) || 220));
+  }
+
+  // 主题唯一入口：同步写 localStorage 供下次首屏预置，避免 bootstrap 与首屏竞态
+  function applyTheme(name) {
+    const t = name === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', t);
+    try { localStorage.setItem('desktools-theme-filemap', t); } catch (e) {}
+  }
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    const next = cur === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    fire('setTheme', next);
+  }
+  function syncHiddenLabel() {
+    const b = $('#hiddenToggle');
+    b.textContent = '隐藏文件：' + (state.showHidden ? '开' : '关');
+    b.classList.toggle('on', state.showHidden);
+  }
+  function toggleHidden() {
+    state.showHidden = !state.showHidden;
+    syncHiddenLabel();
+    if (api && typeof api.setShowHidden === 'function') api.setShowHidden(!!state.showHidden);
+    refreshPane(0); refreshPane(1);
+  }
+
+  /* ---------- 命令行 ---------- */
+  function bindCmdline() {
+    const input = $('#cmdInput');
+    if (!input) return;
+    const hist = []; let hpos = -1;
+    input.addEventListener('keydown', async (e) => {
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (hpos < hist.length - 1) { hpos++; input.value = hist[hpos] || ''; }
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (hpos > 0) { hpos--; input.value = hist[hpos] || ''; }
+        else { hpos = -1; input.value = ''; }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const line = input.value.trim();
+        if (!line) return;
+        hist.push(line); hpos = -1; input.value = '';
+        // 同步命令行工作目录为当前面板
+        fire('setCmdCwd', cur(state.active).path);
+        const r = await call('runCommand', line);
+        if (r && r.ok && r.kind === 'cd') {
+          navigate(state.active, r.dir);
+          setStatus('已切换：' + r.dir);
+        } else if (r && r.kind === 'cmd') {
+          const out = (r.stdout ? r.stdout + '\n' : '') + (r.stderr || '');
+          if (out.trim()) openDialog({ title: '命令输出（' + (r.ok ? '完成' : '退出码 ' + r.code) + '）',
+            desc: '可复制下方文本；拖拽右下角可调整窗口大小，Esc / Enter 关闭',
+            value: out.trim().slice(-6000), readonly: true, multiline: true, rows: 20,
+            large: true, okText: '关闭' });
+          else toast(r.ok ? '命令执行完成' : ('命令失败（退出码 ' + r.code + '）'), r.ok ? '' : 'error');
+        } else {
+          toast((r && r.error) || '命令执行失败', 'error');
+        }
+      } else if (e.key === 'Escape') {
+        input.value = ''; input.blur();
+      }
+    });
+  }
+
+  /* ---------- 撤销 / 重做 ---------- */
+  async function doUndo() {
+    const r = await call('doUndo');
+    if (r && r.ok) toast('已撤销：' + (r.message || ''), r.partial ? 'warn' : '');
+    else toast((r && r.error) || '无法撤销', 'warn');
+  }
+  async function doRedo() {
+    const r = await call('doRedo');
+    if (r && r.ok) toast('已重做：' + (r.message || ''), r.partial ? 'warn' : '');
+    else toast((r && r.error) || '无法重做', 'warn');
+  }
+  function syncUndoState(s) {
+    if (!s) return;
+    state.undoState = s;
+    // 更多菜单里的撤销/重做置灰由菜单构建时读取 state.undoState
+  }
+
+  // 字母快速定位：连续输入字母按名称前缀跳转，重复同一字母在命中项间循环。
+  let _locateBadge = null;
+  function showLocateBadge(text) {
+    if (!_locateBadge) {
+      _locateBadge = document.createElement('div');
+      _locateBadge.className = 'locate-badge';
+      document.body.appendChild(_locateBadge);
+    }
+    _locateBadge.textContent = text;
+    _locateBadge.classList.add('show');
+    clearTimeout(state.typeTimer);
+    state.typeTimer = setTimeout(() => _locateBadge && _locateBadge.classList.remove('show'), 1100);
+  }
+  function quickLocate(ch) {
+    ch = ch.toLowerCase();
+    const now = Date.now();
+    if (now - state.typeAt > 1000) { state.typeBuf = ''; state.typeCycle = 0; }
+    state.typeAt = now;
+    if (state.typeBuf.slice(-1) === ch) state.typeCycle += 1;
+    else { state.typeBuf += ch; state.typeCycle = 0; }
+    const idx = state.active;
+    const all = listEntries(idx);
+    if (!all.length) { showLocateBadge(state.typeBuf + ' · 无匹配'); return; }
+    // 用完整数据做键入定位，命中尚未渲染的条目时自动补页
+    const matches = all.filter((e) => (e.name || fileName(e.path)).toLowerCase().startsWith(state.typeBuf));
+    if (!matches.length) { showLocateBadge(state.typeBuf + ' · 无匹配'); return; }
+    const sel = selectedPaths()[0];
+    const selIdx = matches.findIndex((e) => e.path === sel);
+    let pos = (selIdx + 1 + state.typeCycle) % matches.length;
+    if (selIdx < 0) pos = state.typeCycle % matches.length;
+    const target = ensureListPath(idx, matches[pos].path);
+    selectOnly(idx, matches[pos].path);
+    if (target) target.scrollIntoView({ block: 'nearest' });
+    showLocateBadge(state.typeBuf + ` · ${pos + 1}/${matches.length}`);
+  }
+  function onKey(e) {
+    const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+    if (typing) {
+      if (e.key === 'Escape') document.activeElement.blur();
+      return;
+    }
+    const mod = e.ctrlKey || e.metaKey;
+    // 字母快速定位：单字母/数字且无修饰键（打标签快捷键改为 Alt+T）
+    if (!mod && !e.altKey && /^[a-zA-Z0-9]$/.test(e.key)) {
+      quickLocate(e.key);
+      return;
+    }
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'l') { e.preventDefault(); toggleTheme(); return; }
+    if (mod) {
+      switch (e.key.toLowerCase()) {
+        case 'c': e.preventDefault(); runAction('copy'); return;
+        case 'x': e.preventDefault(); runAction('cut'); return;
+        case 'v': e.preventDefault(); runAction('paste'); return;
+        case 'r': e.preventDefault(); refreshPane(state.active); return;
+        case 't': e.preventDefault(); newTabAt(state.active); return;
+        case 'w': e.preventDefault(); closeTab(state.active, state.panes[state.active].activeTab); return;
+        case 'z': e.preventDefault(); doUndo(); return;
+        case 'y': e.preventDefault(); doRedo(); return;
+        case '.': e.preventDefault(); toggleHidden(); return;
+      }
+    }
+    switch (e.key) {
+      case 'F2': e.preventDefault(); runAction('rename'); break;
+      case 'F3': e.preventDefault(); quickPreview(); break;
+      case 'F5': e.preventDefault(); refreshPane(state.active); break;
+      case 'F7': e.preventDefault(); runAction('newfolder'); break;
+      case 'F9': e.preventDefault(); openSearchWindow(); break;
+      case 'Escape': {
+        const cm = $('#contextMenu'), sm = $('#subMenu');
+        if (sm && sm.style.display === 'block') { hideSubMenu(); e.preventDefault(); break; }
+        if (cm && cm.style.display === 'block') { cm.style.display = 'none'; e.preventDefault(); break; }
+        if (vcur(state.active)) { e.preventDefault(); leaveVirtual(); }
+        break;
+      }
+      case 'Delete': e.preventDefault(); runAction('trash'); break;
+      case 'Enter': {
+        const p = selectedPaths()[0];
+        if (p) {
+          const v = vcur(state.active);
+          const ve = v && (v.entries || []).find(x => x.path === p);
+          const e2 = ve || cur(state.active).entries.find(x => x.path === p);
+          if (e2 && e2.isDir) navigate(state.active, p);
+          else if (ve) {
+            call('locatePath', p).then((r) => {
+              if (r && r.ok) navigate(state.active, r.dir).then(() => selectOnly(state.active, p));
+              else toast((r && r.error) || '无法定位', 'error');
+            });
+          }
+          else { toast('正在打开 ' + fileName(p) + '…', 'info'); call('openPath', p).then((r) => { if (r && r.error) toast('打开失败：' + r.error, 'error'); }); }
+        }
+        break;
+      }
+      case 'ArrowDown': case 'ArrowUp': {
+        e.preventDefault();
+        const paths = listEntries(state.active).map(x => x.path);
+        if (!paths.length) break;
+        const sel = selectedPaths()[0];
+        let i = sel ? paths.indexOf(sel) : -1;
+        i = e.key === 'ArrowDown' ? Math.min(paths.length - 1, i + 1) : Math.max(0, i <= 0 ? 0 : i - 1);
+        const path = paths[i];
+        selectOnly(state.active, path);
+        const row = ensureListPath(state.active, path);
+        if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        break;
+      }
+      case 'Alt': break;
+    }
+    if (e.altKey) {
+      if (e.key === 'ArrowLeft') { const p = cur(state.active); if (p && p.hpos > 0) goHistory(state.active, -1); }
+      if (e.key === 'ArrowRight') { const p = cur(state.active); if (p && p.hpos < p.history.length - 1) goHistory(state.active, 1); }
+      if (e.key === 'ArrowUp') navigate(state.active, parentOf(cur(state.active).path));
+      if (e.key.toLowerCase() === 'g') { e.preventDefault(); editPath(state.active); }
+      if (e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        const sel = selectedPaths();
+        if (sel.length) { const list = $('[data-role="filelist"]', $(`.pane[data-side="${state.active}"]`)); const r = list.getBoundingClientRect(); showTagMenu(r.left + 40, r.top + 40); }
+      }
+    }
+  }
+
+  /* ---------- 菜单栏（仿原生下拉） ---------- */
+  let menuBarHideTimer = 0, menuBarOpen = false;
+  function cancelMenuBarHide() { clearTimeout(menuBarHideTimer); menuBarHideTimer = 0; }
+  function hideMenuBarSoon() {
+    cancelMenuBarHide();
+    menuBarHideTimer = setTimeout(() => {
+      if ($('.menu-top:hover') || $('#contextMenu').matches(':hover')) return;
+      closeMenuBar();
+    }, 160);
+  }
+  function closeMenuBar() {
+    cancelMenuBarHide();
+    menuBarOpen = false;
+    $$('.menu-top.open').forEach(x => x.classList.remove('open'));
+    const cm = $('#contextMenu'); if (cm) cm.style.display = 'none';
+  }
+
+  function showMenuBar(name, x, y) {
+    cancelMenuBarHide();
+    menuBarOpen = true;
+    showSimpleMenu(x, y, MENU_DEFS[name] || [], (act, it) => {
+      closeMenuBar();
+      menuAction(act);
+    });
+  }
+
+  // 通用下拉菜单：items = [{label,key,act,sep,disabled}，或 {label,act:'nav:路径'}]
+  function showSimpleMenu(x, y, items, onAction) {
+    const menu = $('#contextMenu');
+    menu.innerHTML = ''; menu.classList.remove('tag-menu');
+    (items || []).forEach((it) => {
+      if (it.sep) { const s = document.createElement('div'); s.className = 'msep'; menu.appendChild(s); return; }
+      const el = document.createElement('div');
+      el.className = 'mi' + (it.disabled ? ' disabled' : '') + (it.danger ? ' danger' : '');
+      el.innerHTML = menuLabelHtml(it) + (it.key ? `<span class="mk">${esc(it.key)}</span>` : '');
+      if (!it.disabled) el.addEventListener('click', () => {
+        menu.style.display = 'none';
+        if (onAction) onAction(it.act, it);
+        else simpleMenuAction(it.act);
+      });
+      menu.appendChild(el);
+    });
+    placeMenu(menu, x, y, 190);
+  }
+
+  function simpleMenuAction(act) {
+    if (act && act.indexOf('nav:') === 0) { navigate(state.active, act.slice(4)); return; }
+    if (act && act.indexOf('navset:') === 0) {
+      const name = act.slice(7); const paths = (state.data.favSets || {})[name] || [];
+      if (paths.length) navigate(state.active, paths[0]);
+      else toast('收藏集「' + name + '」为空', 'warn');
+      return;
+    }
+  }
+
+  // 菜单栏动作分发：复用 runAction / moreAction，并补齐专属动作
+  function menuAction(act) {
+    switch (act) {
+      case 'refresh': refreshPane(state.active); return;
+      case 'hidden': toggleHidden(); return;
+      case 'preview': quickPreview(); return;
+      case 'search': openSearchWindow(); return;
+      case 'addfav': addCurrentToFavorites(); return;
+      case 'newfolder': case 'copy': case 'cut': case 'paste': case 'rename':
+      case 'trash': case 'tagmenu':
+        runAction(act); return;
+      default:
+        // moreAction 覆盖 undo/redo/newfile/batchrename/terminal/tagmgr/savesmart/import/export/health/font/help 等
+        if (typeof moreAction === 'function') moreAction(act);
+    }
+  }
+
+  function addCurrentToFavorites() {
+    const path = cur(state.active).path;
+    if (!path) { toast('当前没有可用目录', 'warn'); return; }
+    const name = fileName(path) || path;
+    call('addFavorite', name, path).then((r) => {
+      toast(r && r.ok ? ('已收藏「' + name + '」') : ((r && r.error) || '收藏失败'), r && r.ok ? 'info' : 'error');
+    });
+  }
+
+  /* ---------- 更多菜单 ---------- */
+  function showMoreMenu(x, y) {
+    const menu = $('#contextMenu');
+    menu.innerHTML = ''; menu.classList.remove('tag-menu');
+    const items = [
+      { label: '撤销 (Ctrl+Z)', act: 'undo', disabled: state.undoState && !state.undoState.canUndo },
+      { label: '重做 (Ctrl+Y)', act: 'redo', disabled: state.undoState && !state.undoState.canRedo },
+      { sep: true },
+      { label: '新建文件…', act: 'newfile' },
+      { label: '批量重命名…', act: 'batchrename' },
+      { sep: true },
+      { label: '在此处打开终端', act: 'terminal' },
+      { label: '标签管理…', act: 'tagmgr' },
+      { label: '保存为智能文件夹…', act: 'savesmart' },
+      { sep: true },
+      { label: '体检（失效记录）…', act: 'health' },
+      { label: '导出快照 JSON…', act: 'export' },
+      { label: '导出目录手册 (MD)…', act: 'handbook_md' },
+      { label: '导出目录手册 (HTML)…', act: 'handbook_html' },
+      { label: '导入快照 JSON…', act: 'import' },
+      { sep: true },
+      { label: '字号 −', act: 'fontminus' },
+      { label: '字号 ＋', act: 'fontplus' },
+      { label: '字号复位', act: 'fontreset' },
+      { sep: true },
+      { label: '帮助与快捷键', act: 'help' },
+    ];
+    items.forEach((it) => {
+      if (it.sep) { const s = document.createElement('div'); s.className = 'msep'; menu.appendChild(s); return; }
+      const el = document.createElement('div'); el.className = 'mi' + (it.disabled ? ' disabled' : '');
+      el.innerHTML = menuLabelHtml(it);
+      if (!it.disabled) el.addEventListener('click', () => { menu.style.display = 'none'; moreAction(it.act); });
+      menu.appendChild(el);
+    });
+    placeMenu(menu, x, y, 190);
+  }
+
+  function moreAction(act) {
+    switch (act) {
+      case 'undo': doUndo(); break;
+      case 'redo': doRedo(); break;
+      case 'newfile': openNewFile(); break;
+      case 'batchrename': openBatchRename(); break;
+      case 'terminal': call('openTerminal', cur(state.active).path); break;
+      case 'tagmgr': openTagManager(); break;
+      case 'savesmart': saveCurrentAsSmart(); break;
+      case 'health': openHealth(); break;
+      case 'export': openExport(); break;
+      case 'handbook_md': openHandbook('md'); break;
+      case 'handbook_html': openHandbook('html'); break;
+      case 'import': openImport(); break;
+      case 'fontminus': bumpFont(-10); break;
+      case 'fontplus': bumpFont(10); break;
+      case 'fontreset': setFont(100); break;
+      case 'help': openHelp(); break;
+    }
+  }
+  function bumpFont(d) {
+    const cur = parseFloat(document.documentElement.style.fontSize) || 100;
+    setFont(Math.max(80, Math.min(150, cur + d)));
+  }
+  function setFont(scale) {
+    applyFontScale(scale); fire('setFontScale', String(scale));
+  }
+
+  /* ---------- 搜索窗口 ---------- */
+  function openSearchWindow() {
+    const host = $('#modalHost');
+    host.innerHTML = '';
+    const scrim = document.createElement('div'); scrim.className = 'scrim';
+    const dlg = document.createElement('div');
+    dlg.className = 'dialog search-win';
+    dlg.innerHTML =
+      '<h3>搜索</h3>' +
+      '<div class="search-bar"><input type="text" class="q" placeholder="关键词 / ext:py / size:&gt;10mb / tag:重要 / re:正则" aria-label="查询">' +
+      '<input type="text" class="scope" placeholder="范围目录" value="' + esc(cur(state.active).path) + '">' +
+      '<select class="rec-depth" aria-label="搜索范围">' +
+      '<option value="1">包含子目录</option><option value="0">仅当前目录</option></select>' +
+      '<button class="dbtn primary go">搜索</button><button class="dbtn ghost stop">停止</button></div>' +
+      '<div class="search-conditions" id="searchCond"></div>' +
+      '<div class="search-cond-actions"><button type="button" class="ghost-btn" id="searchAddCond">＋ 添加条件</button>' +
+      '<span class="hint">字段 / 运算符 / 值；条件间为「且」，可用上方查询串写 OR 与括号</span></div>' +
+      '<div style="font-size:11px;color:var(--text-3);margin:6px 0 8px">' +
+      '语法：子串 · 通配符 *.py · ext:py,js · extnot:js · size:&gt;10mb · type:file/dir · tag: · tagnot: · re: · date:&gt;2024-01-01 · path: · pathstart:</div>' +
+      '<div class="search-results"><div style="padding:14px;color:var(--text-3)">输入条件后点搜索</div></div>' +
+      '<div class="dialog-actions"><button class="dbtn ghost close">关闭</button>' +
+      '<button class="dbtn save-smart">存为智能文件夹</button></div>';
+    host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
+    const qEl = $('.q', dlg), scopeEl = $('.scope', dlg), resultsEl = $('.search-results', dlg);
+    const depthEl = $('.rec-depth', dlg), condHost = $('#searchCond', dlg);
+    const draft = { rows: [{ field: 'name', op: 'contains', value: '' }] };
+    const drawCond = () => {
+      condHost.innerHTML = '';
+      draft.rows.forEach((r, i) => {
+        const row = document.createElement('div'); row.className = 'crow';
+        const fieldSel = '<select data-sf="' + i + '">' + Object.keys(FIELDS).map(k =>
+          '<option value="' + k + '"' + (r.field === k ? ' selected' : '') + '>' + FIELDS[k].label + '</option>').join('') + '</select>';
+        const ops = (FIELDS[r.field] || FIELDS.name).ops;
+        const opSel = '<select data-so="' + i + '">' + ops.map(op =>
+          '<option value="' + op[0] + '"' + (r.op === op[0] ? ' selected' : '') + '>' + op[1] + '</option>').join('') + '</select>';
+        const val = r.field === 'type' ? '<input value="—" disabled>'
+          : '<input data-sv="' + i + '" value="' + esc(r.value) + '" placeholder="值">';
+        row.innerHTML = fieldSel + opSel + val +
+          '<button type="button" class="del" data-sdel="' + i + '" title="删除条件">' + ico('close', 'sm') + '</button>';
+        condHost.appendChild(row);
+      });
+      $$('[data-sf]', condHost).forEach(sel => sel.onchange = () => {
+        const i = +sel.dataset.sf;
+        draft.rows[i] = { field: sel.value, op: FIELDS[sel.value].ops[0][0], value: '' }; drawCond();
+      });
+      $$('[data-so]', condHost).forEach(sel => sel.onchange = () => { draft.rows[+sel.dataset.so].op = sel.value; });
+      $$('[data-sv]', condHost).forEach(inp => inp.oninput = () => { draft.rows[+inp.dataset.sv].value = inp.value; });
+      $$('[data-sdel]', condHost).forEach(btn => btn.onclick = () => { draft.rows.splice(+btn.dataset.sdel, 1); drawCond(); });
+    };
+    $('#searchAddCond', dlg).onclick = () => {
+      draft.rows.push({ field: 'name', op: 'contains', value: '' }); drawCond();
+    };
+    drawCond();
+    const combinedQuery = () => {
+      const part = draft.rows.map(rowQuery).filter(Boolean).join(' ');
+      const free = qEl.value.trim();
+      return [free, part].filter(Boolean).join(' ');
+    };
+    let lastJob = null;
+    const close = () => { if (lastJob) fire('cancelJob', lastJob); host.classList.remove('show'); host.innerHTML = ''; };
+    $('.close', dlg).addEventListener('click', close);
+    scrim.addEventListener('click', close);
+    const doSearch = async () => {
+      resultsEl.innerHTML = '<div style="padding:14px;color:var(--text-3)">搜索中…</div>';
+      const tags = {};
+      Object.keys(state.data.fileTags || {}).forEach((k) => {
+        const marks = state.data.fileTags[k];
+        if (marks && marks.length) tags[k.toLowerCase()] = marks.map((m) => m.t);
+      });
+      const options = JSON.stringify({ recursive: depthEl.value === '1', dirs: true,
+                                       hidden: !!state.showHidden, max: 5000 });
+      const r = await call('runQueryEx', combinedQuery(), JSON.stringify([scopeEl.value]),
+                           JSON.stringify(tags), options);
+      if (r && r.empty) { resultsEl.innerHTML = '<div style="padding:14px;color:var(--text-3)">未匹配</div>'; return; }
+      if (r && r.jobId) { lastJob = r.jobId; }
+    };
+    $('.go', dlg).addEventListener('click', doSearch);
+    $('.stop', dlg).addEventListener('click', () => { if (lastJob) fire('cancelJob', lastJob); });
+    qEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+    // 结果通过 jobResult 信号回填（临时订阅）
+    const origJobResult = onJobResult;
+    $('.save-smart', dlg).addEventListener('click', () => {
+      openDialog({ title: '存为智能文件夹', desc: '名称：', value: qEl.value || '智能文件夹',
+        onOk: async (name) => {
+          await call('saveSmart', name, scopeEl.value, combinedQuery(), '', '');
+          await refreshData(); toast('已保存');
+        } });
+    });
+    // 结果渲染：劫持 jobResult 直到窗口关闭
+    const resultHandler = (jobId, resultJson) => {
+      if (jobId !== lastJob) return;
+      let r; try { r = JSON.parse(resultJson); } catch (_) { return; }
+      resultsEl.innerHTML = '';
+      (r.entries || []).forEach((en) => {
+        const row = document.createElement('div'); row.className = 'search-res-row';
+        row.innerHTML = `<span class="rr-name">${esc(en.name)}</span><span class="rr-dir">${esc(en.dir)}</span>`;
+        row.addEventListener('click', () => {
+          close(); call('locatePath', en.path).then((res) => {
+            if (res && res.ok) navigate(state.active, res.dir).then(() => selectOnly(state.active, en.path));
+          });
+        });
+        resultsEl.appendChild(row);
+      });
+      if (!r.entries || !r.entries.length) resultsEl.innerHTML = '<div style="padding:14px;color:var(--text-3)">未匹配</div>';
+      if (r.truncated) toast('结果过多，已截断', 'warn');
+    };
+    // QWebChannel 无法取消订阅，用标志位过滤
+    api.jobResult.connect(resultHandler);
+    const origClose = close;
+    scrim.addEventListener('click', () => { try { api.jobResult.disconnect(resultHandler); } catch (_) {} });
+    $('.close', dlg).addEventListener('click', () => { try { api.jobResult.disconnect(resultHandler); } catch (_) {} });
+  }
+
+  /* ---------- 快速查看 F3 ---------- */
+  async function quickPreview(path) {
+    const paths = path ? [path] : selectedPaths();
+    if (!paths.length) { toast('请先选择文件', 'warn'); return; }
+    const r = await call('previewPath', paths[0]);
+    if (!r || !r.ok) { toast((r && r.error) || '无法预览', 'error'); return; }
+    const host = $('#modalHost'); host.innerHTML = '';
+    const scrim = document.createElement('div'); scrim.className = 'scrim';
+    const dlg = document.createElement('div'); dlg.className = 'dialog dialog-large viewer-dialog';
+    dlg.innerHTML = `<h3>${esc(fileName(paths[0]))}</h3>` +
+      (r.kind === 'image' ? `<img class="viewer-img" src="file:///${esc(r.path.replace(/\\/g, '/'))}">` :
+        `<pre class="viewer-text">${esc(r.text || '')}${r.truncated ? '\n\n… 内容已截断（超过 4MB）' : ''}</pre>`) +
+      `<div class="dialog-actions"><button class="dbtn ghost close">关闭</button>` +
+      `<button class="dbtn edit">用外部编辑器打开</button></div>`;
+    host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
+    const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+    $('.close', dlg).addEventListener('click', close);
+    scrim.addEventListener('click', close);
+    $('.edit', dlg).addEventListener('click', () => call('openPath', paths[0]));
+  }
+
+  /* ---------- 侧栏树右键菜单与新增 ---------- */
+  function showTreeMenu(x, y, items) {
+    const menu = $('#contextMenu');
+    showSimpleMenu(x, y, items, (act) => treeMenuAction(act));
+  }
+
+  function showFavNodeMenu(x, y, fav) {
+    showTreeMenu(x, y, [
+      { label: `打开 ${fav.name}`, act: `treenav:${fav.path}` },
+      { label: '编辑…', act: `favedit:${fav.path}` },
+      { sep: true },
+      { label: '取消收藏', act: `favdel:${fav.path}`, danger: true },
+    ]);
+  }
+  function showFavSetMenu(x, y, name, paths) {
+    showTreeMenu(x, y, [
+      { label: '把当前选中加入此收藏集', act: `setadd:${name}` },
+      { label: '把当前目录加入此收藏集', act: `setaddcur:${name}` },
+      { sep: true },
+      { label: '在新标签打开此收藏集', act: `setopen:${name}` },
+      { label: '编辑名称/描述/颜色…', act: `setedit:${name}` },
+      { label: '删除收藏集', act: `setdel:${name}`, danger: true },
+    ]);
+  }
+  function showSetItemMenu(x, y, name, path) {
+    showTreeMenu(x, y, [
+      { label: '打开', act: `treenav:${path}` },
+      { sep: true },
+      { label: '从此收藏集移除', act: `setitemdel:${name}|${path}`, danger: true },
+    ]);
+  }
+  function showSmartMenu(x, y, s) {
+    showTreeMenu(x, y, [
+      { label: '打开智能文件夹', act: `smartopen:${s.id}` },
+      { label: '编辑…', act: `smartedit:${s.id}` },
+      { sep: true },
+      { label: '删除', act: `smartdel:${s.id}`, danger: true },
+    ]);
+  }
+  function showRecentMenu(x, y, f) {
+    showTreeMenu(x, y, [
+      { label: '打开', act: `treenav:${f.path}` },
+      { label: '在所在目录定位', act: `locate:${f.path}` },
+      { sep: true },
+      { label: '从最近文档移除', act: `recentdel:${f.path}`, danger: true },
+    ]);
+  }
+  function showLinkMenu(x, y, l) {
+    showTreeMenu(x, y, [
+      { label: '打开链接', act: `linkopen:${l.id}` },
+      { label: '编辑…', act: `linkedit:${l.id}` },
+      { sep: true },
+      { label: '删除', act: `linkdel:${l.id}`, danger: true },
+    ]);
+  }
+  let _treeMenuPos = { x: 200, y: 120 };
+  function showTagMenu2(x, y, name, isTag) {
+    _treeMenuPos = { x, y };
+    const items = [
+      { label: `查看「${name}」`, act: `treenavtag:${name}` },
+      { label: '给选中文件打此标签', act: `tagapply:${name}` },
+      { sep: true },
+      { label: '编辑名称/描述/颜色…', act: `tagedit:${name}` },
+      { label: '改颜色…', act: `tagcolor:${name}` },
+    ];
+    if (isTag) items.push({ label: '删除标签', act: `tagdel:${name}`, danger: true });
+    showTreeMenu(x, y, items);
+  }
+
+  // 移动到链接组：列出侧栏已有的组 + 未分组 + 新建组
+  function showLinkMoveMenu(l) {
+    const groups = [];
+    (state.data.links || []).forEach((x) => {
+      const g = x.group || '未分组';
+      if (groups.indexOf(g) < 0) groups.push(g);
+    });
+    groups.sort((a, b) => a.localeCompare(b));
+    const items = groups.map((g) => ({
+      label: (g === (l.group || '未分组') ? '✓ ' : '') + g,
+      act: 'linkmove:' + g,
+    }));
+    items.push({ sep: true });
+    items.push({ label: '新建分组…', act: 'linkmove:__new__' });
+    showSimpleMenu(_treeMenuPos.x, _treeMenuPos.y, items, (act) => {
+      const g = act.slice('linkmove:'.length);
+      if (g === '__new__') {
+        openDialog({ title: '新建链接分组', desc: '输入分组名（用 / 表示层级）：', value: '',
+          onOk: async (name) => {
+            if (!name.trim()) { toast('分组名不能为空', 'warn'); return; }
+            await moveLinkToGroup(l, name.trim());
+          } });
+      } else {
+        moveLinkToGroup(l, g === '未分组' ? '' : g);
+      }
+    });
+  }
+  async function moveLinkToGroup(l, group) {
+    const r = await call('updateLink', l.id, l.name || l.url, l.url, l.note || '',
+      l.tags ? JSON.stringify(l.tags) : '[]', group || '');
+    if (r && r.ok) {
+      toast('已移动到' + (group || '未分组'));
+      if (vcur(state.active)) refreshVirtualView(state.active);
+      refreshData();
+    } else toast((r && r.error) || '移动失败', 'error');
+  }
+
+  function parseAct(act, n) {
+    const i = act.indexOf(':');
+    return i < 0 ? '' : act.slice(i + 1);
+  }
+  function treeMenuAction(act) {
+    if (!act) return;
+    const cmd = act.split(':')[0];
+    const v = parseAct(act);
+    switch (cmd) {
+      case 'treenav': navigate(state.active, v); break;
+      case 'locate':
+        call('locatePath', v).then((r) => {
+          if (r && r.ok) navigate(state.active, r.dir).then(() => selectOnly(state.active, v));
+          else toast((r && r.error) || '无法定位', 'error');
+        });
+        break;
+      case 'treenavtag': openTagView(v); break;
+      case 'favedit': {
+        const f = (state.data.favorites || []).find(x => norm(x.path) === norm(v)) || { path: v, name: fileName(v) };
+        openItemEditor('fav', f.path, f, getMeta('fav', f.path)); break;
+      }
+      case 'favrename': {
+        const f = (state.data.favorites || []).find(x => norm(x.path) === norm(v)) || { path: v, name: fileName(v) };
+        openItemEditor('fav', f.path, f, getMeta('fav', f.path)); break;
+      }
+      case 'favdel': call('removeFavorite', v).then(() => toast('已取消收藏')); break;
+      case 'setadd': {
+        const paths = selectedPaths();
+        if (!paths.length) { toast('请先选择文件', 'warn'); break; }
+        Promise.all(paths.map(p => call('addToSet', v, p))).then(() => toast(`已加入「${v}」`));
+        break;
+      }
+      case 'setaddcur': call('addToSet', v, cur(state.active).path).then(() => toast(`已加入「${v}」`)); break;
+      case 'setopen': openFavSetView(v, state.data.favSets[v] || []); break;
+      case 'setedit': {
+        const paths = state.data.favSets[v] || [];
+        openItemEditor('favset', v, { name: v, count: paths.length, parent: getMeta('favset', v).parent || '' }, getMeta('favset', v)); break;
+      }
+      case 'setrename': openDialog({ title: '重命名收藏集', value: v,
+        onOk: async (name) => { const r = await call('renameFavSet', v, name); toast(r && r.ok ? '已重命名' : ((r && r.error) || '失败'), r && r.ok ? '' : 'error'); } }); break;
+      case 'setdel': call('deleteFavSet', v).then((r) => toast(r && r.ok ? '已删除收藏集' : '失败')); break;
+      case 'setitemdel': {
+        const parts = v.split('|'); const name = parts.shift(); const path = parts.join('|');
+        call('removeFromSet', name, path).then(() => toast('已移除'));
+        break;
+      }
+      case 'smartopen': {
+        const s = (state.data.smarts || []).find(x => x.id === v); if (s) openSmartView(s); break;
+      }
+      case 'smartedit': {
+        const s = (state.data.smarts || []).find(x => x.id === v);
+        if (s) promptSmart(s); break;
+      }
+      case 'smartdel': call('deleteSmart', v).then(() => toast('已删除')); break;
+      case 'recentdel': call('removeRecent', v).then(() => toast('已移除记录')); break;
+      case 'linkopen': {
+        const l = (state.data.links || []).find(x => x.id === v); if (l) call('openPath', l.url); break;
+      }
+      case 'linkedit': {
+        const l = (state.data.links || []).find(x => x.id === v); if (l) promptLink(l); break;
+      }
+      case 'linkdel': call('deleteLink', v).then(() => toast('已删除链接')); break;
+      case 'linkgroup': openLinkGroupView(v); break;
+      case 'linkgroupnew': {
+        const draft = { name: '', url: '', group: v };
+        openItemEditor('link', null, draft, {}); break;
+      }
+      case 'linkgroupall': {
+        linksInGroup(v).forEach(l => { if (l.url) call('openPath', l.url); });
+        toast(`已打开「${v}」组内 ${linksInGroup(v).length} 个链接`); break;
+      }
+      case 'tagapply': {
+        const paths = selectedPaths(); if (!paths.length) { toast('请先选择文件', 'warn'); break; }
+        call('toggleTags', JSON.stringify(paths), v).then(() => toast(`已打标签「${v}」`)); break;
+      }
+      case 'tagedit': {
+        const t = (state.data.tags || []).find(x => x.name === v) || { name: v, count: 0 };
+        openItemEditor('tag', v, { name: v.split('/').pop(), count: t.count,
+          parent: v.includes('/') ? v.replace(/\/[^/]*$/, '') : '' }, getMeta('tag', v)); break;
+      }
+      case 'tagrename': openDialog({ title: '重命名标签', value: v,
+        onOk: async (name) => { const r = await call('renameTag', v, name); toast(r && r.ok ? '已重命名' : ((r && r.error) || '失败'), r && r.ok ? '' : 'error'); } }); break;
+      case 'tagcolor': promptTagColor(v); break;
+      case 'tagdel': call('deleteTag', v).then(() => toast('已删除标签')); break;
+    }
+  }
+
+  /* ---------- 智能文件夹条件构建器 ---------- */
+  const FIELDS = {
+    name: { label: '名称', ops: [['contains', '包含'], ['eq', '等于'], ['starts', '开头是'], ['regex', '正则']] },
+    ext: { label: '扩展名', ops: [['in', '是其一'], ['not', '不是']] },
+    size: { label: '大小', ops: [['>=', '至少'], ['>', '大于'], ['<=', '至多'], ['<', '小于'], ['=', '等于']] },
+    type: { label: '类型', ops: [['file', '是文件'], ['dir', '是文件夹']] },
+    tag: { label: '标签', ops: [['has', '包含标签'], ['not', '不含标签']] },
+    date: { label: '修改日期', ops: [['>=', '不早于'], ['<=', '不晚于'], ['=', '当天']] },
+    path: { label: '路径', ops: [['contains', '包含'], ['starts', '以…开头']] },
+  };
+  function rowQuery(r) {
+    const v = String(r.value || '').trim();
+    if (!v && r.field !== 'type') return '';
+    switch (r.field) {
+      case 'name':
+        if (r.op === 'contains') return v;
+        if (r.op === 'regex') return 're:' + v;
+        return 're:' + (r.op === 'starts' ? '^' : '^') + v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + (r.op === 'eq' ? '$' : '');
+      case 'ext': {
+        const list = v.split(/[,，\s]+/).map(x => x.trim().replace(/^\./, '')).filter(Boolean).join(',');
+        return (r.op === 'not' ? 'extnot:' : 'ext:') + list;
+      }
+      case 'size': return 'size:' + r.op + v.replace(/\s/g, '').toLowerCase();
+      case 'type': return 'type:' + (r.op === 'dir' ? 'dir' : 'file');
+      case 'tag': return (r.op === 'not' ? 'tagnot:' : 'tag:') + v;
+      case 'date': return 'date:' + r.op + v;
+      case 'path': return (r.op === 'starts' ? 'pathstart:' : 'path:') + v;
+      default: return v;
+    }
+  }
+  function groupQuery(g) {
+    const rows = (g.rows || []).map(rowQuery).filter(Boolean);
+    if (!rows.length) return '';
+    if (g.logic === 'or' && rows.length > 1) return '(' + rows.join(' OR ') + ')';
+    return rows.join(' ');
+  }
+  function smartQuery(meta) {
+    const groups = meta && meta.groups || [];
+    const parts = groups.map(groupQuery).filter(Boolean);
+    if (!parts.length) return '';
+    return parts.join(meta.logic === 'any' ? ' OR ' : ' ');
+  }
+
+  /* ---------- 统一元数据编辑器 ----------
+     kind: fav | favset | smart | link | tag；id 为后端 id 或名称/路径；data 为当前条目；meta 为扩展元数据 */
+  function openItemEditor(kind, id, data, meta) {
+    const isNew = !id;
+    const d = Object.assign({}, data || {});
+    const m = Object.assign({ desc: '', color: '#6b7280', created: '', parent: '', logic: 'all',
+                              groups: [{ logic: 'and', rows: [{ field: 'name', op: 'contains', value: '' }] }] }, meta || {});
+    // 标签描述以 tagDefs[name].note 为准：侧栏副标题、标签管理、悬停信息卡都读它。
+    // 编辑框若只读 itemMeta.desc，旧 note 会显示为空；一点「保存」又会用空 desc 调
+    // setTagNote，把原有 note 抹掉。这里把同一来源回填到编辑框，避免双字段互相覆盖。
+    if (kind === 'tag' && !m.desc) m.desc = (state.data.tagDefs[id] || {}).note || '';
+    if (!m.created) m.created = new Date().toISOString().slice(0, 10);
+    const kindTitle = { fav: '收藏', favset: '收藏集', smart: '智能文件夹', link: '链接', tag: '标签' }[kind] || '条目';
+    const host = $('#modalHost'); host.innerHTML = '';
+    const scrim = document.createElement('div'); scrim.className = 'scrim';
+    const box = document.createElement('div'); box.className = 'dialog editor-dialog';
+
+    let extra = '';
+    if (kind === 'favset' || kind === 'tag') {
+      // 与右键「新建收藏/新建标签」一致：父级用下拉选择，不手输路径
+      const parents = kind === 'tag' ? tagParentOptions() : setParentOptions();
+      const current = m.parent || (String(d.name || '').includes('/')
+        ? String(d.name).replace(/\/[^/]*$/, '') : '');
+      if (current && !parents.some(p => p.v === current)) parents.push({ v: current, t: current });
+      extra = '<div class="field"><label>所属' + (kind === 'tag' ? '标签' : '收藏集') + '</label>' +
+        '<select class="f-parent">' + parents.map(p =>
+          `<option value="${esc(p.v)}"${p.v === current ? ' selected' : ''}>${esc(p.t)}</option>`).join('') +
+        '</select></div>';
+    } else if (kind === 'smart') {
+      extra = '<div class="field"><label>分组（用 / 表示层级，可留空）</label><input class="f-group" value="' + esc(d.group || m.group || '') + '" placeholder="例如 工作/交付"></div>' +
+        '<div class="field"><label>范围目录</label><input class="f-scope" value="' + esc(d.scope || cur(state.active).path) + '" placeholder="例如 D:/work"></div>' +
+        '<div class="field"><label>筛选条件</label>' +
+        '<div class="ed-outer"><span>组间逻辑</span><span class="seg" id="outerLogic">' +
+        '<button type="button" data-logic="all" class="' + (m.logic === 'all' ? 'on' : '') + '">全部满足</button>' +
+        '<button type="button" data-logic="any" class="' + (m.logic === 'any' ? 'on' : '') + '">任一满足</button></span></div>' +
+        '<div class="builder" id="builder"></div>' +
+        '<div class="builder-actions"><button type="button" class="ghost-btn" id="addRow">＋ 添加条件</button>' +
+        '<button type="button" class="ghost-btn" id="addGroup">＋ 添加条件组</button></div>' +
+        '<div class="preview-q" id="previewQ"></div></div>';
+    } else if (kind === 'link') {
+      extra = '<div class="field"><label>网址</label><input class="f-url" value="' + esc(d.url || '') + '" placeholder="https://…"></div>' +
+        '<div class="field"><label>分组</label><input class="f-group" value="' + esc(d.group || '') + '" placeholder="可选"></div>';
+    }
+
+    box.innerHTML = '<h3>' + (isNew ? '新建' : '编辑') + kindTitle + '</h3>' +
+      '<p class="ed-desc">名称、描述与颜色会在侧栏列表、详情与悬停信息中统一呈现。</p>' +
+      '<div class="field"><label>名称</label><input class="f-name" value="' + esc(d.name || '') + '" placeholder="输入名称"></div>' +
+      '<div class="field"><label>描述</label><textarea class="f-desc" placeholder="这个条目用于什么？">' + esc(m.desc || '') + '</textarea></div>' +
+      '<div class="field"><label>颜色</label><div class="swatches" id="swatches">' +
+      META_COLORS.map(c => '<button type="button" class="sw' + (String(m.color).toLowerCase() === c[1] ? ' on' : '') +
+        '" data-color="' + c[1] + '" title="' + c[0] + '" style="background:' + c[1] + '"></button>').join('') +
+      '<label class="custom-color">自定义 <input type="color" class="f-color-custom" value="' + esc(m.color || '#6b7280') + '"></label></div></div>' +
+      extra +
+      '<div class="dialog-actions">' + (isNew ? '' : '<button type="button" class="dbtn danger" id="delBtn">删除</button>') +
+      '<button type="button" class="dbtn" id="cancelBtn">取消</button>' +
+      '<button type="button" class="dbtn primary" id="okBtn">保存</button></div>';
+    host.appendChild(scrim); host.appendChild(box); host.classList.add('show');
+    const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+
+    scrim.onclick = close;
+    $('#cancelBtn', box).onclick = close;
+    $('#delBtn', box) && ($('#delBtn', box).onclick = async () => {
+      let r = { ok: true };
+      if (kind === 'favset') r = await call('deleteFavSet', id);
+      else if (kind === 'smart') r = await call('deleteSmart', id);
+      else if (kind === 'link') r = await call('deleteLink', id);
+      else if (kind === 'tag') r = await call('deleteTag', id);
+      else if (kind === 'fav') r = await call('removeFavorite', d.path || id);
+      if (r && r.ok) { await call('removeItemMeta', itemMetaKey(kind, id)); await refreshData(); toast('已删除'); close(); }
+      else toast((r && r.error) || '删除失败', 'error');
+    });
+
+    $$('.sw', box).forEach(btn => btn.onclick = () => {
+      $$('.sw', box).forEach(x => x.classList.remove('on'));
+      btn.classList.add('on');
+      $('.f-color-custom', box).value = btn.dataset.color;
+    });
+    $('.f-color-custom', box).oninput = (e) => {
+      $$('.sw', box).forEach(x => x.classList.toggle('on', x.dataset.color.toLowerCase() === e.target.value.toLowerCase()));
+    };
+
+    if (kind === 'smart') {
+      const draft = { scope: d.scope || '', logic: m.logic, groups: JSON.parse(JSON.stringify(m.groups || [])) };
+      const draw = () => {
+        const b = $('#builder', box); b.innerHTML = '';
+        draft.groups.forEach((g, gi) => {
+          const gd = document.createElement('div'); gd.className = 'cgroup';
+          gd.innerHTML = '<div class="cg-head"><span class="lb">条件组 ' + (gi + 1) + '</span>' +
+            '<span class="seg"><button type="button" data-glogic="and" class="' + (g.logic === 'and' ? 'on' : '') + '">AND</button>' +
+            '<button type="button" data-glogic="or" class="' + (g.logic === 'or' ? 'on' : '') + '">OR</button></span>' +
+            '<span class="spacer"></span><button type="button" class="mini" data-delgroup="' + gi + '">删除组</button></div>';
+          (g.rows || []).forEach((r, ri) => {
+            const fieldSel = '<select data-f="' + gi + '-' + ri + '">' + Object.keys(FIELDS).map(k =>
+              '<option value="' + k + '"' + (r.field === k ? ' selected' : '') + '>' + FIELDS[k].label + '</option>').join('') + '</select>';
+            const ops = (FIELDS[r.field] || FIELDS.name).ops;
+            const opSel = '<select data-o="' + gi + '-' + ri + '">' + ops.map(op =>
+              '<option value="' + op[0] + '"' + (r.op === op[0] ? ' selected' : '') + '>' + op[1] + '</option>').join('') + '</select>';
+            const val = r.field === 'type'
+              ? '<input value="—" disabled>'
+              : '<input data-v="' + gi + '-' + ri + '" value="' + esc(r.value) + '" placeholder="值">';
+            const row = document.createElement('div'); row.className = 'crow';
+            row.innerHTML = fieldSel + opSel + val +
+              '<button type="button" class="del" data-delrow="' + gi + '-' + ri + '" title="删除条件">' + ico('close', 'sm') + '</button>';
+            gd.appendChild(row);
+          });
+          b.appendChild(gd);
+        });
+        $$('[data-glogic]', b).forEach(btn => btn.onclick = () => {
+          const idx = $$('.cgroup', b).indexOf(btn.closest('.cgroup'));
+          draft.groups[idx].logic = btn.dataset.glogic; draw();
+        });
+        $$('[data-delgroup]', b).forEach(btn => btn.onclick = () => { draft.groups.splice(+btn.dataset.delgroup, 1); draw(); });
+        $$('[data-delrow]', b).forEach(btn => btn.onclick = () => {
+          const parts = btn.dataset.delrow.split('-').map(Number);
+          draft.groups[parts[0]].rows.splice(parts[1], 1); draw();
+        });
+        $$('[data-f]', b).forEach(sel => sel.onchange = () => {
+          const parts = sel.dataset.f.split('-').map(Number);
+          draft.groups[parts[0]].rows[parts[1]] = { field: sel.value, op: FIELDS[sel.value].ops[0][0], value: '' };
+          draw();
+        });
+        $$('[data-o]', b).forEach(sel => sel.onchange = () => {
+          const parts = sel.dataset.o.split('-').map(Number);
+          draft.groups[parts[0]].rows[parts[1]].op = sel.value;
+        });
+        $$('[data-v]', b).forEach(inp => inp.oninput = () => {
+          const parts = inp.dataset.v.split('-').map(Number);
+          draft.groups[parts[0]].rows[parts[1]].value = inp.value;
+          updatePreview();
+        });
+        updatePreview();
+      };
+      const updatePreview = () => {
+        const q = smartQuery({ logic: draft.logic, groups: draft.groups });
+        $('#previewQ', box).textContent = q || '（无条件，匹配全部）';
+      };
+      $$('#outerLogic button', box).forEach(btn => btn.onclick = () => {
+        draft.logic = btn.dataset.logic;
+        $$('#outerLogic button', box).forEach(x => x.classList.toggle('on', x === btn));
+        updatePreview();
+      });
+      $('#addRow', box).onclick = () => {
+        if (!draft.groups.length) draft.groups.push({ logic: 'and', rows: [] });
+        draft.groups[0].rows.push({ field: 'name', op: 'contains', value: '' }); draw();
+      };
+      $('#addGroup', box).onclick = () => {
+        draft.groups.push({ logic: 'and', rows: [{ field: 'name', op: 'contains', value: '' }] }); draw();
+      };
+      draw();
+      box._smartDraft = () => draft;
+    }
+
+    $('#okBtn', box).onclick = async () => {
+      const name = $('.f-name', box).value.trim();
+      if (!name) { $('.f-name', box).focus(); return; }
+      const desc = $('.f-desc', box).value.trim();
+      const color = $('.f-color-custom', box).value;
+      const parent = $('.f-parent', box) ? $('.f-parent', box).value.trim() : '';
+      const metaOut = Object.assign({}, m, { desc, color, parent, created: m.created });
+      let savedId = id, ok = true, err = '';
+
+      if (kind === 'favset') {
+        let finalName = name;
+        if (parent && !name.includes('/')) finalName = parent + '/' + name;
+        if (!isNew && finalName !== id) {
+          const r = await call('renameFavSet', id, finalName);
+          ok = r && r.ok; err = r && r.error;
+        } else if (isNew || finalName !== id) {
+          const r = await call('setFavSet', finalName, isNew ? '[]' : JSON.stringify(state.data.favSets[id] || []));
+          ok = r && r.ok; err = r && r.error;
+        }
+        savedId = finalName;
+      } else if (kind === 'fav') {
+        if (!isNew && name !== (d.name || '')) {
+          const r = await call('renameFavorite', d.path || id, name);
+          ok = r && r.ok; err = r && r.error;
+        }
+      } else if (kind === 'tag') {
+        let finalName = name;
+        if (parent && !name.includes('/')) finalName = parent + '/' + name;
+        if (isNew) {
+          const r = await call('createTag', finalName, color);
+          ok = r && r.ok; err = r && r.error;
+        } else {
+          if (finalName !== id) {
+            const r = await call('renameTag', id, finalName);
+            ok = r && r.ok; err = r && r.error;
+          }
+          if (ok) { const r = await call('setTagColor', finalName, color); ok = r && r.ok; err = r && r.error; }
+        }
+        if (ok) { const r = await call('setTagNote', finalName, desc); ok = r && r.ok; err = r && r.error; }
+        savedId = finalName;
+      } else if (kind === 'smart') {
+        const draft = box._smartDraft ? box._smartDraft() : { logic: m.logic, groups: m.groups };
+        const q = smartQuery(draft);
+        metaOut.groups = draft.groups; metaOut.logic = draft.logic;
+        const scope = $('.f-scope', box).value.trim();
+        const group = $('.f-group', box) ? $('.f-group', box).value.trim() : '';
+        metaOut.group = group;
+        const r = await call('saveSmart', name, scope, q, isNew ? '' : id, group);
+        ok = r && r.ok; err = r && r.error;
+        if (r && r.smart && r.smart.id) savedId = r.smart.id;
+      } else if (kind === 'link') {
+        const url = $('.f-url', box).value.trim();
+        const group = $('.f-group', box).value.trim();
+        const r = isNew
+          ? await call('addLink', url, name, desc, '[]', group)
+          : await call('updateLink', id, name, url, desc, '[]', group);
+        ok = r && r.ok; err = r && r.error;
+        if (r && r.link && r.link.id) savedId = r.link.id;
+      }
+
+      if (!ok) { toast(err || '保存失败', 'error'); return; }
+      if (!isNew && savedId !== id) await call('removeItemMeta', itemMetaKey(kind, id));
+      if (kind !== 'tag') await setMeta(kind, savedId, metaOut);
+      else await setMeta(kind, savedId, Object.assign({}, metaOut, { desc: '', color: '' }));
+      await refreshData();
+      toast('已保存');
+      close();
+    };
+  }
+
+  function promptNewFavSet() { openItemEditor('favset', null, { name: '' }, {}); }
+  function promptNewTag() { openItemEditor('tag', null, { name: '' }, {}); }
+  function promptNewSmart() { openItemEditor('smart', null, { name: '', scope: cur(state.active).path }, {}); }
+  function promptSmart(s) { openItemEditor('smart', s.id, s, getMeta('smart', s.id)); }
+  function promptNewLink() { openItemEditor('link', null, { name: '', url: '' }, {}); }
+  function promptLink(l) { openItemEditor('link', l.id, l, getMeta('link', l.id)); }
+  function promptTagColor(name) {
+    const swatches = ['#6b7280', '#FF453A', '#34C759', '#FF9F0A', '#5E5CE6', '#FF375F', '#30D158', '#8E93A3'];
+    const menu = $('#contextMenu');
+    menu.innerHTML = ''; menu.classList.add('swatch-menu');
+    // 纯色块，无标题文字
+    const row = document.createElement('div'); row.className = 'swatch-row';
+    swatches.forEach((c) => {
+      const b = document.createElement('button'); b.className = 'swatch'; b.style.background = c; b.title = c;
+      b.onclick = () => { menu.style.display = 'none'; call('setTagColor', name, c).then(() => toast('已改颜色')); };
+      row.appendChild(b);
+    });
+    menu.appendChild(row);
+    placeMenu(menu, _treeMenuPos.x, _treeMenuPos.y, 220);
+    // 与目录色板同理：菜单项节点已被清空，抑制本次点击的自动关闭
+    _suppressDocClick = true;
+    setTimeout(() => { _suppressDocClick = false; }, 0);
+  }
+
+  /* ---------- 标签管理 ---------- */
+  function openTagManager() {
+    const host = $('#modalHost'); host.innerHTML = '';
+    const scrim = document.createElement('div'); scrim.className = 'scrim';
+    const dlg = document.createElement('div'); dlg.className = 'dialog';
+    const tags = state.data.tags || [];
+    dlg.innerHTML = '<h3>标签管理</h3>' +
+      '<div class="tagmgr-list">' + (tags.length ? tags.map(t => {
+        const color = (state.data.tagDefs[t.name] || {}).color || '#6b7280';
+        const note = (state.data.tagDefs[t.name] || {}).note || '';
+        return `<div class="tagmgr-item" data-name="${esc(t.name)}">` +
+          `<span class="tag-dot" style="background:${esc(color)}"></span>` +
+          `<span class="tn-label">${esc(t.name)} · ${t.count} 项</span>` +
+          `<span style="font-size:11px;color:var(--text-3)">${esc(note)}</span></div>`;
+      }).join('') : '<div style="color:var(--text-3);font-size:12px">暂无标签</div>') + '</div>' +
+      '<div class="dialog-actions"><button class="dbtn ghost close">关闭</button>' +
+      '<button class="dbtn primary newtag">新建标签</button></div>';
+    host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
+    const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+    $('.close', dlg).addEventListener('click', close); scrim.addEventListener('click', close);
+    $$('.tagmgr-item', dlg).forEach((it) => it.addEventListener('click', () => openTagEditor(it.dataset.name, close)));
+    $('.newtag', dlg).addEventListener('click', () => openTagEditor(null, close));
+  }
+  function openTagEditor(name, back) {
+    const tag = name ? (state.data.tagDefs[name] || {}) : {};
+    openDialog({ title: name ? '编辑标签' : '新建标签', desc: '名称（/ 表示层级）：',
+      value: name || '',
+      onOk: async (val) => {
+        if (!val.trim()) { toast('名称不能为空', 'warn'); return; }
+        if (!name) { const r = await call('createTag', val, ''); if (r && r.ok) toast('已创建'); else toast((r && r.error) || '失败', 'error'); }
+        else if (val !== name) { const r = await call('renameTag', name, val); if (r && r.ok) toast('已重命名'); else toast((r && r.error) || '失败', 'error'); }
+      } });
+  }
+
+  /* ---------- 智能/体检/导入导出/帮助 ---------- */
+  function saveCurrentAsSmart() {
+    openDialog({ title: '存为智能文件夹', desc: '名称：', value: '智能文件夹',
+      onOk: async (name) => {
+        await call('saveSmart', name, cur(state.active).path, '', '');
+        toast('已保存智能文件夹');
+      } });
+  }
+  function openHealth() {
+    call('healthCheck').then((r) => {
+      const issues = (r && r.issues) || [];
+      const host = $('#modalHost'); host.innerHTML = '';
+      const scrim = document.createElement('div'); scrim.className = 'scrim';
+      const dlg = document.createElement('div'); dlg.className = 'dialog';
+      dlg.innerHTML = '<h3>体检：失效记录</h3>' +
+        (issues.length ? '<div class="tagmgr-list">' + issues.map((it, i) =>
+          `<label class="tagmgr-item"><input type="checkbox" class="hk" data-i="${i}" checked>` +
+          `<span>[${esc(it.type)}] ${esc(it.path)}</span><span style="margin-left:auto;font-size:11px">${esc(it.owner)}</span></label>`
+        ).join('') + '</div>' : '<div style="color:var(--text-3);font-size:12px">未发现失效记录</div>') +
+        '<div class="dialog-actions"><button class="dbtn ghost close">关闭</button>' +
+        '<button class="dbtn danger clean">清理所选记录</button></div>';
+      host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
+      const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+      $('.close', dlg).addEventListener('click', close); scrim.addEventListener('click', close);
+      $('.clean', dlg).addEventListener('click', async () => {
+        const sel = $$('.hk:checked', dlg).map((c) => issues[+c.dataset.i]);
+        if (!sel.length) { toast('未选择', 'warn'); return; }
+        const res = await call('cleanHealth', JSON.stringify(sel));
+        toast(res && res.ok ? '已清理记录（未删文件）' : '清理失败', res && res.ok ? '' : 'error');
+        close();
+      });
+      window._fm_health_issues = issues;
+    });
+  }
+  function openExport() {
+    openDialog({ title: '导出快照', desc: '保存路径（JSON，可留空用默认名）：', value: '',
+      onOk: async (val) => {
+        const path = val.trim() || (boot.home + '/filemap_snapshot.json');
+        const r = await call('exportSnapshot', path);
+        toast(r && r.ok ? '已导出：' + path : ((r && r.error) || '导出失败'), r && r.ok ? '' : 'error');
+      } });
+  }
+  function openHandbook(fmt) {
+    const ext = fmt === 'html' ? 'html' : 'md';
+    openDialog({ title: '导出目录手册', desc: '保存路径（' + ext + '，可留空用默认名）：', value: '',
+      onOk: async (val) => {
+        const path = val.trim() || (boot.home + '/filemap_handbook.' + ext);
+        const r = await call('exportHandbook', path, ext);
+        toast(r && r.ok ? '已导出：' + path : ((r && r.error) || '导出失败'), r && r.ok ? '' : 'error');
+      } });
+  }
+  function openImport() {
+    openDialog({ title: '导入快照', desc: '快照文件路径：', value: '',
+      onOk: async (val) => {
+        if (!val.trim()) { toast('请输入路径', 'warn'); return; }
+        openDialog({ title: '导入方式', desc: '输入 merge（合并）或 replace（整体替换）：', value: 'merge',
+          onOk: async (mode) => {
+            const r = await call('importSnapshot', val.trim(), (mode || 'merge').trim());
+            toast(r && r.ok ? '导入成功' : ((r && r.error) || '导入失败'), r && r.ok ? '' : 'error');
+          } });
+      } });
+  }
+  /* ---------- 新建文件 / 批量重命名 ---------- */
+  function openNewFile() {
+    const types = state.data.newFileTypes || [];
+    const host = $('#modalHost'); host.innerHTML = '';
+    const scrim = document.createElement('div'); scrim.className = 'scrim';
+    const dlg = document.createElement('div'); dlg.className = 'dialog';
+    dlg.innerHTML = '<h3>新建文件</h3><p>选择类型：</p>' +
+      '<div class="newfile-grid">' + types.map((t, i) =>
+        `<button class="dbtn ghost nf-type" data-ext="${esc(t.ext)}">${esc(t.label)} (.${esc(t.ext)})</button>`
+      ).join('') + '</div>' +
+      '<div class="dialog-actions"><button class="dbtn ghost close">取消</button></div>';
+    host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
+    const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+    $('.close', dlg).addEventListener('click', close); scrim.addEventListener('click', close);
+    $$('.nf-type', dlg).forEach((b) => b.addEventListener('click', async () => {
+      if (denyVirtualWrite('新建文件')) { close(); return; }
+      const r = await call('newFile', cur(state.active).path, b.dataset.ext, '');
+      toast(r && r.ok ? '已新建' : ((r && r.error) || '失败'), r && r.ok ? '' : 'error');
+      close();
+    }));
+  }
+  function openBatchRename() {
+    const paths = selectedPaths();
+    if (paths.length < 1) { toast('请先选择要重命名的文件', 'warn'); return; }
+    const host = $('#modalHost'); host.innerHTML = '';
+    const scrim = document.createElement('div'); scrim.className = 'scrim';
+    const dlg = document.createElement('div'); dlg.className = 'dialog';
+    dlg.innerHTML = '<h3>批量重命名</h3><p>每行一个新名称（按当前顺序一一对应）：</p>' +
+      '<textarea class="bn-names" rows="' + Math.min(12, paths.length + 1) + '" style="width:100%;font:inherit;padding:8px">' +
+      paths.map((p) => fileName(p)).join('\n') + '</textarea>' +
+      '<div class="bn-preview" style="font-size:11px;color:var(--text-3);margin-top:8px;max-height:120px;overflow:auto"></div>' +
+      '<div class="dialog-actions"><button class="dbtn ghost close">取消</button>' +
+      '<button class="dbtn ghost preview">预览</button>' +
+      '<button class="dbtn primary apply">应用</button></div>';
+    host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
+    const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+    $('.close', dlg).addEventListener('click', close); scrim.addEventListener('click', close);
+    const buildPairs = () => {
+      const names = $('.bn-names', dlg).value.split('\n').map(s => s.trim());
+      return paths.map((p, i) => [p, names[i] || '']);
+    };
+    $('.preview', dlg).addEventListener('click', async () => {
+      const r = await call('previewBatchRename', JSON.stringify(buildPairs()));
+      const pv = $('.bn-preview', dlg);
+      if (!r) return;
+      pv.innerHTML = (r.errors || []).length
+        ? '<span style="color:var(--red)">' + esc(r.errors.join('；')) + '</span>'
+        : '✓ ' + (r.plan || []).length + ' 项无冲突';
+    });
+    $('.apply', dlg).addEventListener('click', async () => {
+      const r = await call('applyBatchRename', JSON.stringify(buildPairs()));
+      toast(r && r.ok ? ('已重命名 ' + r.count + ' 项') : ((r && r.error) || '重命名失败'),
+            r && r.ok ? '' : 'error');
+      if (r && r.ok) close();
+    });
+  }
+  function openHelp() {
+    const host = $('#modalHost'); host.innerHTML = '';
+    const scrim = document.createElement('div'); scrim.className = 'scrim';
+    const dlg = document.createElement('div'); dlg.className = 'dialog';
+    dlg.innerHTML = '<h3>FileMap · 帮助与快捷键</h3>' +
+      '<pre class="viewer-text">' + [
+        '核心价值：命名层级标签 · 智能搜索 · 虚拟链接',
+        '',
+        'F2 重命名   F3 快速查看   F5 刷新   F7 新建文件夹   F9 搜索',
+        'Delete 删除到回收站   Enter 打开/进入（带提示）',
+        'Ctrl+C/X/V 复制/移动/粘贴   Ctrl+. 隐藏文件   Ctrl+Shift+L 切换主题',
+        'Alt+G 地址栏原位编辑路径   Alt+←/→/↑ 后退/前进/上级   ↑/↓ 选择   T 打标签   Esc 退出聚合视图',
+        '地址栏：点路径文字跳转，点每段右侧箭头列出子文件夹；点编辑图标或空白处原地改路径，点「前往」或回车前往。',
+        '地址栏按钮：编辑路径 · 浏览选择文件夹 · 系统文件管理器打开 · 复制完整路径 · 上级（上级请用导航栏按钮）。',
+        '文件右键「复制完整路径」可复制选中项全路径（Ctrl+Alt+I）。',
+        '过滤语法：a&b 同时含 / a;b 任一含 / ~x 排除（Ctrl+Enter 可作用于两栏）。',
+        '',
+        '侧栏：收藏集 / 智能文件夹 / 最近文档 / 链接 / 标签五区；右键可新增/改名/删除，文件拖到收藏集或标签节点可归类。',
+        '多标签页：右键 → 标签颜色 → 直接点色块改色（无需弹框）。',
+        '更多菜单（⋯）：标签管理、体检、导入导出、字号、终端。',
+        '查询语法：子串 · *.py · ext:py · size:>10mb · type:file · tag:用例 · re:正则 · date:>2024-01-01',
+      ].join('\n') + '</pre>' +
+      '<div class="dialog-actions"><button class="dbtn primary close">知道了</button></div>';
+    host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
+    const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+    $('.close', dlg).addEventListener('click', close); scrim.addEventListener('click', close);
+  }
+  function maybeOnboarding() {
+    if (boot && boot.onboardingSeen) return;
+    setTimeout(() => {
+      toast('① 给文件打命名层级标签，跨目录一秒找齐');
+      setTimeout(() => toast('② 智能搜索：ext / size / tag / 正则组合'), 700);
+      setTimeout(() => toast('③ 把网页拖进来变成虚拟链接，不落磁盘'), 1400);
+      fire('setOnboardingSeen');
+    }, 500);
+  }
+
+  // setShowHidden 无 result，fire 传的是布尔键（api 端按 truthy 处理 boolean）——修正为显式布尔
+  const _fire = fire;
+  fire = function (name, ...args) {
+    if (name === 'setShowHidden') {
+      if (api && typeof api.setShowHidden === 'function') api.setShowHidden(!!args[0]);
+      return;
+    }
+    if (name === 'setTheme' || name === 'setActivePane') {
+      if (api && typeof api[name] === 'function') api[name](args[0]);
+      return;
+    }
+    return _fire(name, ...args);
+  };
+
+  document.addEventListener('DOMContentLoaded', () => {
+    init().catch((err) => { setStatus('初始化失败：' + err); console.error(err); });
+  });
+})();
