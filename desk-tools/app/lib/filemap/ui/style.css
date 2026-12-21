@@ -73,17 +73,15 @@
 
 /* 苹果风格与明暗主题已移入「视图」菜单的勾选项（.mi-check），不再有右上角主题按钮。 */
 
-/* ---------- 快捷入口行：纯图标，无文字 ---------- */
+/* ---------- 快捷入口：已并入 sharedbar 同一行，作为首组（原独立第二行已移除） ---------- */
 .quickbar {
-  height: 38px; flex: 0 0 38px;
-  display: flex; align-items: center; gap: 4px;
-  padding: 0 12px;
-  background: var(--panel-2);
-  border-bottom: 1px solid var(--line);
+  grid-column: 1;
+  width: 100%; min-width: 0;
+  display: flex; align-items: center;
   overflow-x: auto; scrollbar-width: none;
 }
 .quickbar::-webkit-scrollbar { display: none; }
-.quick-chips { display: flex; align-items: center; gap: 3px; }
+.quick-chips { display: flex; align-items: center; gap: 3px; flex-wrap: nowrap; }
 .quick-sep { width: 1px; height: 18px; background: var(--line); margin: 0 6px; flex: 0 0 1px; }
 .quick-chip {
   width: 30px; height: 30px; padding: 0; flex: 0 0 30px;
@@ -106,14 +104,102 @@
 .quick-chip.place-chip.active .pic { color: inherit; }
 /* 盘符快捷入口：与用户目录同样扁平，仅保留磁盘图标 + 小号字母；盘符由系统实际挂载动态生成 */
 .quick-chip.place-chip.is-drive {
-  gap: 0; padding: 0;
-  border-color: var(--line-soft); background: transparent; color: var(--text-3);
+  gap: 5px; padding: 0 8px;
+  border-color: var(--line-soft); background: var(--panel); color: var(--text-2);
 }
 .quick-chip.place-chip.is-drive:hover { background: var(--panel-3); border-color: var(--line); color: var(--text); }
 .quick-chip.place-chip.is-drive.active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
-.quick-chip.place-chip.is-drive .drive-letter {
-  font-size: 12px; font-weight: 600; line-height: 1; letter-spacing: .02em; color: inherit;
+.quick-chip.place-chip.is-drive .drive-dot {
+  width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft);
 }
+.quick-chip.place-chip.is-drive .drive-letter {
+  font-size: 11.5px; font-weight: 600; line-height: 1; letter-spacing: .01em; color: inherit;
+}
+/* 盘符超出固定预算时折叠为 +N；仍属于位置区，不占用路径操作列 */
+.quick-chip.place-chip.is-drive.quick-drive-more {
+  background: var(--accent-soft); border-color: var(--accent-line);
+  color: var(--accent); font-size: 11px; font-weight: 700;
+}
+.quick-chip.place-chip.is-drive.quick-drive-more::after {
+  content: "▾"; margin-left: 2px; font-size: 9px; line-height: 1;
+}
+
+/* ---------- 共享工具栏：全窗口唯一一套，自动作用于当前激活栏 ----------
+   信息架构（固定锚点）：
+   位置区（固定预算）｜路径操作（固定 176px）｜留白｜视图/检索｜窗口工具。
+   盘符数量变化只在位置区内部折叠，绝不推动路径操作列。 */
+.sharedbar {
+  --sb-loc-w: 420px;
+  --sb-nav-w: 152px;
+  --sb-org-w: 420px;
+  --sb-tools-w: 220px;
+  height: 40px; flex: 0 0 40px;
+  display: grid;
+  grid-template-columns:
+    minmax(0, var(--sb-loc-w)) 1px var(--sb-nav-w)
+    minmax(0, 1fr) var(--sb-org-w) var(--sb-tools-w);
+  align-items: center;
+  padding: 0 12px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+  /* 下拉浮层必须高于工作区：提高本层 z-index，避免被后续绘制的 .workspace 覆盖 */
+  position: relative; z-index: 15;
+}
+@media (max-width: 1180px) {
+  .sharedbar { --sb-loc-w: 320px; --sb-org-w: 340px; --sb-tools-w: 200px; }
+}
+@media (max-width: 900px) {
+  .sharedbar { --sb-loc-w: 240px; --sb-org-w: 260px; --sb-tools-w: 170px; }
+}
+@media (max-width: 760px) {
+  .sharedbar { --sb-loc-w: 200px; --sb-org-w: 200px; --sb-tools-w: 140px; }
+  .sb-tools [data-sbquick="term"] { display: none; }
+}
+.sb-group { display: flex; align-items: center; gap: 1px; min-width: 0; }
+.sb-group[data-sb="nav"] { grid-column: 3; justify-content: flex-start; }
+.sb-sep { grid-column: 2; width: 1px; height: 18px; background: var(--line); justify-self: center; }
+.sb-spacer { grid-column: 4; min-width: 0; }
+.sb-org,
+.sb-tools { position: relative; display: flex; align-items: center; min-width: 0; height: 100%; }
+.sb-org { grid-column: 5; gap: 8px; padding-left: 12px; }
+.sb-tools { grid-column: 6; gap: 1px; padding-left: 8px; justify-content: flex-end; }
+.sb-org::before,
+.sb-tools::before {
+  content: ""; position: absolute; left: 0; top: 11px; bottom: 11px;
+  width: 1px; background: var(--line); pointer-events: none;
+}
+.sb-filter { flex: 1 1 auto; min-width: 0; margin: 0; }
+/* 视图三态分段：选中态用 accent 淡底 + 强调色，与菜单勾选一致 */
+.sb-group[data-sb="view"] {
+  gap: 2px; padding: 2px; flex: 0 0 auto;
+  border-radius: 9px; background: var(--panel-3);
+}
+.view-seg {
+  width: 28px; height: 24px; padding: 0; border-radius: 7px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: var(--radius);
+  background: transparent; color: var(--text-3); cursor: pointer;
+  transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.view-seg:hover { background: var(--panel-3); color: var(--text); }
+.view-seg.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+.view-seg .ic svg { width: 16px; height: 16px; }
+/* ＋ / ··· 下拉 */
+.sb-menu-anchor { position: relative; }
+.sb-dropdown {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 90;
+  min-width: 220px; padding: 5px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-pop);
+}
+.sb-dropdown[hidden] { display: none; }
+.sb-dropdown .mi { display: flex; align-items: center; gap: 9px; min-height: 28px; padding: 0 9px; border-radius: var(--radius); font-size: 12px; color: var(--text); cursor: pointer; }
+.sb-dropdown .mi:hover { background: var(--accent-soft); color: var(--accent); }
+.sb-dropdown .mi .mk { margin-left: auto; font-size: 10.5px; color: var(--text-3); }
+.sb-dropdown .mi .mi-check { margin-left: auto; color: var(--accent); font-size: 11px; }
+.sb-dropdown .mi .mi-check + .mk { margin-left: 8px; }
+.sb-dropdown .msep { height: 1px; background: var(--line); margin: 4px 6px; }
 
 /* ---------- 工作区 ---------- */
 .workspace { flex: 1; display: flex; min-height: 0; background: var(--panel); }
@@ -279,6 +365,7 @@
 /* 多标签：扁平轻轮廓，最多三行，超长省略 */
 .tabbar {
   --tab-per-row: 4;
+  position: relative;
   display: flex; flex-wrap: wrap; align-content: flex-start; gap: 3px;
   min-height: 34px; max-height: 104px; flex: 0 0 auto;
   padding: 4px 5px 0; overflow: hidden;
@@ -392,6 +479,10 @@
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
 }
 .nav-btn .nb-ic { display: inline-flex; }
+.nav-btn .nb-ic svg {
+  width: 16px; height: 16px; fill: none; stroke: currentColor;
+  stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
 .nav-btn.icon-only { width: 28px; padding: 0; gap: 0; }
 .nav-btn:hover { background: var(--panel-3); color: var(--text); }
 .nav-btn:disabled { opacity: .35; cursor: default; }
@@ -399,10 +490,10 @@
 .nav-btn.spin { animation: spin .5s var(--ease-out); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .filter-box {
-  height: 26px; flex: 0 1 380px; min-width: 180px;
-  display: flex; align-items: center; gap: 5px;
-  padding: 0 7px; margin-left: auto;
-  border: 1px solid var(--line); border-radius: var(--radius);
+  height: 28px; flex: 1 1 auto; min-width: 180px;
+  display: flex; align-items: center; gap: 6px;
+  padding: 0 10px; margin-left: auto;
+  border: 1px solid var(--line); border-radius: 9px;
   background: var(--panel);
 }
 /* 聚焦时不变蓝、不画任何焦点轮廓：输入区与外部容器融为一体 */
@@ -413,7 +504,7 @@
   flex: 1; min-width: 0; height: 24px;
   border: 0 !important; outline: 0 !important; box-shadow: none !important;
   -webkit-appearance: none; appearance: none;
-  background: transparent; color: var(--text); font-size: 11px;
+  background: transparent; color: var(--text); font-size: 12px;
 }
 /* WebView2 会在聚焦 text input 时画蓝色 focus ring，强制清除 */
 .filter-input:focus, .filter-input:focus-visible {
@@ -428,6 +519,19 @@
 .filter-scope .ic svg { width: 13px; height: 13px; }
 /* 递归开关不再用蓝色块，改用更深图标色区分，避免过滤框里出现蓝色块 */
 .filter-scope.on { color: var(--text); background: var(--panel-3); }
+/* 高级过滤（F9 搜索窗口）入口：与 filter-scope 同款图标按钮 */
+.filter-adv { border: 0; background: transparent; color: var(--text-3); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 2px; border-radius: 4px; }
+.filter-adv:hover { color: var(--accent); background: var(--accent-soft); }
+.filter-adv svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+/* 排序按钮双箭头图标 */
+.sb-sort-ic { display: inline-flex; }
+.sb-sort-ic svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+/* 最近文档聚合入口：整行可点，与树节点区分（无折叠箭头） */
+.recent-aggregate { cursor: pointer; }
+.recent-aggregate .tw { display: none; }
+.recent-aggregate:hover { background: var(--panel-3); color: var(--text); }
+.recent-aggregate .sec-add { visibility: hidden; }
+.recent-aggregate:hover .sec-add { visibility: visible; }
 
 /* 列表头与文件列表 */
 .list-head {
@@ -439,10 +543,13 @@
   border-bottom: 1px solid var(--line);
 }
 .col-size, .col-time { text-align: right; }
-/* 列头排序：扁平、无蓝色，仅用箭头与文字深浅表达当前排序列 */
-.list-head [data-sort-key] { cursor: pointer; user-select: none; }
+/* 列头排序：箭头绝对定位到列右缘，不占文本流，避免右对齐列内缩 9px 造成错位 */
+.list-head [data-sort-key] { cursor: pointer; user-select: none; position: relative; padding-right: 11px; }
 .list-head [data-sort-key]:hover { color: var(--text); }
-.list-head [data-sort-key]::after { content: ''; display: inline-block; width: 9px; text-align: center; font-size: 9px; color: var(--text-2); }
+.list-head [data-sort-key]::after {
+  content: ''; position: absolute; right: 0; top: 50%; transform: translateY(-50%);
+  width: 9px; text-align: center; font-size: 9px; line-height: 1; color: var(--text-2);
+}
 .list-head [data-sort="asc"]::after { content: '↑'; }
 .list-head [data-sort="desc"]::after { content: '↓'; }
 .file-list {
@@ -509,6 +616,92 @@
 .file-list.grid-view .row .r-name .type-badge { min-width: 30px; height: 24px; font-size: 10px; }
 .file-list.grid-view .row .r-name .label { flex: none; width: 100%; max-width: 100%; font-size: 12px; }
 .file-list.grid-view .row .r-size, .file-list.grid-view .row .r-time { display: none; }
+/* 画廊（Cover Flow）视图：横向大图标带，选中项居中放大，信息条置底。
+   仅用语义令牌，3D 质感在 apple.css 中增强；骨架对标准皮肤同样可用。 */
+.file-list.gallery-view {
+  display: flex; align-items: center; gap: 0;
+  padding: 18px 0 46px; overflow-x: auto; overflow-y: hidden;
+  perspective: 1200px;
+}
+.file-list.gallery-view .row {
+  flex: 0 0 124px; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 10px; height: 150px; margin: 0 -18px;
+  border: 1px solid var(--line); text-align: center; cursor: pointer;
+  transform: rotateY(26deg) scale(.82); transform-origin: center center;
+  transition: transform 240ms var(--ease-out), opacity 240ms var(--ease-out);
+  opacity: .68; z-index: 1;
+}
+.file-list.gallery-view .row:hover { transform: rotateY(14deg) scale(.9); opacity: .9; z-index: 2; }
+.file-list.gallery-view .row.selected {
+  transform: rotateY(0) scale(1.1); opacity: 1; z-index: 3;
+  border-color: var(--accent-line); background: var(--panel);
+}
+.file-list.gallery-view .row .r-name {
+  flex-direction: column; gap: 10px; width: 100%; min-width: 0;
+}
+.file-list.gallery-view .row .fico { width: 40px; height: 40px; }
+.file-list.gallery-view .row .fico .ic svg { width: 32px; height: 32px; }
+.file-list.gallery-view .row .r-name .label {
+  flex: none; width: 100%; max-width: 100%; font-size: 11px;
+}
+.file-list.gallery-view .row .r-size, .file-list.gallery-view .row .r-time { display: none; }
+.file-list.gallery-view .list-more { flex: 0 0 110px; margin: 0 8px; }
+/* 空格 Quick Look 全屏速览：遮罩 + 居中卡片（布局用令牌，材质在 apple.css 增强） */
+.quicklook-host {
+  position: fixed; inset: 0; z-index: 80;
+  display: none; align-items: center; justify-content: center;
+  background: var(--overlay); padding: 24px;
+}
+.quicklook-host.show { display: flex; animation: ql-scrim-in 180ms var(--ease-out); }
+/* 入场动画不带 opacity：即使动画被打断/在合成器冻结的宿主里，内容也始终可读。 */
+@keyframes ql-scrim-in { from { background: var(--overlay); } to { background: var(--overlay); } }
+.quicklook-host .ql-card {
+  position: relative; width: min(680px, 92vw); max-height: 86vh;
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-pop);
+  animation: ql-card-in 220ms var(--ease-out);
+}
+@keyframes ql-card-in { from { transform: scale(.96) translateY(8px); } to { transform: none; } }
+.quicklook-host .ql-close {
+  position: absolute; top: 10px; right: 10px; width: 26px; height: 26px;
+  display: grid; place-items: center; border: 0; border-radius: 50%;
+  background: transparent; color: var(--text-2); z-index: 2; cursor: pointer;
+  -webkit-appearance: none; appearance: none;
+}
+.quicklook-host .ql-close:hover { background: var(--panel-3); color: var(--text); }
+.quicklook-host .ql-close .ic svg { width: 15px; height: 15px; }
+.quicklook-host .ql-head {
+  padding: 26px 24px 14px; text-align: center;
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.quicklook-host .ql-ico {
+  width: 64px; height: 64px; display: grid; place-items: center;
+  border-radius: var(--radius-lg); border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--text-2);
+  font-size: 9px; font-weight: 800; letter-spacing: .02em;
+}
+.quicklook-host .ql-ico.dir { color: var(--accent); }
+.quicklook-host .ql-ico .ic svg { width: 34px; height: 34px; }
+.quicklook-host .ql-head h3 { margin: 0; font-size: 16px; letter-spacing: -.01em; word-break: break-all; }
+.quicklook-host .ql-head p { margin: 0; font-size: 11px; color: var(--text-3); word-break: break-all; }
+.quicklook-host .ql-meta {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 18px;
+  padding: 10px 24px; font-size: 11px; color: var(--text-3);
+  border-bottom: 1px solid var(--line-soft);
+}
+.quicklook-host .ql-meta b { color: var(--text-2); font-weight: 600; }
+.quicklook-host .ql-body { padding: 14px 20px; overflow: auto; min-height: 90px; flex: 1 1 auto; }
+.quicklook-host .ql-text {
+  margin: 0; font-family: ui-monospace, Consolas, "Microsoft YaHei", monospace;
+  font-size: 11px; line-height: 1.7; color: var(--text-2); white-space: pre-wrap; word-break: break-all;
+}
+.quicklook-host .ql-image { display: block; max-width: 100%; max-height: 52vh; margin: 0 auto; object-fit: contain; }
+.quicklook-host .ql-actions {
+  display: flex; justify-content: flex-end; gap: 8px;
+  padding: 12px 20px; border-top: 1px solid var(--line-soft);
+}
 /* 橡皮筋框选 */
 .rubber-band {
   position: fixed; display: none; z-index: 90; pointer-events: none;
@@ -600,13 +793,20 @@
 .submenu .mi .mi-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .submenu .menu-head { color: var(--text-3); font-size: 10px; letter-spacing: .04em; }
 .submenu .mi.active-hover { background: var(--accent); color: var(--accent-text); }
-.submenu .nf-ext {
-  min-width: 34px; height: 18px; padding: 0 4px;
+.submenu .nf-ext,
+.newfile-grid .nf-ext {
+  width: 34px; height: 20px; flex: 0 0 34px; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
-  border: 1px solid var(--line-strong); border-radius: 4px;
-  font-size: 9px; font-weight: 700; letter-spacing: .02em; color: var(--accent);
+  border: 0; border-radius: 5px;
+  background: var(--panel-3); color: var(--text-2);
+  font-size: 9px; font-weight: 700; letter-spacing: .01em; line-height: 1;
 }
-.submenu .mi.active-hover .nf-ext { border-color: var(--accent-text); color: var(--accent-text); }
+.submenu .mi.active-hover .nf-ext { opacity: .9; }
+.newfile-grid .nf-type {
+  display: flex; align-items: center; justify-content: flex-start; gap: 9px;
+  min-width: 0; text-align: left;
+}
+.newfile-grid .nf-type span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 点击式选择器（打标签 / 添加到收藏）：标题栏 + 关闭按钮 + 搜索 + 列表 + 底栏 */
 .submenu.picker-menu {
   min-width: 244px; max-width: 320px; max-height: 460px;
@@ -792,10 +992,18 @@
 .preview-q { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); font: 11px/1.6 ui-monospace, "SF Mono", Consolas, monospace; color: var(--accent); word-break: break-all; min-height: 30px; }
 .ed-outer { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 11px; color: var(--text-2); }
 .search-win { width: 720px; max-width: 92vw; }
-.search-win .search-bar { display: flex; gap: 8px; margin-bottom: 10px; }
-.search-win .search-bar input { flex: 1; }
-.search-win .search-bar select { flex: 0 0 auto; }
+/* 搜索首行：查询串 + 范围 + 深度 + 两个按钮，窄屏自动换行，控件不被挤成方块。
+   .dialog input/select 默认 width:100%，这里覆盖为 auto 并约束 flex 基准。 */
+.search-win .search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.search-win .search-bar input.q { flex: 2 1 220px; width: auto; min-width: 160px; }
+.search-win .search-bar input.scope { flex: 1 1 150px; width: auto; min-width: 120px; }
+.search-win .search-bar select.rec-depth { flex: 0 0 auto; width: 120px; }
+.search-win .search-bar .dbtn { flex: 0 0 auto; white-space: nowrap; }
 .search-conditions { max-height: 24vh; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius); padding: 6px; }
+/* 条件行：字段/运算符/值/删除，窄屏时值占满一行，删除钮不压缩 */
+.search-conditions .crow { grid-template-columns: minmax(84px, 1fr) minmax(84px, 1fr) minmax(120px, 2fr) 26px; }
+.search-cond-actions { flex-wrap: wrap; }
+.search-cond-actions .hint { flex: 1 1 100%; }
 .search-cond-actions { display: flex; align-items: center; gap: 10px; margin: 6px 0 2px; }
 .search-cond-actions .hint { font-size: 11px; color: var(--text-3); }
 .search-results { max-height: 46vh; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius); }

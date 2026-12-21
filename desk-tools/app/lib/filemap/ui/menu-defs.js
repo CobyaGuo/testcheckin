@@ -29,7 +29,11 @@
     view: [
       { ico: 'refresh', label: '刷新', key: 'F5', act: 'refresh' },
       { ico: 'search', label: '搜索…', key: 'F9', act: 'search' },
-      { ico: 'eye', label: '快速查看', key: 'F3', act: 'preview' },
+      { ico: 'eye', label: '快速查看', key: '空格', act: 'preview' },
+      { sep: true },
+      { ico: 'list', label: '详细列表', key: 'Alt+1', act: 'view-list', check: 'viewList' },
+      { ico: 'grid', label: '大图标', key: 'Alt+2', act: 'view-grid', check: 'viewGrid' },
+      { ico: 'grid', label: '画廊（Cover Flow）', key: 'Alt+3', act: 'view-gallery', check: 'viewGallery' },
       { sep: true },
       { ico: 'eye', label: '显示隐藏文件', key: 'Ctrl+.', act: 'hidden', check: 'showHidden' },
       { sep: true },

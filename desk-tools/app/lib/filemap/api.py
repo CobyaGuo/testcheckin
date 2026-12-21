@@ -579,8 +579,9 @@ class Api:
         return _j({"ok": True, "dir": parent, "select": os.path.basename(target)})
 
     @Slot(str, result=str)
-    def previewPath(self, path):
-        """F3 只读预览：文本文件返回内容（4MB 上限），图片返回标记。"""
+    def previewPath(self, path, max_lines=500):
+        """F3 / 空格速览只读预览：文本文件默认只读前 500 行（确保查看速度），
+        图片返回标记。逐行读取，超 4MB 或超行数即停，返回 truncated 标记。"""
         try:
             if not os.path.isfile(path):
                 return _j({"ok": False, "error": "文件不存在"})
@@ -590,16 +591,27 @@ class Api:
                 config.add_recent(self.cfg, path, persist=True)
                 self.storeChanged.emit()
                 return _j({"ok": True, "kind": "image", "path": path})
-            size = os.path.getsize(path)
-            if size > 4 * 1024 * 1024:
-                return _j({"ok": False, "error": "文件超过 4MB，未预览"})
+            try:
+                limit = int(max_lines)
+            except (TypeError, ValueError):
+                limit = 500
+            if limit < 1:
+                limit = 500
+            byte_cap = 4 * 1024 * 1024
+            lines, used = [], 0
+            truncated = False
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                text = fh.read(4 * 1024 * 1024 + 1)
-            truncated = len(text) > 4 * 1024 * 1024
+                for i, line in enumerate(fh):
+                    if i >= limit or used + len(line) > byte_cap:
+                        truncated = True
+                        break
+                    lines.append(line)
+                    used += len(line)
+            text = "".join(lines)
             config.add_recent(self.cfg, path, persist=True)
             self.storeChanged.emit()
-            return _j({"ok": True, "kind": "text", "text": text[:4 * 1024 * 1024],
-                       "truncated": truncated})
+            return _j({"ok": True, "kind": "text", "text": text,
+                       "truncated": truncated, "max_lines": limit})
         except Exception as exc:
             return _j({"ok": False, "error": str(exc)})
 

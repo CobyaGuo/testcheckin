@@ -56,6 +56,19 @@ def _is_hidden(path, name):
     return False
 
 
+def _is_shell_junction(st):
+    """Windows 为每个用户文件夹自动生成的 shell junction（My Music /
+    My Pictures / My Videos 等）：HIDDEN + SYSTEM + REPARSE 三者同时置位。
+    它们不是真实目录、通常不可访问（listdir 会 WinError 5），从用户视角
+    等同于「不存在」。无条件过滤，避免展示后被误点开报错。普通隐藏目录
+    （仅 HIDDEN）和用户自建的有效 junction（一般不带 H+S）不受影响。
+    """
+    if os.name != "nt":
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    return (attrs & _HIDDEN_ATTR) == _HIDDEN_ATTR and bool(attrs & _REPARSE_ATTR)
+
+
 def list_dir(path, show_hidden=False):
     """扫描单层目录 -> dict(ok, path, parent, entries, error)。"""
     path = os.path.abspath(os.path.expanduser(path or "~"))
@@ -74,6 +87,10 @@ def list_dir(path, show_hidden=False):
         full = os.path.join(path, name)
         try:
             st = os.stat(full, follow_symlinks=False)
+            # Windows shell junction（My Music/Pictures/Videos）本质是打不开的
+            # 虚拟链接，用户视为「不存在」，任何开关下都不展示。
+            if _is_shell_junction(st):
+                continue
             is_dir = stat_mod.S_ISDIR(st.st_mode)
             is_link = stat_mod.S_ISLNK(st.st_mode) or (
                 os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR))

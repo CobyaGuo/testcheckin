@@ -27,7 +27,9 @@
              // 聚合来源标签：进入真实子目录后仍保留标签/智能文件夹名与图标
              aggLabel: null,
              // 列排序：每个 tab 独立，key 为空表示不排序（保持后端默认：文件夹在前、名称升序）
-             sort: { key: '', dir: 1 } };
+             sort: { key: '', dir: 1 },
+             // 浏览视图：list=详细列表 / grid=大图标 / gallery=Cover Flow 画廊（每 tab 独立）
+             view: 'list' };
   }
   function normalizeSort(s) {
     return s && (s.key === 'name' || s.key === 'size' || s.key === 'time')
@@ -40,8 +42,37 @@
   // 离屏/嵌入环境下 innerWidth 可能为 0，回退到文档/默认值
   function vpW() { return window.innerWidth || document.documentElement.clientWidth || 1280; }
   function vpH() { return window.innerHeight || document.documentElement.clientHeight || 820; }
-  // 菜单先显示再测量尺寸，避免 offsetHeight=0 导致贴底菜单被截断
-  const placeMenu = FMUI.placeMenu;
+  // 根元素 zoom 下：clientX/clientY 是视口 CSS px（不受 zoom 影响），
+  // 而 position:fixed 浮层的 left/top 会被 zoom 放大（实测 1.25 倍时 left=400 渲染在 500）。
+  // 所有由指针坐标写入 fixed 定位的地方先除以 z，边界用视口宽/高换算回布局坐标。
+  function uiZoom() {
+    const z = parseFloat(getComputedStyle(document.documentElement).zoom);
+    return (z && z > 0) ? z : 1;
+  }
+  // 菜单先显示再测量尺寸，避免 offsetHeight=0 导致贴底菜单被截断。
+  // FileMap 本地包装：把视口坐标归一化到 fixed 布局坐标，兼容 FMUI.placeMenu 的夹取逻辑。
+  const placeMenu = (el, x, y, fallbackW) => {
+    const z = uiZoom();
+    FMUI.placeMenu(el, x / z, y / z, (fallbackW || 200) / z);
+    // FMUI.placeMenu 内部按 vpW()（视口 px）夹取，zoom 下上界偏小；
+    // 这里按放大后的布局坐标重新夹取，保证贴边菜单不被误裁、也不越界。
+    const w = el.offsetWidth || fallbackW || 200, h = el.offsetHeight;
+    const nl = Math.max(6, Math.min(x / z, vpW() / z - w - 8));
+    const nt = Math.max(6, Math.min(y / z, vpH() / z - h - 8));
+    el.style.left = nl + 'px'; el.style.top = nt + 'px';
+  };
+  // 菜单从触发点展开：placeMenu 会因贴边而夹取位置，这里按最终位置校正 transform-origin，
+  // 让 materialize 动画从「触发的那一角」展开而不是固定左上角（interruption/spatial consistency）。
+  function anchorMenuOrigin(menu, x, y) {
+    if (!menu || document.documentElement.getAttribute('data-skin') !== 'apple') return;
+    const z = uiZoom();
+    // r.left/r.width 是视口渲染坐标，x/y 是 clientX/Y（同为视口坐标）；
+    // transform-origin 落在元素自身布局坐标系，故差值除以 z 换算回布局 px。
+    const r = menu.getBoundingClientRect();
+    const ox = Math.max(0, Math.min(r.width / z, (x - r.left) / z));
+    const oy = Math.max(0, Math.min(r.height / z, (y - r.top) / z));
+    menu.style.transformOrigin = Math.round(ox) + 'px ' + Math.round(oy) + 'px';
+  }
   function closeMenus() {
     const cm = $('#contextMenu'); if (cm) cm.style.display = 'none';
     hideSubMenu();
@@ -153,14 +184,31 @@
     }
   }
 
+  // 苹果风格文件图标分色：仅给普通文件加语义 class 钩子，不改 DOM 结构/布局/交互。
+  // 分级参考 filemap_toolbar_consolidation.html demo（绿/橙/蓝/红/紫/灰）。
+  function fileKindClass(name) {
+    const ext = String(name || '').split('.').pop().toLowerCase();
+    if (['md','png','jpg','jpeg','svg','gif','webp','bmp','xls','xlsx','csv'].includes(ext)) return 'k-green';
+    if (['sh','bat','json','html','htm','xml','yaml','yml','toml','css','js','ts'].includes(ext)) return 'k-orange';
+    if (['py','pyw'].includes(ext)) return 'k-blue';
+    if (['doc','docx','pdf','ppt','pptx'].includes(ext)) return 'k-red';
+    if (['zip','rar','7z','gz','tar','dmg','exe','msi','dll'].includes(ext)) return 'k-purple';
+    return 'k-gray';
+  }
+  // 新建文件菜单 / 对话框共用的后缀徽章：与列表图标同一套语义色，固定宽度不随字符数变化。
+  function extBadgeHtml(ext) {
+    const label = String(ext || '').toUpperCase() || '·';
+    return `<span class="nf-ext ${fileKindClass('.' + String(ext || ''))}">${esc(label)}</span>`;
+  }
   function fileIcon(e) {
     if (e.isDir) {
       const c = getDirColor(e.path);
-      // 有颜色时用实心文件夹（fill=currentColor），无颜色保持线性轮廓
-      return `<span class="fico dir"${c ? ` style="color:${esc(c)}"` : ''}>${ico(c ? 'folderSolid' : 'folder')}</span>`;
+      // 统一为「渐变砖 + 白色文件夹图标」：有自定义色时用 --dirc 作为砖主色，
+      // 无颜色用默认蓝色渐变。形态与 demo 的 .fico.folder 一致，不再出现实心/轮廓混用。
+      return `<span class="fico dir"${c ? ` data-dirc="${esc(c)}" style="--dirc:${esc(c)}"` : ''}>${ico('folder')}</span>`;
     }
     if (e.isLink) return `<span class="fico link">${ico('link')}</span>`;
-    return `<span class="fico file"><span class="type-badge">${esc(typeLabel(e.name))}</span></span>`;
+    return `<span class="fico file ${fileKindClass(e.name)}"><span class="type-badge">${esc(typeLabel(e.name))}</span></span>`;
   }
 
   /* ---------- pywebview js_api 桥 ----------
@@ -354,12 +402,6 @@
     bindUI();
     applySplitRatio();
     await Promise.all([refreshPane(0), refreshPane(1)]);
-    state.panes.forEach((pane, i) => {
-      const t = pane.tabs[pane.activeTab], paneEl = $(`.pane[data-side="${i}"]`);
-      const input = $('.filter-input', paneEl), scopeBtn = $('.filter-scope', paneEl);
-      if (input) input.value = t.filter || '';
-      if (scopeBtn) scopeBtn.classList.toggle('on', !!t.filterRec);
-    });
     await hydrateVirtualTabs();
     setActive(state.active);
     updateDisk();
@@ -489,52 +531,84 @@
     await refreshForChange('*', true);
   }
   function applyFontScale(scale) {
-    document.documentElement.style.fontSize = (scale || 100) + '%';
+    // 根 font-size 百分比对 px 字号无效；改用 --ui-zoom 驱动根 zoom 实现真正的整体缩放。
+    // 保留 fontSize 设置以兼容读取 document.documentElement.style.fontSize 的旧逻辑。
+    const v = Number(scale) || 100;
+    document.documentElement.style.fontSize = v + '%';
+    document.documentElement.style.setProperty('--ui-zoom', String(v / 100));
   }
 
   /* ---------- 侧栏 ---------- */
   // 所有常用位置统一放到快捷入口行（第三行）：桌面/下载/文档/图片/音乐/视频/主目录 + 各磁盘
+  // 固定锚点布局：位置区宽度固定，盘符超过 2 个时折叠为 +N，不推动后面的路径操作列。
+  const MAX_VISIBLE_DRIVES = 2;
+  let hiddenDrivePlaces = [];
+
+  function isDrivePlace(pl) {
+    return !!(pl && (pl.kind === 'drive' || /^[A-Za-z]:\\?$/.test(String(pl.path || ''))));
+  }
+  function driveLetter(pl) {
+    return String((pl && pl.path) || '').replace(/[:\\/].*$/, '').toUpperCase() || '?';
+  }
   function renderPlaces(places) {
     renderQuickPlaces(places);
   }
 
   function renderQuickPlaces(places) {
     const host = $('#quickPlaces'); if (!host) return;
-    const prevActive = $('.quick-chip.active', host)?.dataset.path;
     host.innerHTML = '';
+    const list = places || [];
+    const drives = list.filter(isDrivePlace);
+    const visiblePaths = new Set(drives.slice(0, MAX_VISIBLE_DRIVES).map(p => p.path));
+    hiddenDrivePlaces = drives.slice(MAX_VISIBLE_DRIVES);
+
     // 分组留白：用户目录 | 盘符 | 主目录，避免一排图标挤在一起看不出层级
-    const sep = () => { const s = document.createElement('span'); s.className = 'quick-sep'; host.appendChild(s); };
+    let homeSepEl = null;
+    const sep = () => {
+      const s = document.createElement('span'); s.className = 'quick-sep';
+      host.appendChild(s); return s;
+    };
     let driveSep = false, homeSep = false;
-    (places || []).forEach((pl) => {
-      const isDrive = pl.kind === 'drive' || /^[A-Za-z]:\\?$/.test(String(pl.path || ''));
+    list.forEach((pl) => {
+      const isDrive = isDrivePlace(pl);
+      // 超出预算的盘符不在主行渲染，改由 +N 菜单承载
+      if (isDrive && !visiblePaths.has(pl.path)) return;
       if (isDrive && !driveSep) { sep(); driveSep = true; }
-      if (pl.name === '主目录' && !homeSep) { sep(); homeSep = true; }
+      if (pl.name === '主目录' && !homeSep) { homeSepEl = sep(); homeSep = true; }
       const b = document.createElement('button');
       b.className = 'quick-chip place-chip' + (isDrive ? ' is-drive' : '');
       b.dataset.path = pl.path;
       const g = placeGlyph(pl);
       // 盘符只保留字母：系统动态生成、不过分突出，也更整齐
       if (isDrive) {
-        const letter = String(pl.path || '').replace(/[:\\/].*$/, '').toUpperCase() || '?';
-        b.innerHTML = `<span class="drive-letter">${esc(letter)}</span>`;
+        // 与 demo 一致：蓝色小圆点 + 带冒号盘符，整枚是一个轻量胶囊
+        b.innerHTML = `<span class="drive-dot" aria-hidden="true"></span><span class="drive-letter">${esc(driveLetter(pl))}:</span>`;
       } else {
         b.innerHTML = badgeIcon(g.name, g.tone);
       }
       b.title = (isDrive ? '磁盘 ' : '') + pl.name + '（点击前往）';
       b.setAttribute('aria-label', pl.name);
-      if (prevActive && norm(prevActive) === norm(pl.path)) b.classList.add('active');
-      b.addEventListener('click', () => {
-        $$('.quick-chip.active').forEach(x => x.classList.remove('active'));
-        b.classList.add('active');
-        navigate(state.active, pl.path);
-      });
+      // 高亮不在这里锁定：统一由 syncQuickChips() 按当前栏真实路径派生。
+      b.addEventListener('click', () => navigate(state.active, pl.path));
       host.appendChild(b);
     });
+
+    if (hiddenDrivePlaces.length) {
+      const more = document.createElement('button');
+      more.className = 'quick-chip place-chip is-drive quick-drive-more';
+      more.dataset.drivemore = '1';
+      more.textContent = '+' + hiddenDrivePlaces.length;
+      more.title = '更多磁盘：' + hiddenDrivePlaces.map(p => p.name || driveLetter(p)).join('、');
+      more.setAttribute('aria-label', more.title);
+      if (homeSepEl) host.insertBefore(more, homeSepEl); else host.appendChild(more);
+    }
+    syncQuickChips();
   }
 
   /* ---------- 侧栏视图切换：目录树 / 收藏树 ---------- */
   function setSidebarView(view) {
     state.sidebarView = view === 'fav' ? 'fav' : 'dir';
+    const tw = $('.tree-switch'); if (tw) tw.dataset.active = state.sidebarView;
     $$('[data-tree-view]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tree-view') === state.sidebarView));
     const dirView = $('#dirView'), favView = $('#favView');
     if (dirView) dirView.hidden = state.sidebarView !== 'dir';
@@ -676,11 +750,15 @@
   }
 
   /* ---------- 收藏树（收藏集/智能文件夹/最近文档/链接/标签） ---------- */
-  // 条目扩展元数据：名称之外的 描述/颜色/智能条件组
-  const META_COLORS = [
-    ['蓝灰', '#6b7280'], ['青灰', '#5b7180'], ['绿', '#178a54'], ['黄', '#c98a0b'],
-    ['橙', '#e06c28'], ['红', '#c23b3b'], ['紫', '#8b5cf6'], ['灰', '#7b8798'],
+  // 统一色板：所有标签/目录/收藏/Tab 颜色入口共用，避免同一颜色在不同入口取到不同值。
+  // 采用 Apple 系统色，默认灰与 --text-3 (#8e8e93) 等值。
+  const APPLE_SWATCHES = [
+    ['灰', '#8e8e93'], ['红', '#ff453a'], ['橙', '#ff9f0a'], ['黄', '#ffd60a'],
+    ['绿', '#30d158'], ['青', '#40c8e0'], ['蓝', '#007aff'], ['紫', '#bf5af2'], ['粉', '#ff375f'],
   ];
+  const APPLE_COLOR_VALUES = APPLE_SWATCHES.map(c => c[1]);
+  // 条目扩展元数据：名称之外的 描述/颜色/智能条件组
+  const META_COLORS = APPLE_SWATCHES;
   function itemMetaKey(kind, id) {
     const map = { favset: 'favSets', smart: 'smart', link: 'link', tag: 'tag', fav: 'favorite' };
     return (map[kind] || kind) + ':' + id;
@@ -730,12 +808,15 @@
   }
   function moveTreeTip(e) {
     const tip = $('#treeTip'); if (!tip || !tip.classList.contains('show')) return;
+    const z = uiZoom();
+    // 全部在视口坐标空间计算：clientX/Y 与 innerWidth/Height 同系，
+    // 浮层渲染尺寸 = offsetWidth * z。最终写入 fixed 的 left/top 除以 z。
     let x = e.clientX + 16, y = e.clientY + 14;
-    const w = tip.offsetWidth, h = tip.offsetHeight;
+    const w = tip.offsetWidth * z, h = tip.offsetHeight * z;
     if (x + w > window.innerWidth - 12) x = e.clientX - w - 14;
     if (y + h > window.innerHeight - 12) y = window.innerHeight - h - 12;
     if (y < 8) y = 8;
-    tip.style.left = x + 'px'; tip.style.top = y + 'px';
+    tip.style.left = (x / z) + 'px'; tip.style.top = (y / z) + 'px';
   }
   function hideTreeTip() { const t = $('#treeTip'); if (t) t.classList.remove('show'); }
   function bindTreeTip(node, kind, data, meta) {
@@ -795,6 +876,7 @@
       if (sec) sec.classList.toggle('collapsed', collapsed);
     });
   }
+  let splitTabRepaintQueued = false;
   function applySplitRatio() {
     const panes = $('#panes');
     const left = $('.pane[data-side="0"]'), right = $('.pane[data-side="1"]');
@@ -802,6 +884,17 @@
     const ratio = Math.max(.22, Math.min(.78, Number(state.splitRatio) || .5));
     left.style.flex = `0 0 ${ratio * 100}%`;
     right.style.flex = '1 1 0';
+    // 标签宽度由 bar.clientWidth 计算；flex 改宽后必须重算，否则拖 splitter 后标签溢出/留白。
+    // 用 rAF 等布局生效，并节流避免拖拽时重复排队。
+    if (!splitTabRepaintQueued) {
+      splitTabRepaintQueued = true;
+      requestAnimationFrame(() => {
+        splitTabRepaintQueued = false;
+        // 窄栏隐藏次要列：阈值 420px（低于此值名称列会被 88+122px 挤到 <200px）
+        [left, right].forEach(p => p.classList.toggle('narrow', p.clientWidth > 0 && p.clientWidth < 420));
+        renderAllTabBars();
+      });
+    }
   }
   function renderSidebarTrees() {
     // 与 index.html 分区顺序一致：收藏集 / 智能文件夹 / 标签 / 链接 / 最近文档
@@ -819,6 +912,13 @@
       el.onclick = (e) => {
         if (e.target.closest('.sec-add')) return;
         const key = el.getAttribute('data-tree-label');
+        // 最近文档已改为聚合文件夹入口：整行点击打开聚合视图 tab，不再折叠列表。
+        if (key === 'recent') {
+          $$('.recent-aggregate').forEach(x => x.classList.remove('active'));
+          el.classList.add('active');
+          openRecentView();
+          return;
+        }
         el.classList.toggle('collapsed');
         const box = $(`[data-tree="${key}"] .tree-box`);
         if (box) box.classList.toggle('collapsed');
@@ -1097,7 +1197,7 @@
           color: tmeta.color || def.color, depth,
           className: tag ? '' : ('tree-group' + (depth === 0 ? ' tree-group-root' : '')),
           icon: tag ? '' : 'folder',
-          dot: tag ? (def.color || '#6b7280') : null,
+          dot: tag ? (def.color || '#8e8e93') : null,
           count: tag ? tag.count : null,
           // flags 包含本节点在兄弟中的末子位；父级 lastFlags 会让末子导轨继续向下延伸
           guides: depth ? guideGeom(depth, flags) : null,
@@ -1321,6 +1421,8 @@
   // 目录一次性生成上万个 DOM 节点。选择/键盘/定位一律以完整 entries 为准，
   // 不受已渲染行数影响；"加载更多"按钮只是无滚动条环境下的兜底入口。
   const LIST_PAGE = 400;
+  // 分批渲染步长：滚动到底自动追加下一批。完整虚拟滚动需重写选择/拖放/键盘导航，
+  // 牵涉面大，留待后续专项评估；本轮审计仅确认分批机制健全，不改动步长契约。
   const LIST_STEP = 400;
 
   function listEntries(idx) {
@@ -1330,7 +1432,10 @@
 
   function makeListRow(idx, e) {
     const row = document.createElement('div');
-    row.className = 'row' + (cur(idx).selected.has(e.path) ? ' selected' : '');
+    const chosen = cur(idx).selected.has(e.path);
+    row.className = 'row' + (chosen ? ' selected' : '');
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', chosen ? 'true' : 'false');
     row.dataset.path = e.path;
     row.dataset.idx = idx;
     row.dataset.isdir = e.isDir ? '1' : '';
@@ -1419,15 +1524,51 @@
     if (!paneEl) return;
     const s = normalizeSort((cur(idx) || {}).sort);
     $$('.list-head [data-sort-key]', paneEl).forEach((h) => {
-      if (h.dataset.sortKey === s.key && s.key) h.setAttribute('data-sort', s.dir === 1 ? 'asc' : 'desc');
-      else h.removeAttribute('data-sort');
+      if (h.dataset.sortKey === s.key && s.key) {
+        h.setAttribute('data-sort', s.dir === 1 ? 'asc' : 'desc');
+        h.setAttribute('aria-sort', s.dir === 1 ? 'ascending' : 'descending');
+      } else {
+        h.removeAttribute('data-sort');
+        h.setAttribute('aria-sort', 'none');
+      }
     });
+  }
+
+  // 浏览视图模式：list / grid / gallery，每个 tab 独立保存，渲染时落到 file-list 的 class。
+  // 与 Apple 皮肤无关：标准皮肤也能用三态切换（画廊的 3D 质感仅在 apple.css 增强）。
+  const VIEW_MODES = ['list', 'grid', 'gallery'];
+  function normalizeView(v) { return VIEW_MODES.indexOf(v) >= 0 ? v : 'list'; }
+  function setViewMode(idx, mode, quiet) {
+    const p = cur(idx);
+    const next = normalizeView(mode);
+    p.view = next;
+    const list = $('[data-role="filelist"]', $(`.pane[data-side="${idx}"]`));
+    if (list) {
+      list.classList.toggle('grid-view', next === 'grid');
+      list.classList.toggle('gallery-view', next === 'gallery');
+      // 重新触发一次轻量上浮，让视图切换有连续反馈；不锁输入、可随时再次切换。
+      list.classList.remove('view-in');
+      void list.offsetWidth;
+      list.classList.add('view-in');
+    }
+    // 视图按钮必须在点击当帧就跟着当前栏切换，不能等下一次导航才复原。
+    if (idx === state.active) updateNavButtons(idx);
+    if (!quiet) toast('已切换：' + ({ list: '详细列表', grid: '大图标视图', gallery: '画廊视图' })[next]);
+  }
+  function cycleViewMode(idx) {
+    const order = VIEW_MODES;
+    const i = order.indexOf(normalizeView(cur(idx).view));
+    setViewMode(idx, order[(i + 1) % order.length]);
   }
 
   function renderList(idx, entries) {
     const paneEl = $(`.pane[data-side="${idx}"]`);
     const list = $('[data-role="filelist"]', paneEl);
     const p = cur(idx);
+    // 应用每个 tab 保存的视图模式（刷新/导航后保持一致）
+    const vm = normalizeView(p.view);
+    list.classList.toggle('grid-view', vm === 'grid');
+    list.classList.toggle('gallery-view', vm === 'gallery');
     p._listEntries = sortEntries(idx, entries);
     p._listLimit = 0;
     updateSortHeads(idx);
@@ -1561,12 +1702,36 @@
     return ok;
   }
 
+  // 快捷入口高亮只跟随当前激活栏的真实路径。点击 / 后退 / 切标签 / 切栏后
+  // 都会经 updateNavButtons() 重算，因此不会出现「点了之后一直白着不复原」。
+  function syncQuickChips() {
+    const activePath = norm(cur(state.active).path || '');
+    $$('#quickPlaces .quick-chip[data-path]').forEach((b) => {
+      b.classList.toggle('active', !!activePath && norm(b.dataset.path || '') === activePath);
+    });
+    // 当前路径落在折叠盘符里时，+N 按钮承担高亮，避免出现「没有一处被选中」
+    const more = $('#quickPlaces .quick-drive-more');
+    if (more) {
+      const hit = !!activePath && hiddenDrivePlaces.some(p => norm(p.path || '') === activePath);
+      more.classList.toggle('active', hit);
+    }
+  }
+
+  // 共享工具栏只有一套，按钮状态跟随当前激活栏（idx 参数保留兼容旧调用）。
   function updateNavButtons(idx) {
-    const paneEl = $(`.pane[data-side="${idx}"]`);
-    const p = cur(idx);
-    $('[data-nav="back"]', paneEl).disabled = p.hpos <= 0;
-    $('[data-nav="forward"]', paneEl).disabled = p.hpos >= p.history.length - 1;
-    $('[data-nav="up"]', paneEl).disabled = norm(p.path) === norm(parentOf(p.path));
+    const p = cur(state.active);
+    syncQuickChips();
+    const sb = $('#sharedbar');
+    if (!sb) return;
+    const back = $('[data-nav="back"]', sb), forward = $('[data-nav="forward"]', sb), up = $('[data-nav="up"]', sb);
+    if (back) back.disabled = p.hpos <= 0;
+    if (forward) forward.disabled = p.hpos >= p.history.length - 1;
+    if (up) up.disabled = norm(p.path) === norm(parentOf(p.path));
+    // 视图三态高亮 = 当前栏的视图模式；滑动胶囊跟随 data-active
+    const vm = normalizeView(p.view);
+    $$('[data-view-mode]', sb).forEach(b => b.classList.toggle('on', b.dataset.viewMode === vm));
+    const viewGrp = $('[data-sb="view"]', sb);
+    if (viewGrp) viewGrp.dataset.active = vm;
   }
 
   /* ---------- 虚拟视图（每个 tab 独立） ---------- */
@@ -1790,7 +1955,10 @@
     const frag = document.createDocumentFragment();
     sorted.forEach((e) => {
       const row = document.createElement('div');
-      row.className = 'row' + (e.exists === false ? ' ghost' : '') + (p.selected.has(e.path) ? ' selected' : '');
+      const chosen = p.selected.has(e.path);
+      row.className = 'row' + (e.exists === false ? ' ghost' : '') + (chosen ? ' selected' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', chosen ? 'true' : 'false');
       row.dataset.path = e.path; row.dataset.idx = idx;
       // 聚合条目同样可拖动；isdir 仅标记真实目录（虚拟链接 filemap:// 不是放置目标）
       row.dataset.isdir = (e.isDir && !/^filemap:\/\//.test(e.path)) ? '1' : '';
@@ -1842,11 +2010,7 @@
     closeMenus();   // 进入真实目录时收起标签/收藏选择器
     // 校验在前：任何被拒绝的导航都不能破坏当前聚合视图/标题，否则界面会停在半切换状态
     // （地址栏还写着「XX · 聚合视图」，列表却没刷新）。
-    // 聚合 tab 进入真实目录属于「同一 tab 继续浏览」，不受同目录标签数上限干扰。
-    if (!p.virtual && !(opts && opts.force) && norm(target) !== norm(p.path) &&
-        sameDirCount(state.panes[idx], target) >= MAX_SAME_DIR_TABS) {
-      toast('同一目录最多打开两个标签', 'warn'); return;
-    }
+    // 同路径已是合法目标：当前标签原地导航即可，多个标签可指向同一目录且各自独立，不再拦截。
     if (p.lock && p.lock !== 'none' && !(opts && opts.unlock)) {
       const root = entryPath(p.history && p.history[0]) || p.path;
       const nr = norm(root), nt = norm(target);
@@ -1865,8 +2029,8 @@
     p.selected.clear(); p.anchor = null;
     if (!(opts && opts.keepFilter)) {
       p.filter = '';
-      const paneEl = $(`.pane[data-side="${idx}"]`);
-      $('.filter-input', paneEl).value = '';
+      const sbFilter = $('#sharedbar .filter-input');
+      if (sbFilter && idx === state.active) sbFilter.value = '';
     }
     await refreshPane(idx);
     // refreshPane 可能把 p.path 规范成 data.path；tab 标题取自 path，必须再渲染一次
@@ -1909,11 +2073,24 @@
     }));
   }
 
+  // 共享工具栏只有一个，切换激活栏/标签后把它的过滤框、子目录开关同步为该栏状态。
+  function syncSharedBar() {
+    const sb = $('#sharedbar'); if (!sb) return;
+    const t = cur(state.active);
+    const input = $('.filter-input', sb), scopeBtn = $('.filter-scope', sb);
+    if (input && document.activeElement !== input) input.value = t.filter || '';
+    if (scopeBtn) scopeBtn.classList.toggle('on', !!t.filterRec);
+    const hiddenBtn = $('[data-sbquick="hidden"]', sb);
+    if (hiddenBtn) hiddenBtn.classList.toggle('on', !!state.showHidden);
+    updateNavButtons(state.active);
+  }
+
   function setActive(idx) {
     state.active = idx;
     $('#panes').dataset.active = String(idx);
     $$('.pane').forEach((el, i) => el.classList.toggle('focused', i === idx));
     fire('setActivePane', String(idx));
+    syncSharedBar();
     updateDisk();
     syncWatch();
     updateStatusDetail(idx);
@@ -1940,32 +2117,29 @@
     if (!bar) return;
     bar.innerHTML = '';
     const pane = state.panes[idx];
-    // 与 FileMap 一致：按可用宽度排，标签最多三行；超出时压宽而不是继续加行。
-    // 行尾固定一个“＋”按钮（点击新建标签），双击空白处新建保留为快捷方式。
+    // 多行标签条：按可用宽度排，最多三行；超出时压宽而不是继续加行。
+    // 方案 A 的视觉（彩色图标块 / 融合激活态）由 CSS 负责，这里只恢复布局计算。
     const slots = Math.max(1, pane.tabs.length);
-    // 给 + 按钮预留 30px（含 gap），避免最后一行标签把它挤出可视区。
     const avail = Math.max(120, (bar.clientWidth || 480) - 30);
     let perRow = Math.max(1, Math.floor((avail + 6) / 123)); // 目标标签宽 120px
     if (Math.ceil(slots / perRow) > 3) perRow = Math.ceil(slots / 3);
     bar.style.setProperty('--tab-per-row', String(perRow));
-    // 直接把每行宽度写成具体 calc，避免 CSS 变量参与除法在 WebView2 下被判定为无效值，
-    // 导致所有标签退回内容宽度、挤在同一行。
+    // 直接把每行宽度写成具体 calc，避免 CSS 变量参与除法在 WebView2 下被判定为无效值。
     const tabBasis = `calc((100% - 30px - ${(perRow - 1) * 3}px) / ${perRow})`;
     pane.tabs.forEach((t, i) => {
       const el = document.createElement('div');
       el.className = 'tab' + (i === pane.activeTab ? ' active' : '');
       el.style.flexBasis = tabBasis;
       el.dataset.tab = String(i);
+      if (i % perRow === 0) el.setAttribute('data-row-first', '1'); // 行首不画共享分隔线
       if (t.color) {
-        // 颜色必须落在标签自身背景上，用户才能一眼看到变化；
-        // 只画 2px 下划线/小圆点太不明显，之前表现为「选了没变」。
+        // 目录色用于彩色图标块（tab-fav），整枚标签保持中性底。
         el.style.setProperty('--tab-color', t.color);
-        const active = i === pane.activeTab;
-        el.style.background = hexRgba(t.color, active ? 0.28 : 0.14);
       }
       const lockIc = t.lock === 'fixed' ? ico('lock') : (t.lock === 'child' ? ico('download') : '');
       const vIc = t.virtual ? virtualIcon(t.virtual) : (t.aggLabel ? virtualIcon(t.aggLabel) : '');
       el.innerHTML =
+        `<span class="tab-fav"${t.color ? ` style="--fav-color:${esc(t.color)}"` : ''}>${ico('folder')}</span>` +
         (t.color ? `<span class="tab-dot" style="background:${esc(t.color)}"></span>` : '') +
         (vIc ? `<span class="tab-virtual" title="聚合标签">${vIc}</span>` : '') +
         (lockIc ? `<span class="tab-lock">${lockIc}</span>` : '') +
@@ -2004,6 +2178,11 @@
     addBtn.innerHTML = ico('plus', 'sm');
     addBtn.addEventListener('click', (e) => { e.stopPropagation(); newTabAt(idx); });
     bar.appendChild(addBtn);
+    // 滑动激活胶囊：与 iOS segmented 同一语言，切 tab 时只移动这一枚，不重建标签
+    const indicator = document.createElement('div');
+    indicator.className = 'tab-indicator';
+    indicator.setAttribute('aria-hidden', 'true');
+    bar.appendChild(indicator);
     // 双击空白处新建标签；标签自身的 dblclick 留给原地重命名，故在此排除。
     if (!bar.dataset.newBound) {
       bar.dataset.newBound = '1';
@@ -2013,6 +2192,26 @@
         e.preventDefault();
         newTabAt(idx);
       });
+    }
+    syncTabIndicator(idx, false);
+  }
+  // 只更新激活胶囊位置；animate=false 用于初始化/整条重建，避免入场滑行
+  function syncTabIndicator(idx, animate) {
+    const paneEl = $(`.pane[data-side="${idx}"]`);
+    const bar = paneEl && $('[data-role="tabbar"]', paneEl);
+    if (!bar) return;
+    const ind = $('.tab-indicator', bar);
+    const active = $('.tab.active', bar);
+    if (!ind || !active) return;
+    bar.classList.toggle('no-indicator-anim', !animate);
+    ind.style.setProperty('--ind-x', active.offsetLeft + 'px');
+    ind.style.setProperty('--ind-y', active.offsetTop + 'px');
+    ind.style.setProperty('--ind-w', active.offsetWidth + 'px');
+    ind.style.setProperty('--ind-h', active.offsetHeight + 'px');
+    if (!animate) {
+      // 强制布局提交后再恢复过渡，避免下一次切换被误判为无动画
+      void ind.offsetWidth;
+      bar.classList.remove('no-indicator-anim');
     }
   }
   function renderAllTabBars() { renderTabBar(0); renderTabBar(1); }
@@ -2051,7 +2250,15 @@
     pane.activeTab = i;
     // setActive 内会 syncWatch：后端轮询只跟着两栏「当前可见」目录走。
     setActive(idx);
-    renderAllTabBars();
+    // 不重建标签 DOM：只切换 active 类并让滑动胶囊滑过去，
+    // 另一侧完全不重绘，也不会出现「点这边、那边选中项跳一下」。
+    const bar = $('[data-role="tabbar"]', $(`.pane[data-side="${idx}"]`));
+    if (bar) {
+      $$('.tab', bar).forEach((el) => {
+        el.classList.toggle('active', Number(el.dataset.tab) === i);
+      });
+      syncTabIndicator(idx, true);
+    }
     const t = pane.tabs[i];
     if (t && t.virtual) {
       // 隐藏期间的数据中心/目录变化只打了标记，切回来才真正重建聚合条目。
@@ -2067,52 +2274,14 @@
     }
     savePane(idx);
   }
-  const MAX_SAME_DIR_TABS = 2;
-  function sameDirCount(pane, path) {
-    const key = norm(path);
-    return pane.tabs.reduce((n, t) => n + (!t.virtual && norm(t.path) === key ? 1 : 0), 0);
-  }
-  // 历史配置里可能已经攒了一堆重复目录，启动时裁到 2 个并尽量保留活动标签。
-  function enforceTabLimit(idx) {
-    const pane = state.panes[idx]; if (!pane) return false;
-    const activeTab = pane.tabs[pane.activeTab];
-    const kept = [], counts = {};
-    pane.tabs.forEach((t) => {
-      if (t.virtual) { kept.push(t); return; }
-      const key = norm(t.path);
-      counts[key] = counts[key] || 0;
-      if (counts[key] < MAX_SAME_DIR_TABS) { kept.push(t); counts[key]++; }
-    });
-    let changed = kept.length !== pane.tabs.length;
-    if (activeTab && !kept.includes(activeTab) && !activeTab.virtual) {
-      const matches = [];
-      kept.forEach((t, i) => { if (!t.virtual && norm(t.path) === norm(activeTab.path)) matches.push(i); });
-      if (matches.length) { kept[matches[matches.length - 1]] = activeTab; changed = true; }
-    }
-    if (!changed) return false;
-    pane.tabs = kept;
-    pane.activeTab = Math.max(0, kept.indexOf(activeTab));
-    savePane(idx);
-    return true;
-  }
+  // 同一目录允许开多个标签：每个标签的筛选/排序/视图/选中项彼此独立（与 Finder 一致）。
+  // 旧版限制「同目录最多 2 个」会把第三次新建改成切换已有标签，表现为「点 tab 没用 / 新建被禁止」，已移除。
+  // 保留该函数仅用于兼容历史调用点，不再裁剪任何标签。
+  function enforceTabLimit(idx) { return false; }
   async function newTabAt(idx, path, opts) {
     const pane = state.panes[idx];
     const target = path || cur(idx).path || boot.home;
-    // 同一目录普通 tab 最多两个；第三个请求改为切到已有标签。
-    // 虚拟视图不算目录标签，所以 openVirtualTab 显式跳过限制。
-    if (!(opts && opts.skipLimit) && sameDirCount(pane, target) >= MAX_SAME_DIR_TABS) {
-      let existing = -1;
-      pane.tabs.forEach((t, i) => { if (!t.virtual && norm(t.path) === norm(target)) existing = i; });
-      if (existing >= 0) {
-        pane.activeTab = existing;
-        renderAllTabBars();
-        if (idx === state.active) await refreshPane(idx);
-        syncWatch();
-        savePane(idx);
-        toast('同一目录最多打开两个标签，已切换到已有标签', 'warn');
-        return existing;
-      }
-    }
+    // 同路径重复标签也照常新建；靠各自的筛选/视图/排序与标签位置区分，不再静默改写用户意图。
     pane.tabs.splice(pane.activeTab + 1, 0, newTab(target));
     pane.activeTab += 1;
     renderAllTabBars();
@@ -2144,6 +2313,39 @@
     }
     syncWatch();
     savePane(idx);
+  }
+  // 批量关闭：shouldClose(j, n) 决定是否关闭第 j 个标签，跳过 fixed 锁定项，
+  // 且始终至少保留一个标签。返回实际关闭数量，供 toast 提示。
+  async function closeTabsMatching(idx, shouldClose) {
+    const pane = state.panes[idx];
+    const total = pane.tabs.length;
+    const doomed = [];
+    for (let j = 0; j < total; j++) {
+      if (pane.tabs[j].lock === 'fixed') continue; // 锁定目录不可关
+      if (shouldClose(j, total)) doomed.push(j);
+    }
+    // 至少保留一个：若会把所有标签关光，保留当前激活项
+    if (doomed.length >= total) {
+      const keepAct = pane.activeTab;
+      doomed.length = 0;
+      for (let j = 0; j < total; j++) if (j !== keepAct) doomed.push(j);
+    }
+    if (!doomed.length) { toast('没有可关闭的标签', 'warn'); return 0; }
+    // 倒序删除，避免索引位移
+    doomed.sort((a, b) => b - a).forEach((j) => pane.tabs.splice(j, 1));
+    // 激活项若被关：落到仍存在的最近位置；否则按删除数前移
+    const stillThere = doomed.filter((j) => j < pane.activeTab).length;
+    pane.activeTab = Math.max(0, Math.min(pane.tabs.length - 1, pane.activeTab - stillThere));
+    renderAllTabBars();
+    if (idx === state.active) {
+      const t = cur(idx);
+      if (t && t.virtual) {
+        if (t.virtualStale) { await hydrateViewEntries(t.virtual, t); t.virtualStale = false; }
+        renderVirtual(idx);
+      } else await refreshPane(idx);
+    }
+    syncWatch(); savePane(idx);
+    return doomed.length;
   }
   async function moveTab(fromPane, fromIdx, toPane, toIdx) {
     if (fromPane === toPane) {
@@ -2180,7 +2382,11 @@
       { ico: (t.lock === 'none' ? 'unlock' : 'lock'), label: (t.lock === 'none' ? '锁：仅子目录' : (t.lock === 'child' ? '锁：禁止离开' : '解锁')), act: 'lock' },
       { sep: true },
       { ico: 'plus', label: '新标签页', act: 'new' },
-      { ico: 'close', label: '关闭', act: 'close' },
+      { sep: true },
+      { ico: 'close', label: '关闭标签', act: 'close' },
+      { ico: 'close', label: '关闭左侧标签', act: 'close-left' },
+      { ico: 'close', label: '关闭右侧标签', act: 'close-right' },
+      { ico: 'close', label: '关闭其他标签', act: 'close-others' },
     ];
     items.forEach((it) => {
       if (it.sep) { const s = document.createElement('div'); s.className = 'msep'; menu.appendChild(s); return; }
@@ -2208,13 +2414,22 @@
         break;
       case 'new': newTabAt(idx); break;
       case 'close': closeTab(idx, i); break;
+      case 'close-left':
+        closeTabsMatching(idx, (j) => j < i).then((n) => toast(n ? `已关闭左侧 ${n} 个标签` : '左侧无可关闭标签', n ? 'info' : 'warn'));
+        break;
+      case 'close-right':
+        closeTabsMatching(idx, (j) => j > i).then((n) => toast(n ? `已关闭右侧 ${n} 个标签` : '右侧无可关闭标签', n ? 'info' : 'warn'));
+        break;
+      case 'close-others':
+        closeTabsMatching(idx, (j) => j !== i).then((n) => toast(n ? `已关闭其他 ${n} 个标签` : '没有其他标签', n ? 'info' : 'warn'));
+        break;
     }
   }
 
   // Tab 颜色：右键后直接点色块修改，无需弹输入框
   function showTabColorSwatches(idx, i) {
     const menu = $('#contextMenu');
-    const colors = ['#6b7280', '#34C759', '#FF9F0A', '#FF453A', '#5E5CE6', '#FF375F', '#8E93A3', '#30D158', ''];
+    const colors = [...APPLE_COLOR_VALUES, ''];
     menu.innerHTML = ''; menu.classList.remove('tag-menu'); menu.classList.add('swatch-menu');
     // 用户要求：色板只显示色块，不要多余文字
     const row = document.createElement('div'); row.className = 'swatch-row';
@@ -2233,8 +2448,9 @@
       row.appendChild(b);
     });
     menu.appendChild(row);
-    menu.style.left = Math.min(_tabMenuPos.x, window.innerWidth - 250) + 'px';
-    menu.style.top = Math.min(_tabMenuPos.y, window.innerHeight - 90) + 'px';
+    const z = uiZoom();
+    menu.style.left = (Math.min(_tabMenuPos.x, window.innerWidth - 250) / z) + 'px';
+    menu.style.top = (Math.min(_tabMenuPos.y, window.innerHeight - 90) / z) + 'px';
     menu.style.display = 'block';
   }
 
@@ -2301,7 +2517,9 @@
   function syncSelection(idx) {
     const p = cur(idx);
     $$('.row', $('[data-role="filelist"]', $(`.pane[data-side="${idx}"]`))).forEach((row) => {
-      row.classList.toggle('selected', p.selected.has(row.dataset.path));
+      const chosen = p.selected.has(row.dataset.path);
+      row.classList.toggle('selected', chosen);
+      row.setAttribute('aria-selected', chosen ? 'true' : 'false');
     });
     updateStatusDetail(idx);
   }
@@ -2530,8 +2748,7 @@
       const el = document.createElement('div');
       el.className = 'mi';
       const ext = String(t.ext || '');
-      el.innerHTML = `<span class="nf-ext">${esc(ext.toUpperCase() || '·')}</span>` +
-        `<span>${esc(t.label || ext)}</span>`;
+      el.innerHTML = extBadgeHtml(ext) + `<span>${esc(t.label || ext)}</span>`;
       el.addEventListener('mouseenter', () => {
         $$('.mi', sub).forEach(m => m.classList.remove('active-hover'));
         el.classList.add('active-hover');
@@ -2563,7 +2780,10 @@
   /* ---------- 通用目标选择器：点击打开 / 显式关闭（收藏、标签共用） ----------
      旧版二级菜单仅靠 hover 展开，移到面板途中或点到别处都无法可靠关闭；
      这里改为点击切换 + 标题栏关闭按钮 + Esc / 点击外部关闭。 */
-  let _pickerOpen = false, _pickerAnchor = null, _suppressDocClick = false;
+  let _pickerOpen = false, _pickerAnchor = null, _suppressDocClick = false, _hoverPicker = false;
+  // 右键菜单关闭守卫：pointerdown 阶段已关菜单时，吞掉本次点击的选择清除，
+  // 避免「先取消选择重渲染 → 再关菜单」的两段式卡顿（Finder 行为：点空白只关菜单）。
+  let _menuDismissGuard = false;
   function resetSubMenu() {
     const sub = $('#subMenu'); if (!sub) return null;
     sub.className = 'context-menu submenu';
@@ -2572,28 +2792,38 @@
   }
   function hideSubMenu() {
     const s = $('#subMenu'); if (s) s.style.display = 'none';
-    _pickerOpen = false;
+    _pickerOpen = false; _hoverPicker = false;
     if (_pickerAnchor) { _pickerAnchor.classList.remove('picker-on'); _pickerAnchor = null; }
   }
   function closePicker() { hideSubMenu(); }
-  function togglePicker(anchorEl, build) {
+  // hoverMode：右键二级菜单改为 hover 展开。同一锚点已打开时保持展开（绝不 toggle 关闭），
+  // 避免鼠标在相邻菜单项间移动时面板闪断；hover 触发也不抑制 document click。
+  function togglePicker(anchorEl, build, hoverMode) {
     const sub = $('#subMenu'); if (!sub) return;
-    if (_pickerOpen && _pickerAnchor === anchorEl) { closePicker(); return; }
+    if (hoverMode) {
+      if (_pickerOpen && _pickerAnchor === anchorEl) return;
+    } else if (_pickerOpen && _pickerAnchor === anchorEl) { closePicker(); return; }
     hideSubMenu(); resetSubMenu();
     sub.classList.add('picker-menu');
-    _pickerOpen = true; _pickerAnchor = anchorEl;
+    _pickerOpen = true; _hoverPicker = !!hoverMode; _pickerAnchor = anchorEl;
     anchorEl.classList.add('picker-on');
     build(sub);
     const ar = anchorEl.getBoundingClientRect();
     sub.style.display = 'block'; sub.style.left = '0px'; sub.style.top = '0px';
+    const z = uiZoom();
+    // getBoundingClientRect 返回视口坐标（受 zoom 影响），offsetWidth 是布局 px；
+    // 边界换算：浮层渲染宽 = offsetWidth * z，视口宽用 vpW()。写入 left/top 除以 z。
     const w = sub.offsetWidth || 286, h = sub.offsetHeight;
+    const wr = w * z, hr = h * z;
     let left = ar.right + 2;
-    if (left + w > vpW() - 8) left = ar.left - w - 2;
-    sub.style.left = Math.max(6, Math.min(left, vpW() - w - 8)) + 'px';
-    sub.style.top = Math.max(6, Math.min(ar.top - 4, vpH() - h - 8)) + 'px';
-    // 本次点击冒泡到 document 时不要立刻关掉刚打开的选择器
-    _suppressDocClick = true;
-    setTimeout(() => { _suppressDocClick = false; }, 0);
+    if (left + wr > vpW() - 8) left = ar.left - wr - 2;
+    sub.style.left = (Math.max(6, Math.min(left, vpW() - wr - 8)) / z) + 'px';
+    sub.style.top = (Math.max(6, Math.min(ar.top - 4, vpH() - hr - 8)) / z) + 'px';
+    // 点击触发时抑制本次冒泡到 document 的关闭；hover 展开无点击，无需抑制。
+    if (!hoverMode) {
+      _suppressDocClick = true;
+      setTimeout(() => { _suppressDocClick = false; }, 0);
+    }
   }
   function pickerHead(sub, title, subtitle) {
     const head = document.createElement('div');
@@ -2665,7 +2895,7 @@
     return opts;
   }
   // 收藏目标选择器：直接收藏为入口，或加入任意收藏集/新建收藏集。
-  function showFavTargetMenu(anchorEl, paths) {
+  function showFavTargetMenu(anchorEl, paths, hoverMode) {
     const targets = (paths || []).filter(Boolean);
     if (!targets.length) { toast('请先选择目标', 'warn'); return; }
     togglePicker(anchorEl, (sub) => {
@@ -2728,7 +2958,7 @@
           } });
       });
       pickerFoot(sub, '点击目标即加入，Esc 关闭');
-    });
+    }, hoverMode);
   }
 
   /* ---------- 右键菜单 ---------- */
@@ -2754,7 +2984,7 @@
       { ico: 'trash', label: '删除链接', act: 'linkdel', key: 'Del', danger: true },
     ] : path ? [
       { ico: 'explorer', label: '打开', act: 'open', key: 'Enter' },
-      { ico: 'search', label: '查看（快速预览）', act: 'view', key: 'F3' },
+      { ico: 'search', label: '查看（快速预览）', act: 'view', key: '空格' },
       { ico: 'copy', label: '复制完整路径', act: 'copypath', key: 'Ctrl+Alt+I' },
       { sep: true },
       { ico: 'copy', label: '复制', act: 'copy', key: 'Ctrl+C' },
@@ -2785,22 +3015,26 @@
       const el = document.createElement('div');
       el.className = 'mi' + (it.danger ? ' danger' : '') + (it.sub ? ' has-sub' : '');
       el.innerHTML = menuLabelHtml(it) + (it.key ? `<span class="mk">${esc(it.key)}</span>` : '');
+      // 所有二级菜单统一 hover 展开：与「新建文件」一致，鼠标移入即展开子面板。
+      // 选择器（收藏/目录颜色/打标签）同样 hover 展开，面板内仍可搜索、多选、Esc 关闭。
+      // 同时绑定 click：键盘/自动化触发时也能可靠展开；已 hover 展开时点击保持展开不 toggle。
+      const bindSub = (opener) => {
+        el.addEventListener('mouseenter', opener);
+        el.addEventListener('click', opener);
+      };
       if (it.sub === 'newfile') {
-        el.addEventListener('mouseenter', () => showNewFileSubMenu(el));
+        bindSub(() => showNewFileSubMenu(el));
       } else if (it.sub === 'dircolor') {
-        // 目录颜色：与打标签/收藏一致——一级菜单保持可见，色板作为选择器锚定菜单项
-        el.addEventListener('click', () => showDirColorPicker(el, path));
+        bindSub(() => showDirColorPicker(el, path, true));
       } else if (it.sub === 'dircolor-current') {
-        el.addEventListener('click', () => showDirColorPicker(el, cur(idx).path));
+        bindSub(() => showDirColorPicker(el, cur(idx).path, true));
       } else if (it.sub === 'favmenu') {
-        // 点击切换（不再 hover 自动展开），可再次点击或用 Esc / 关闭按钮收起
-        el.addEventListener('click', () => showFavTargetMenu(el, path ? [path] : selectedPaths()));
+        bindSub(() => showFavTargetMenu(el, path ? [path] : selectedPaths(), true));
       } else if (it.sub === 'favmenu-current') {
-        el.addEventListener('click', () => showFavTargetMenu(el, [cur(idx).path].filter(Boolean)));
+        bindSub(() => showFavTargetMenu(el, [cur(idx).path].filter(Boolean), true));
       } else if (it.act === 'tagmenu') {
-        // 与「添加到收藏」一致：点开选择器时保留一级菜单，两个面板同时可见。
         // 以可见菜单项为锚点定位（隐藏元素 rect 为 0 会跑到左上角）。
-        el.addEventListener('click', () => showTagMenu(el, 0, path ? [path] : null));
+        bindSub(() => showTagMenu(el, 0, path ? [path] : null, true));
       } else {
         el.addEventListener('click', (ev) => {
           menu.style.display = 'none'; hideSubMenu();
@@ -2812,11 +3046,12 @@
     });
     menu.classList.remove('tag-menu');
     placeMenu(menu, x, y, 200);
+    anchorMenuOrigin(menu, x, y);
   }
 
   /* ---------- 打标签选择器（层级、多选同步、点选后保持打开） ---------- */
   // anchorEl 为触发它的菜单项；x/y 兼容旧调用（工具栏/快捷键）
-  function showTagMenu(anchorEl, y, explicitPaths) {
+  function showTagMenu(anchorEl, y, explicitPaths, hoverMode) {
     const paths = (explicitPaths && explicitPaths.length ? explicitPaths : selectedPaths()).slice();
     if (!paths.length) { toast('请先选择文件', 'warn'); return; }
     const anchor = anchorEl && anchorEl.getBoundingClientRect ? anchorEl
@@ -2831,7 +3066,7 @@
         el.textContent = '暂无标签，点下方新建'; list.appendChild(el);
       }
       for (const t of tags) {
-        const color = (state.data.tagDefs[t.name] || {}).color || '#6b7280';
+        const color = (state.data.tagDefs[t.name] || {}).color || '#8e8e93';
         let allHave = true;
         for (const p of paths) {
           const marks = state.data.fileTags[Object.keys(state.data.fileTags)
@@ -2862,7 +3097,7 @@
         title: '用 A/B 形式可指定所属层级',
         onClick: () => { closePicker(); promptNewTagOnPaths(paths); } });
       pickerFoot(sub, '点选即可加入/取消，Esc 关闭', { label: '完成', onClick: closePicker });
-    });
+    }, hoverMode);
   }
   function promptNewTagOnPaths(paths) {
     openDialog({ title: '新建标签并加入', desc: '选择所属标签并填写名称，所选项目将打上该标签：', value: '',
@@ -2978,8 +3213,7 @@
 
   // 目录颜色（OneDrive 风格）：把颜色写进 itemMeta 的 dir:<规范路径>，
   // 列表/目录树读取该颜色给文件夹图标上色；清除选「无颜色」。
-  const DIR_COLORS = ['#6b7280', '#5b7180', '#178a54', '#c98a0b',
-    '#e06c28', '#c23b3b', '#8b5cf6', '#7b8798', ''];
+  const DIR_COLORS = [...APPLE_COLOR_VALUES, ''];
   function dirColorKey(path) { return 'dir:' + norm(path); }
   function getDirColor(path) { return (getMeta('dir', norm(path)) || {}).color || ''; }
   // 构造色板内容（供一级菜单选择器与树菜单共用）
@@ -3010,11 +3244,11 @@
     return row;
   }
   // 一级菜单里的「目录颜色…」：用选择器承载色板，一级菜单不关闭
-  function showDirColorPicker(anchorEl, path) {
+  function showDirColorPicker(anchorEl, path, hoverMode) {
     togglePicker(anchorEl, (sub) => {
       pickerHead(sub, '目录颜色', fileName(path));
       sub.appendChild(buildSwatchRow(sub, path));
-    });
+    }, hoverMode);
   }
   // 目录树右键菜单：仍用独立菜单展示，但不再销毁一级菜单节点（改用抑制关闭）
   function showDirColorMenu(x, y, path) {
@@ -3026,6 +3260,115 @@
     placeMenu(menu, x, y, 190);
     _suppressDocClick = true;
     setTimeout(() => { _suppressDocClick = false; }, 0);
+  }
+
+  /* ---------- 共享工具栏 ＋ / ··· 下拉 ----------
+     低频操作收进下拉，全部作用于当前激活栏；内容与顶栏菜单一致，不重复建功能。 */
+  function bindSharedDropdowns() {
+    const sb = $('#sharedbar');
+    if (!sb) return;
+    const defs = {
+      new: [
+        { ico: 'folder', label: '新建文件夹', key: 'F7', act: 'newfolder' },
+        { ico: 'doc', label: '新建文件…', act: 'newfile' },
+        { sep: true },
+        { ico: 'folder', label: '浏览文件夹并跳转…', act: 'browse' },
+      ],
+      sort: [
+        { ico: 'text', label: '按名称', act: 'sort:name' },
+        { ico: 'text', label: '按大小', act: 'sort:size' },
+        { ico: 'clock', label: '按修改时间', act: 'sort:time' },
+        { sep: true },
+        { ico: 'refresh', label: '默认顺序', act: 'sort:none' },
+      ],
+      misc: [
+        { ico: 'eye', label: '显示隐藏文件', key: 'Ctrl+.', act: 'hidden', check: 'showHidden' },
+        { ico: 'terminal', label: '在此处打开终端', act: 'term' },
+        { ico: 'explorer', label: '在系统文件管理器中打开', act: 'explorer' },
+        { ico: 'copy', label: '复制完整路径', act: 'copypath' },
+        { sep: true },
+        { ico: 'tree', label: '显示/隐藏目录树', act: 'tree' },
+      ],
+    };
+    // 排序菜单的勾选：跟随当前栏 tab 的 sort.key；「默认顺序」在 key 为空时勾选。
+    const sortChecked = (act) => {
+      const s = normalizeSort((cur(state.active) || {}).sort);
+      if (act === 'sort:none') return !s.key;
+      return act === 'sort:' + s.key;
+    };
+    const doAction = (act) => {
+      const idx = state.active, p = cur(idx), target = effectivePath(idx);
+      if (act.indexOf('sort:') === 0) {
+        const key = act.slice(5);
+        const s = normalizeSort(key === 'none' ? {} : { key: key, dir: 1 });
+        p.sort = s;
+        renderList(idx, p.entries || []);
+        updateSortHeads(idx);
+        savePane(idx);
+        toast('排序：' + (key === 'none' ? '默认顺序' : ({ name: '按名称', size: '按大小', time: '按修改时间' })[key]));
+        return;
+      }
+      switch (act) {
+        case 'hidden': toggleHidden(); return;
+        case 'term': call('openTerminal', effectivePath(idx)).then(r => { if (r && r.error) toast(r.error, 'error'); }); return;
+        case 'tree': { const s = $('#sidebar'); if (s) s.classList.toggle('collapsed'); return; }
+        case 'browse':
+          toast('请选择要前往的文件夹…', 'info');
+          call('browseFolder', target).then(r => {
+            if (r && r.ok && r.path) { toast('已选择：' + r.path, 'info'); newTabAt(idx, r.path); }
+            else if (r && r.error) toast('浏览失败：' + r.error, 'error');
+          });
+          return;
+        case 'explorer':
+          call('openInExplorer', target).then(r => {
+            if (r && r.ok) { toast('已在系统文件管理器中打开', 'info'); return; }
+            const why = (r && r.error) || '未知错误';
+            call('openPath', target).then(r2 => {
+              if (r2 && r2.ok) toast('已在系统文件管理器中打开', 'info');
+              else toast('打开失败：' + ((r2 && r2.error) || why), 'error');
+            });
+          });
+          return;
+        case 'copypath':
+          if (!target) { toast('当前没有可复制的路径', 'warn'); return; }
+          copyText(target).then(ok => toast(ok ? ('已复制完整路径：' + target) : '复制失败', ok ? '' : 'error'));
+          return;
+        default: menuAction(act); return;
+      }
+    };
+    $$('[data-sbmore]', sb).forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const kind = btn.dataset.sbmore;
+        const holder = btn.parentElement.querySelector('.sb-dropdown');
+        if (!holder) return;
+        const wasHidden = holder.hidden;
+        $$('.sb-dropdown', sb).forEach(d => { d.hidden = true; });
+        if (!wasHidden) return;
+        holder.innerHTML = '';
+        (defs[kind] || []).forEach(it => {
+          if (it.sep) { const s = document.createElement('div'); s.className = 'msep'; holder.appendChild(s); return; }
+          const el = document.createElement('div'); el.className = 'mi';
+          const checked = it.check === 'showHidden' ? !!state.showHidden
+            : (kind === 'sort' ? sortChecked(it.act) : false);
+          el.innerHTML = menuLabelHtml(it) + (it.key ? `<span class="mk">${esc(it.key)}</span>` : '') +
+            (it.check || kind === 'sort' ? `<span class="mi-check${checked ? ' on' : ''}">${checked ? '✓' : ''}</span>` : '');
+          el.addEventListener('click', (ev) => { ev.stopPropagation(); holder.hidden = true; doAction(it.act); });
+          holder.appendChild(el);
+        });
+        holder.hidden = false;
+      });
+    });
+    // 常驻快捷按钮：隐藏文件 / 终端（已有钩子，直接复用 doAction）
+    $$('[data-sbquick]', sb).forEach(btn => {
+      btn.addEventListener('click', () => doAction(btn.dataset.sbquick === 'hidden' ? 'hidden' : 'term'));
+    });
+    // 高级过滤：重新接回 F9 搜索窗口（工具栏收敛时曾丢失入口）
+    const advBtn = $('[data-filter-adv]', sb);
+    if (advBtn) advBtn.addEventListener('click', () => openSearchWindow());
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.sb-menu-anchor')) $$('.sb-dropdown', sb).forEach(d => { d.hidden = true; });
+    });
   }
 
   /* ---------- 事件绑定 ---------- */
@@ -3094,18 +3437,32 @@
       } else if (act === 'addfav') addCurrentToFavorites();
     }));
 
-    // 每栏
-    $$('.pane').forEach((paneEl, idx) => {
-      // 在任何位置点击本栏都切为活动栏，状态一眼可见
-      paneEl.addEventListener('pointerdown', () => setActive(idx), true);
-      // 导航按钮
-      $$('[data-nav]', paneEl).forEach(b => b.addEventListener('click', () => {
-        const p = cur(idx);
+    // 位置区折叠盘符：+N 下拉。路径操作列固定，菜单里的盘符与可见盘符行为一致。
+    const quickHost = $('#quickPlaces');
+    if (quickHost) quickHost.addEventListener('click', (e) => {
+      const more = e.target.closest('[data-drivemore]');
+      if (!more) return;
+      e.stopPropagation();
+      const sb = $('#sharedbar');
+      if (sb) $$('.sb-dropdown', sb).forEach(d => { d.hidden = true; });
+      const r = more.getBoundingClientRect();
+      const items = hiddenDrivePlaces.map(p => ({
+        label: p.name || (driveLetter(p) + ': 本地磁盘'),
+        act: 'nav:' + p.path
+      }));
+      showSimpleMenu(r.left, r.bottom + 4, items, (act) => simpleMenuAction(act));
+    });
+
+    // ---- 共享工具栏：全窗口唯一一套，自动作用于当前激活栏 ----
+    const sb = $('#sharedbar');
+    if (sb) {
+      // 导航按钮 → 当前栏
+      $$('[data-nav]', sb).forEach(b => b.addEventListener('click', () => {
+        const idx = state.active, p = cur(idx);
         switch (b.dataset.nav) {
           case 'back': if (p.hpos > 0) goHistory(idx, -1); break;
           case 'forward': if (p.hpos < p.history.length - 1) goHistory(idx, 1); break;
           case 'up': {
-            // 聚合视图视作目录：上一级回到进入前的目录（沿历史后退）
             if (p.virtual) { if (p.hpos > 0) goHistory(idx, -1); else leaveVirtual(); }
             else navigate(idx, parentOf(p.path));
             break;
@@ -3118,80 +3475,54 @@
             if (sidebar) sidebar.classList.toggle('collapsed');
             break;
           }
-          case 'view': {
-            const list = $('[data-role="filelist"]', paneEl);
-            const isGrid = list.classList.toggle('grid-view');
-            toast(isGrid ? '已切换：大图标视图' : '已切换：详细列表');
-            break;
-          }
-          case 'term': call('openTerminal', p.path).then((r) => {
-            if (r && r.error) toast(r.error, 'error');
-          }); break;
         }
       }));
-
-      // 地址栏动作
-      $$('[data-addr]', paneEl).forEach(b => b.addEventListener('click', () => {
-        const p = cur(idx);
-        const target = effectivePath(idx);
-        switch (b.dataset.addr) {
-          case 'edit': editPath(idx); break;
-          case 'browse':
-            // 系统文件夹选择框：挑一个目录直接跳转（与地址栏手写路径互补）
-            toast('请选择要前往的文件夹…', 'info');
-            call('browseFolder', target).then((r) => {
-              if (r && r.ok && r.path) { toast('已选择：' + r.path, 'info'); newTabAt(idx, r.path); }
-              else if (r && r.error) toast('浏览失败：' + r.error, 'error');
-            });
-            break;
-          case 'explorer':
-            call('openInExplorer', target).then((r) => {
-              if (r && r.ok) { toast('已在系统文件管理器中打开', 'info'); return; }
-              // 回退：走 openPath 的系统默认打开链路，并把真实错误显示出来
-              const why = (r && r.error) || '未知错误';
-              call('openPath', target).then((r2) => {
-                if (r2 && r2.ok) toast('已在系统文件管理器中打开', 'info');
-                else toast('打开失败：' + ((r2 && r2.error) || why), 'error');
-              });
-            });
-            break;
-          case 'copypath':
-            if (!target) { toast('当前没有可复制的路径', 'warn'); break; }
-            copyText(target).then((ok) => toast(
-              ok ? ('已复制完整路径：' + target) : '复制失败', ok ? '' : 'error'));
-            break;
-          case 'up': navigate(idx, parentOf(target)); break;
-        }
+      // 视图三态 → 当前栏
+      $$('[data-view-mode]', sb).forEach(b => b.addEventListener('click', () => {
+        setViewMode(state.active, b.dataset.viewMode);
       }));
-
-      // 地址栏空白处点击 = 编辑完整路径
-      const pathbar = $('[data-role="pathbar"]', paneEl);
-      if (pathbar) pathbar.addEventListener('click', (e) => {
-        if (e.target === pathbar) editPath(idx);
-      });
-
-      // 统一过滤：与搜索共用查询语法，支持「包括子目录」开关
-      const filter = $('.filter-input', paneEl);
+      // 统一过滤 → 当前栏
+      const filter = $('.filter-input', sb);
       let filterTimer = null;
-      filter.addEventListener('input', () => {
+      if (filter) filter.addEventListener('input', () => {
+        const idx = state.active;
         cur(idx).filter = filter.value;
         clearTimeout(filterTimer);
         filterTimer = setTimeout(() => { applyFilter(idx); savePane(idx); }, 180);
       });
-      $('.clear-filter', paneEl).addEventListener('click', () => {
+      const clearBtn = $('.clear-filter', sb);
+      if (clearBtn) clearBtn.addEventListener('click', () => {
+        const idx = state.active;
         filter.value = ''; cur(idx).filter = '';
-        const st = $('[data-role="status"]', paneEl); if (st) st.innerHTML = '';
+        const st = $(`.pane[data-side="${idx}"] [data-role="status"]`); if (st) st.innerHTML = '';
         renderList(idx, cur(idx).entries); filter.focus(); savePane(idx);
       });
-      const scopeBtn = $('.filter-scope', paneEl);
+      const scopeBtn = $('.filter-scope', sb);
       if (scopeBtn) scopeBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        const idx = state.active;
         const on = !scopeBtn.classList.contains('on');
         scopeBtn.classList.toggle('on', on);
         scopeBtn.title = '包含子目录：' + (on ? '开' : '关') + '（点击切换）';
         cur(idx).filterRec = on;
         if (cur(idx).filter && cur(idx).filter.trim()) applyFilter(idx);
         savePane(idx);
+      });
+      // ＋ / ··· 下拉
+      bindSharedDropdowns();
+    }
+
+    // 每栏：点击激活 + 面包屑编辑 + 列头排序（导航/视图/过滤/低频操作已上移共享栏）
+    $$('.pane').forEach((paneEl, idx) => {
+      paneEl.addEventListener('pointerdown', () => setActive(idx), true);
+      // 地址栏按钮（仅保留 edit）
+      $$('[data-addr]', paneEl).forEach(b => b.addEventListener('click', () => {
+        if (b.dataset.addr === 'edit') editPath(idx);
+      }));
+      // 地址栏空白处点击 = 编辑完整路径
+      const pathbar = $('[data-role="pathbar"]', paneEl);
+      if (pathbar) pathbar.addEventListener('click', (e) => {
+        if (e.target === pathbar) editPath(idx);
       });
 
       // 列头排序：只改当前 tab 的 sort 状态，切到别的 tab 各自保留；落盘随 tab 一起保存
@@ -3222,6 +3553,8 @@
       });
       list.addEventListener('pointerdown', (e) => {
         setActive(idx);
+        // 本次按下用于关闭右键菜单：不清选择、不开始框选（消除两段式卡顿）
+        if (_menuDismissGuard) return;
         // 空白处（非文件行）左键按下 = 开始橡皮筋框选；文件行按下交给原生拖放
         if (e.button !== 0 || e.target.closest('.row')) return;
         const lrect = list.getBoundingClientRect();
@@ -3284,6 +3617,12 @@
       bindDragDrop(list, idx);
     });
 
+    // 快速查看：点击卡片外的遮罩关闭（卡片内按钮各自绑定）
+    const qlHost = $('#quickLookHost');
+    if (qlHost) qlHost.addEventListener('click', (e) => {
+      if (e.target === qlHost) closeQuickLook();
+    });
+
     // 隐藏文件
     $('#hiddenToggle').addEventListener('click', toggleHidden);
 
@@ -3308,6 +3647,18 @@
 
     // 键盘
     document.addEventListener('keydown', onKey);
+    // pointerdown 捕获阶段：右键菜单打开时，点菜单外立即同步收起，并置守卫吞掉
+    // 本次点击的"清选择"副作用。原先是 pointerdown 先 clear 选择重渲染、click 才关菜单，
+    // 两段式处理带来卡顿/延时感；现在一次按下即关菜单，选择保留（Finder 行为）。
+    document.addEventListener('pointerdown', (e) => {
+      const cm = $('#contextMenu');
+      if (!cm || cm.style.display !== 'block') return;
+      if (e.target.closest('#contextMenu') || e.target.closest('#subMenu')) return;
+      cm.style.display = 'none';
+      hideSubMenu();
+      _menuDismissGuard = true;
+      setTimeout(() => { _menuDismissGuard = false; }, 0);
+    }, true);
     // 点空白处关闭菜单 / 取消选择（选择器用点击切换，打开当次点击不处理）
     document.addEventListener('click', (e) => {
       if (_suppressDocClick) return;
@@ -3318,13 +3669,14 @@
         if (_pickerOpen) hideSubMenu();
       }
     });
-    // 新建文件二级菜单保持 hover 收起；点击式选择器不随鼠标离开关闭
+    // 二级菜单统一 hover 展开/收起：点击式选择器（_pickerOpen && !_hoverPicker）保持展开；
+    // 新建文件菜单与 hover 展开的选择器在鼠标离开菜单且不在面板上时自动收起。
     $('#contextMenu').addEventListener('mouseenter', () => { if (menuBarOpen) cancelMenuBarHide(); });
     $('#contextMenu').addEventListener('mouseleave', () => {
       if (menuBarOpen) hideMenuBarSoon();
       setTimeout(() => {
         const s = $('#subMenu');
-        if (!_pickerOpen && s && !s.matches(':hover')) hideSubMenu();
+        if ((!_pickerOpen || _hoverPicker) && s && !s.matches(':hover')) hideSubMenu();
       }, 120);
     });
 
@@ -3335,9 +3687,11 @@
       if (!_rubber.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
       _rubber.moved = true;
       const band = ensureRubberBand();
+      const z = uiZoom();
       const left = Math.min(e.clientX, _rubber.x0), top = Math.min(e.clientY, _rubber.y0);
-      band.style.left = left + 'px'; band.style.top = top + 'px';
-      band.style.width = Math.abs(dx) + 'px'; band.style.height = Math.abs(dy) + 'px';
+      // 判定 rect 用视口坐标（与 getBoundingClientRect 同系），但 fixed 渲染尺寸需除以 z。
+      band.style.left = (left / z) + 'px'; band.style.top = (top / z) + 'px';
+      band.style.width = (Math.abs(dx) / z) + 'px'; band.style.height = (Math.abs(dy) / z) + 'px';
       band.style.display = 'block';
       applyRubberSelection(_rubber.list, _rubber.idx,
         { left, top, right: left + Math.abs(dx), bottom: top + Math.abs(dy) }, _rubber.base);
@@ -3540,6 +3894,8 @@
   function applySkin(on, persist) {
     const apple = !!on;
     document.documentElement.setAttribute('data-skin', apple ? 'apple' : 'standard');
+    // 切回经典皮肤时清掉苹果菜单的动态展开原点，避免残留内联 transform-origin
+    if (!apple) $$('#contextMenu, #subMenu').forEach(m => { if (m) m.style.transformOrigin = ''; });
     try { localStorage.setItem('desktools-skin-filemap', apple ? 'apple' : 'standard'); } catch (e) {}
     if (persist) fire('setUiPref', 'appleSkin', apple ? 'apple' : 'standard');
   }
@@ -3550,14 +3906,23 @@
   }
   function syncHiddenLabel() {
     const b = $('#hiddenToggle');
-    b.textContent = '隐藏文件：' + (state.showHidden ? '开' : '关');
-    b.classList.toggle('on', state.showHidden);
+    if (b) {
+      b.textContent = '隐藏文件：' + (state.showHidden ? '开' : '关');
+      b.classList.toggle('on', state.showHidden);
+    }
+    // 共享栏的隐藏文件快捷按钮同步激活态（工具栏收敛后这是主入口之一）
+    const sbBtn = $('#sharedbar [data-sbquick="hidden"]');
+    if (sbBtn) sbBtn.classList.toggle('on', state.showHidden);
   }
-  function toggleHidden() {
+  async function toggleHidden() {
     state.showHidden = !state.showHidden;
     syncHiddenLabel();
-    if (api && typeof api.setShowHidden === 'function') api.setShowHidden(!!state.showHidden);
-    refreshPane(0); refreshPane(1);
+    // 必须先等后端 _show_hidden 落定，再刷新列表：pywebview 桥接是异步的，
+    // 若 setShowHidden 与 listDir 并发，listDir 会读到旧的隐藏开关，导致关掉隐藏后仍显示隐藏项。
+    if (api && typeof api.setShowHidden === 'function') {
+      try { await api.setShowHidden(!!state.showHidden); } catch (e) { console.error('setShowHidden', e); }
+    }
+    await Promise.all([refreshPane(0), refreshPane(1)]);
   }
 
   /* ---------- 命令行 ---------- */
@@ -3675,16 +4040,29 @@
         case 'w': e.preventDefault(); closeTab(state.active, state.panes[state.active].activeTab); return;
         case 'z': e.preventDefault(); doUndo(); return;
         case 'y': e.preventDefault(); doRedo(); return;
+        case 'l': e.preventDefault(); editPath(state.active); return;
+        // Ctrl+1/2 切换激活栏（共享工具栏自动作用于该栏）
+        case '1': e.preventDefault(); setActive(0); return;
+        case '2': e.preventDefault(); setActive(1); return;
         case '.': e.preventDefault(); toggleHidden(); return;
       }
     }
     switch (e.key) {
+      case ' ': {
+        // 空格 Quick Look 切换：再次空格关闭；对话框打开时不重复触发
+        const mh = $('#modalHost');
+        if (quickLookOpen) { e.preventDefault(); closeQuickLook(); break; }
+        if (mh && mh.classList.contains('show')) break;
+        if (selectedPaths().length) { e.preventDefault(); openQuickLook(); }
+        break;
+      }
       case 'F2': e.preventDefault(); runAction('rename'); break;
       case 'F3': e.preventDefault(); quickPreview(); break;
       case 'F5': e.preventDefault(); refreshPane(state.active); break;
       case 'F7': e.preventDefault(); runAction('newfolder'); break;
       case 'F9': e.preventDefault(); openSearchWindow(); break;
       case 'Escape': {
+        if (quickLookOpen) { e.preventDefault(); closeQuickLook(); break; }
         const cm = $('#contextMenu'), sm = $('#subMenu');
         if (sm && sm.style.display === 'block') { hideSubMenu(); e.preventDefault(); break; }
         if (cm && cm.style.display === 'block') { cm.style.display = 'none'; e.preventDefault(); break; }
@@ -3725,6 +4103,10 @@
       case 'Alt': break;
     }
     if (e.altKey) {
+      // Alt+1/2/3 切视图（Ctrl+1/2 已用于切栏）
+      if (e.key === '1') { e.preventDefault(); setViewMode(state.active, 'list'); return; }
+      if (e.key === '2') { e.preventDefault(); setViewMode(state.active, 'grid'); return; }
+      if (e.key === '3') { e.preventDefault(); setViewMode(state.active, 'gallery'); return; }
       if (e.key === 'ArrowLeft') { const p = cur(state.active); if (p && p.hpos > 0) goHistory(state.active, -1); }
       if (e.key === 'ArrowRight') { const p = cur(state.active); if (p && p.hpos < p.history.length - 1) goHistory(state.active, 1); }
       if (e.key === 'ArrowUp') navigate(state.active, parentOf(cur(state.active).path));
@@ -3778,7 +4160,11 @@
         ? (root.getAttribute('data-skin') === 'apple')
         : it.check === 'themeDark' ? (root.getAttribute('data-theme') === 'dark')
         : it.check === 'themeLight' ? (root.getAttribute('data-theme') === 'light')
-        : it.check === 'showHidden' ? !!state.showHidden : false;
+        : it.check === 'showHidden' ? !!state.showHidden
+        : (it.check === 'viewList' || it.check === 'viewGrid' || it.check === 'viewGallery')
+          ? (normalizeView(cur(state.active).view) ===
+             (it.check === 'viewList' ? 'list' : it.check === 'viewGrid' ? 'grid' : 'gallery'))
+          : false;
       const checkHtml = it.check ? `<span class="mi-check${checked ? ' on' : ''}">${checked ? '✓' : ''}</span>` : '';
       el.innerHTML = menuLabelHtml(it) + (it.key ? `<span class="mk">${esc(it.key)}</span>` : '') + checkHtml;
       if (!it.disabled) el.addEventListener('click', () => {
@@ -3789,6 +4175,7 @@
       menu.appendChild(el);
     });
     placeMenu(menu, x, y, 190);
+    anchorMenuOrigin(menu, x, y);
   }
 
   function simpleMenuAction(act) {
@@ -3810,6 +4197,9 @@
       case 'theme-dark': setTheme('dark'); return;
       case 'theme-light': setTheme('light'); return;
       case 'preview': quickPreview(); return;
+      case 'view-list': setViewMode(state.active, 'list'); return;
+      case 'view-grid': setViewMode(state.active, 'grid'); return;
+      case 'view-gallery': setViewMode(state.active, 'gallery'); return;
       case 'search': openSearchWindow(); return;
       case 'addfav': addCurrentToFavorites(); return;
       case 'newfolder': case 'copy': case 'cut': case 'paste': case 'rename':
@@ -3954,7 +4344,14 @@
       return [free, part].filter(Boolean).join(' ');
     };
     let lastJob = null;
-    const close = () => { if (lastJob) fire('cancelJob', lastJob); host.classList.remove('show'); host.innerHTML = ''; };
+    const close = () => {
+      document.removeEventListener('keydown', onEsc, true);
+      if (lastJob) fire('cancelJob', lastJob);
+      host.classList.remove('show'); host.innerHTML = '';
+    };
+    // ESC 关闭搜索窗：捕获阶段优先于全局 onKey，避免被虚拟视图/上下文菜单分支抢先消费。
+    const onEsc = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+    document.addEventListener('keydown', onEsc, true);
     $('.close', dlg).addEventListener('click', close);
     scrim.addEventListener('click', close);
     const doSearch = async () => {
@@ -4012,14 +4409,14 @@
   async function quickPreview(path) {
     const paths = path ? [path] : selectedPaths();
     if (!paths.length) { toast('请先选择文件', 'warn'); return; }
-    const r = await call('previewPath', paths[0]);
+    const r = await call('previewPath', paths[0], 500);
     if (!r || !r.ok) { toast((r && r.error) || '无法预览', 'error'); return; }
     const host = $('#modalHost'); host.innerHTML = '';
     const scrim = document.createElement('div'); scrim.className = 'scrim';
     const dlg = document.createElement('div'); dlg.className = 'dialog dialog-large viewer-dialog';
     dlg.innerHTML = `<h3>${esc(fileName(paths[0]))}</h3>` +
       (r.kind === 'image' ? `<img class="viewer-img" src="file:///${esc(r.path.replace(/\\/g, '/'))}">` :
-        `<pre class="viewer-text">${esc(r.text || '')}${r.truncated ? '\n\n… 内容已截断（超过 4MB）' : ''}</pre>`) +
+        `<pre class="viewer-text">${esc(r.text || '')}${r.truncated ? '\n\n… 仅显示前 500 行（内容已截断）' : ''}</pre>`) +
       `<div class="dialog-actions"><button class="dbtn ghost close">关闭</button>` +
       `<button class="dbtn edit">用外部编辑器打开</button></div>`;
     host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
@@ -4027,6 +4424,56 @@
     $('.close', dlg).addEventListener('click', close);
     scrim.addEventListener('click', close);
     $('.edit', dlg).addEventListener('click', () => call('openPath', paths[0]));
+  }
+
+  /* ---------- 空格 Quick Look：全屏速览（macOS 风格，材质化弹出 / Esc 关闭） ----------
+     与 F3 的对话框预览共存：F3 偏文本/图片查看，空格偏即时速览卡片。
+     数据同样走 previewPath；选中项来自当前栏。 */
+  let quickLookOpen = false;
+  async function openQuickLook() {
+    const paths = selectedPaths();
+    if (!paths.length) { toast('请先选择文件', 'warn'); return; }
+    const path = paths[0];
+    const host = $('#quickLookHost'), card = $('#quickLookCard');
+    if (!host || !card) return;
+    const name = fileName(path);
+    const entry = (cur(state.active).entries || []).find(x => x.path === path);
+    const isDir = entry ? !!entry.isDir : false;
+    const sizeText = entry ? (entry.sizeText || humanSize(Number(entry.size) || 0)) : '—';
+    const timeText = entry ? (entry.mtimeText || '') : '';
+    const iconHtml = isDir
+      ? `<span class="ql-ico dir">${ico('folder')}</span>`
+      : `<span class="ql-ico">${esc(typeLabel(name))}</span>`;
+    // 内容区：有文本预览就显示，否则给出类型提示；保持当前选择，不改动列表
+    const r = await previewForQuickLook(path);
+    const bodyHtml = r && r.kind === 'image'
+      ? `<img class="ql-image" src="file:///${esc(String(r.path || path).replace(/\\/g, '/'))}" alt="">`
+      : `<pre class="ql-text">${esc((r && r.text) || '（此文件没有可预览的文本内容）')}${r && r.truncated ? '\n\n… 仅显示前 500 行（内容已截断）' : ''}</pre>`;
+    card.innerHTML =
+      `<button class="ql-close" data-ql="close" title="关闭 (Esc)" aria-label="关闭">${ico('close')}</button>` +
+      `<div class="ql-head">${iconHtml}<h3>${esc(name)}</h3><p>${esc(path)}</p></div>` +
+      `<div class="ql-meta"><span>种类 <b>${isDir ? '文件夹' : esc(typeLabel(name))}</b></span>` +
+      `<span>大小 <b>${esc(sizeText)}</b></span>${timeText ? `<span>修改 <b>${esc(timeText)}</b></span>` : ''}</div>` +
+      `<div class="ql-body">${bodyHtml}</div>` +
+      `<div class="ql-actions"><button class="dbtn" data-ql="open">用外部程序打开</button>` +
+      `<button class="dbtn ghost" data-ql="close">关闭</button></div>`;
+    host.classList.add('show');
+    quickLookOpen = true;
+    card.querySelector('[data-ql="open"]').addEventListener('click', () => call('openPath', path));
+    card.querySelectorAll('[data-ql="close"]').forEach(b => b.addEventListener('click', closeQuickLook));
+  }
+  function previewForQuickLook(path) {
+    if (!api || typeof api.previewPath !== 'function') return Promise.resolve(null);
+    try { return Promise.resolve(api.previewPath(path, 500)).then(r => {
+      if (typeof r === 'string') { try { return JSON.parse(r); } catch (_) { return null; } }
+      return r;
+    }).catch(() => null); }
+    catch (_) { return Promise.resolve(null); }
+  }
+  function closeQuickLook() {
+    const host = $('#quickLookHost');
+    if (host) host.classList.remove('show');
+    quickLookOpen = false;
   }
 
   /* ---------- 侧栏树右键菜单与新增 ---------- */
@@ -4270,7 +4717,7 @@
   function openItemEditor(kind, id, data, meta) {
     const isNew = !id;
     const d = Object.assign({}, data || {});
-    const m = Object.assign({ desc: '', color: '#6b7280', created: '', parent: '', logic: 'all',
+    const m = Object.assign({ desc: '', color: '#8e8e93', created: '', parent: '', logic: 'all',
                               groups: [{ logic: 'and', rows: [{ field: 'name', op: 'contains', value: '' }] }] }, meta || {});
     // 标签描述以 tagDefs[name].note 为准：侧栏副标题、标签管理、悬停信息卡都读它。
     // 编辑框若只读 itemMeta.desc，旧 note 会显示为空；一点「保存」又会用空 desc 调
@@ -4316,7 +4763,7 @@
       '<div class="field"><label>颜色</label><div class="swatches" id="swatches">' +
       META_COLORS.map(c => '<button type="button" class="sw' + (String(m.color).toLowerCase() === c[1] ? ' on' : '') +
         '" data-color="' + c[1] + '" title="' + c[0] + '" style="background:' + c[1] + '"></button>').join('') +
-      '<label class="custom-color">自定义 <input type="color" class="f-color-custom" value="' + esc(m.color || '#6b7280') + '"></label></div></div>' +
+      '<label class="custom-color">自定义 <input type="color" class="f-color-custom" value="' + esc(m.color || '#8e8e93') + '"></label></div></div>' +
       extra +
       '<div class="dialog-actions">' + (isNew ? '' : '<button type="button" class="dbtn danger" id="delBtn">删除</button>') +
       '<button type="button" class="dbtn" id="cancelBtn">取消</button>' +
@@ -4494,7 +4941,7 @@
   function promptNewLink() { openItemEditor('link', null, { name: '', url: '' }, {}); }
   function promptLink(l) { openItemEditor('link', l.id, l, getMeta('link', l.id)); }
   function promptTagColor(name) {
-    const swatches = ['#6b7280', '#FF453A', '#34C759', '#FF9F0A', '#5E5CE6', '#FF375F', '#30D158', '#8E93A3'];
+    const swatches = APPLE_COLOR_VALUES;
     const menu = $('#contextMenu');
     menu.innerHTML = ''; menu.classList.add('swatch-menu');
     // 纯色块，无标题文字
@@ -4519,7 +4966,7 @@
     const tags = state.data.tags || [];
     dlg.innerHTML = '<h3>标签管理</h3>' +
       '<div class="tagmgr-list">' + (tags.length ? tags.map(t => {
-        const color = (state.data.tagDefs[t.name] || {}).color || '#6b7280';
+        const color = (state.data.tagDefs[t.name] || {}).color || '#8e8e93';
         const note = (state.data.tagDefs[t.name] || {}).note || '';
         return `<div class="tagmgr-item" data-name="${esc(t.name)}">` +
           `<span class="tag-dot" style="background:${esc(color)}"></span>` +
@@ -4615,7 +5062,8 @@
     const dlg = document.createElement('div'); dlg.className = 'dialog';
     dlg.innerHTML = '<h3>新建文件</h3><p>选择类型：</p>' +
       '<div class="newfile-grid">' + types.map((t, i) =>
-        `<button class="dbtn ghost nf-type" data-ext="${esc(t.ext)}">${esc(t.label)} (.${esc(t.ext)})</button>`
+        `<button class="dbtn ghost nf-type" data-ext="${esc(t.ext)}">` +
+        extBadgeHtml(t.ext) + `<span>${esc(t.label)}</span></button>`
       ).join('') + '</div>' +
       '<div class="dialog-actions"><button class="dbtn ghost close">取消</button></div>';
     host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
@@ -4671,7 +5119,7 @@
       '<pre class="viewer-text">' + [
         '核心价值：命名层级标签 · 智能搜索 · 虚拟链接',
         '',
-        'F2 重命名   F3 快速查看   F5 刷新   F7 新建文件夹   F9 搜索',
+        'F2 重命名   空格 快速查看   F5 刷新   F7 新建文件夹   F9 搜索',
         'Delete 删除到回收站   Enter 打开/进入（带提示）',
         'Ctrl+C/X/V 复制/移动/粘贴   Ctrl+. 隐藏文件   Ctrl+Shift+L 切换主题',
         'Alt+G 地址栏原位编辑路径   Alt+←/→/↑ 后退/前进/上级   ↑/↓ 选择   T 打标签   Esc 退出聚合视图',
