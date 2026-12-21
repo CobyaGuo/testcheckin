@@ -3032,8 +3032,8 @@
   function bindUI() {
     // 顶栏按钮
     $$('.tbtn').forEach(b => b.addEventListener('click', () => runAction(b.dataset.act)));
-    $('#themeBtn').addEventListener('click', toggleTheme);
-    // 苹果风格开关已移入「视图」菜单（act=appleskin），由 menuAction 分发到 toggleSkin
+    // 苹果风格与明暗主题都移入「视图」菜单（act=appleskin / theme-dark / theme-light），
+    // 由 menuAction 分发；右上角不再保留主题切换按钮。
 
     // 侧栏搜索：常驻搜索框，过滤收藏树各分区；输入时切到收藏树方便看到命中结果
     const sbInput = $('#sidebarSearchInput'), sbClear = $('#sidebarSearchClear');
@@ -3526,11 +3526,13 @@
     document.documentElement.setAttribute('data-theme', t);
     try { localStorage.setItem('desktools-theme-filemap', t); } catch (e) {}
   }
+  function setTheme(name) {
+    applyTheme(name);
+    fire('setTheme', name === 'light' ? 'light' : 'dark');
+  }
   function toggleTheme() {
     const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-    const next = cur === 'dark' ? 'light' : 'dark';
-    applyTheme(next);
-    fire('setTheme', next);
+    setTheme(cur === 'dark' ? 'light' : 'dark');
   }
   // 苹果风格皮肤：与明暗主题正交，只叠加视觉层，不改 DOM/布局/功能。
   // 默认开启。唯一入口：同步写 html[data-skin] + localStorage + 后端 UI 偏好；
@@ -3769,12 +3771,16 @@
       if (it.sep) { const s = document.createElement('div'); s.className = 'msep'; menu.appendChild(s); return; }
       const el = document.createElement('div');
       el.className = 'mi' + (it.disabled ? ' disabled' : '') + (it.danger ? ' danger' : '');
-      // 勾选项：appleSkin 跟随 data-skin，showHidden 跟随 state；与 macOS 菜单勾选态一致
+      // 勾选项：appleSkin 跟随 data-skin，明暗主题跟随 data-theme，showHidden 跟随 state；
+      // 勾选符统一放在条目末尾（与 CommandMap 一致），与 macOS 菜单勾选态一致。
+      const root = document.documentElement;
       const checked = it.check === 'appleSkin'
-        ? (document.documentElement.getAttribute('data-skin') === 'apple')
+        ? (root.getAttribute('data-skin') === 'apple')
+        : it.check === 'themeDark' ? (root.getAttribute('data-theme') === 'dark')
+        : it.check === 'themeLight' ? (root.getAttribute('data-theme') === 'light')
         : it.check === 'showHidden' ? !!state.showHidden : false;
       const checkHtml = it.check ? `<span class="mi-check${checked ? ' on' : ''}">${checked ? '✓' : ''}</span>` : '';
-      el.innerHTML = checkHtml + menuLabelHtml(it) + (it.key ? `<span class="mk">${esc(it.key)}</span>` : '');
+      el.innerHTML = menuLabelHtml(it) + (it.key ? `<span class="mk">${esc(it.key)}</span>` : '') + checkHtml;
       if (!it.disabled) el.addEventListener('click', () => {
         menu.style.display = 'none';
         if (onAction) onAction(it.act, it);
@@ -3801,6 +3807,8 @@
       case 'refresh': refreshPane(state.active); return;
       case 'hidden': toggleHidden(); return;
       case 'appleskin': toggleSkin(); return;
+      case 'theme-dark': setTheme('dark'); return;
+      case 'theme-light': setTheme('light'); return;
       case 'preview': quickPreview(); return;
       case 'search': openSearchWindow(); return;
       case 'addfav': addCurrentToFavorites(); return;

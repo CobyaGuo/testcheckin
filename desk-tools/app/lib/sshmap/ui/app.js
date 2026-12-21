@@ -22,8 +22,21 @@
     document.documentElement.setAttribute('data-theme', t);
     // 同步写 localStorage 供下次首屏预置，避免 bootstrap 与首屏竞态
     try { localStorage.setItem('desktools-theme-sshmap', t); } catch (e) {}
-    const btn = $('themeBtn');
-    if (btn) btn.setAttribute('data-ico', name === 'light' ? 'theme' : 'theme');
+    S.ui.theme = t;
+    refreshTermThemes();
+  }
+  // 苹果皮肤：与明暗主题正交，只叠加视觉层，不改 DOM / 布局 / 交互。
+  // 默认开启；仅显式 'standard' 回退经典皮肤。唯一入口同步写 data-skin 与 localStorage。
+  function applySkin(on, persist) {
+    const apple = !!on;
+    document.documentElement.setAttribute('data-skin', apple ? 'apple' : 'standard');
+    try { localStorage.setItem('desktools-skin-sshmap', apple ? 'apple' : 'standard'); } catch (e) {}
+    S.ui.skin = apple ? 'apple' : 'standard';
+    refreshTermThemes();
+    if (persist) persistUi();
+  }
+  function isAppleSkin() {
+    return document.documentElement.getAttribute('data-skin') !== 'standard';
   }
 
   async function boot() {
@@ -44,6 +57,8 @@
     S.warnings = data.warnings || [];
     S.ui = data.ui || {};
     applyTheme(S.ui.theme || 'dark');
+    // 苹果皮肤默认开启；仅后端显式保存 standard 才回退经典皮肤
+    applySkin(S.ui.skin !== 'standard', false);
     applyFontScale(S.ui.fontScale || 0);
     // 先恢复栏位可见性，再按权重布局，避免隐藏栏仍占位导致右侧空白
     if (S.ui.hostPaneVisible === false) $('hostcol').hidden = true;
@@ -168,10 +183,14 @@
   function menuHtml(items) {
     return items.map((it) => {
       if (it.sep) return '<div class="menu-sep"></div>';
-      return '<div class="menu-item" data-act="' + esc(it.act) + '">' +
+      // 勾选符统一放在条目末尾（与 CommandMap 一致）
+      const checked = it.checked ? '<span class="mi-check" aria-hidden="true">✓</span>' : '';
+      return '<div class="menu-item' + (it.checked ? ' is-checked' : '') + '" data-act="' + esc(it.act) + '"' +
+        (it.checked ? ' aria-checked="true"' : '') + '>' +
         (it.ico ? ico(it.ico, 'mi-ic') : '<span class="mi-ic"></span>') +
         '<span>' + esc(it.label) + '</span>' +
-        (it.shortcut ? '<span class="shortcut">' + esc(it.shortcut) + '</span>' : '') + '</div>';
+        (it.shortcut ? '<span class="shortcut">' + esc(it.shortcut) + '</span>' : '') +
+        checked + '</div>';
     }).join('');
   }
   function bindMenu(el, items, onAct) {
@@ -219,6 +238,10 @@
         { act: 'zoom-reset', label: '恢复默认', shortcut: 'Ctrl+0' },
         { act: 'sep2', sep: true },
         { act: 'stats', label: '全库总览', shortcut: 'F2' },
+        { act: 'sep3', sep: true },
+        { act: 'appleskin', label: '苹果风格', checked: isAppleSkin() },
+        { act: 'theme-dark', label: '深色', checked: S.ui.theme === 'dark' },
+        { act: 'theme-light', label: '浅色（米灰）', checked: S.ui.theme === 'light' },
       ];
       onAct = (act) => {
         if (act === 'pane-host') { togglePane('hostcol', 'hostPaneVisible'); persistUi(); }
@@ -227,6 +250,12 @@
         else if (act === 'zoom-out') setFontScale(-1);
         else if (act === 'zoom-reset') setFontScale(-(parseInt(S.ui.fontScale || 0, 10) || 0));
         else if (act === 'stats') showStats(true);
+        else if (act === 'appleskin') {
+          const on = !isAppleSkin();
+          applySkin(on, true);
+          toast(on ? '苹果风格已开启' : '已恢复经典风格');
+        }
+        else if (act === 'theme-dark' || act === 'theme-light') setTheme(act === 'theme-dark' ? 'dark' : 'light');
       };
     } else if (menu === 'tools') {
       items = [
@@ -290,7 +319,7 @@
       togglePane('detailcol', 'detailPaneVisible');
       persistUi();
     };
-    $('themeBtn').onclick = toggleTheme;
+    // 主题入口统一在「视图」菜单（苹果风格 / 深色 / 浅色），右上角不再放切换按钮
 
     // 菜单栏：视图 / 工具 / 帮助（hover 展开，移出关闭，点击可切换）
     $$('.menu-top').forEach((btn) => {
@@ -902,6 +931,18 @@
 
   function termTheme() {
     const light = document.documentElement.getAttribute('data-theme') === 'light';
+    // 苹果皮肤下终端也走克制石墨灰配色，与界面令牌一致；经典皮肤保持原配色。
+    if (isAppleSkin()) {
+      return light ? {
+        background: '#ffffff', foreground: '#1d1d1f', cursor: '#1d1d1f',
+        black: '#4a4f57', red: '#a8493f', green: '#4a7a5c', yellow: '#8a6638',
+        blue: '#4a4f57', magenta: '#6f5f80', cyan: '#4a7a5c', white: '#86868b',
+      } : {
+        background: '#151517', foreground: '#f5f5f7', cursor: '#f5f5f7',
+        black: '#4a4a4e', red: '#b56a61', green: '#6f9c7d', yellow: '#b0925f',
+        blue: '#9aa2ad', magenta: '#9486a6', cyan: '#6f9c7d', white: '#b8b8bd',
+      };
+    }
     return light ? {
       background: '#ffffff', foreground: '#182234', cursor: '#182234',
       black: '#1e222c', red: '#b91c1c', green: '#15803d', yellow: '#a16207',
@@ -911,6 +952,11 @@
       black: '#1e222c', red: '#ff6b6b', green: '#3ddc97', yellow: '#f5c04e',
       blue: '#7fb0ff', magenta: '#c084fc', cyan: '#22d3ee', white: '#dfe4ee',
     };
+  }
+  function refreshTermThemes() {
+    Object.values(S.terms).forEach((t) => {
+      try { t.setOption('theme', termTheme()); } catch (e) {}
+    });
   }
 
   function writeTerm(sid, b64) {
@@ -1029,16 +1075,15 @@
   }
 
   // ---------------- 主题 / 字体 / 帮助 / 导出 / 布局 ----------------
+  function setTheme(name) {
+    const t = name === 'light' ? 'light' : 'dark';
+    applyTheme(t);
+    persistUi();
+    toast('已切换到' + (t === 'light' ? '浅色' : '深色') + '主题');
+  }
   function toggleTheme() {
     const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-    applyTheme(next);
-    S.ui.theme = next;
-    // 重建所有终端主题
-    Object.values(S.terms).forEach((t) => {
-      try { t.setOption('theme', termTheme()); } catch (e) {}
-    });
-    persistUi();
-    toast('已切换到' + (next === 'light' ? '浅色' : '深色') + '主题');
+    setTheme(next);
   }
 
   function setFontScale(delta) {

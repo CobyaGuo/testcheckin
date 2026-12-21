@@ -309,14 +309,11 @@ html[data-skin="apple"] .type-badge { border-radius: 5px; }
       全部仅改视觉（颜色/圆角/阴影/字重），不动 DOM 与布局尺寸。
    ============================================================ */
 
-/* --- 顶栏：菜单栏图标与主题按钮的柔和胶囊 hover --- */
-html[data-skin="apple"] #themeBtn,
+/* --- 顶栏：菜单栏图标的柔和胶囊 hover（主题入口已移入视图菜单） --- */
 html[data-skin="apple"] .menubar .icon-btn {
   border-radius: 6px; color: var(--text-2);
 }
-html[data-skin="apple"] #themeBtn:hover,
 html[data-skin="apple"] .menubar .icon-btn:hover { background: var(--panel-3); color: var(--accent); }
-html[data-skin="apple"] .theme-glyph { color: var(--accent); }
 
 /* --- 快捷入口：盘符/位置胶囊更饱满，激活态石墨底 + 反色字 --- */
 html[data-skin="apple"] .quickbar { background: var(--bg-2); }

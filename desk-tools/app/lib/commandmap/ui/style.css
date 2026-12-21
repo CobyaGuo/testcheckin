@@ -128,6 +128,15 @@
 .cmd-card:hover .c-more, .cmd-card.selected .c-more, .cmd-card .c-more:focus { opacity: 1; }
 .cmd-card .c-more:hover { background: var(--panel-3); color: var(--text); }
 .cmd-card .c-more .ic { width: 14px; height: 14px; }
+/* 运行中标志统一槽位：卡片右上角固定位置，与 c-more 互斥占位。
+   所有运行中的卡片标志都在同一位置，不随命令名长短浮动。 */
+.cmd-card .c-run {
+  position: absolute; top: 6px; right: 6px;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px;
+}
+.cmd-card.running .c-more { display: none; }
+.cmd-card.running .c-name { padding-right: 26px; }
 .hit { color: var(--accent); background: var(--accent-soft); border-radius: var(--radius); padding: 1px 7px; font-size: 10px; }
 /* 运行中：图标指示，不显示「运行中」文字 */
 .run-ind { display: inline-flex; align-items: center; color: var(--green); vertical-align: -2px; }
@@ -230,6 +239,10 @@
 .menu-item .shortcut { margin-left: auto; color: var(--text-3); font-size: 10px; }
 .menu-sep { height: 1px; background: var(--line); margin: 4px 6px; }
 .menu-item.picker-on { background: var(--accent); color: var(--accent-text); }
+/* 菜单勾选槽：与 shortcut 并存时仍右对齐，勾选标记在最后 */
+.menu-item .mi-check { color: var(--accent); font-weight: 700; }
+.menu-item .shortcut ~ .mi-check { margin-left: 10px; }
+.menu-item:hover .mi-check { color: inherit; }
 
 /* 点击式选择器（打标签 / 添加到收藏）：标题栏 + 关闭 + 搜索 + 分层列表 + 底栏 */
 .submenu { min-width: 240px; max-width: 300px; max-height: 420px; overflow-y: auto; }

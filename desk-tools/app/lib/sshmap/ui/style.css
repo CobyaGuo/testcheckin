@@ -188,6 +188,10 @@
 .menu-item:hover { background: var(--accent-soft); }
 .menu-sep { height: 1px; background: var(--line); margin: 4px 0; }
 .shortcut { margin-left: auto; color: var(--text-3); font-size: 11px; }
+/* 菜单勾选槽：勾选符统一放在条目末尾（与 CommandMap 一致） */
+.menu-item .mi-check { margin-left: auto; color: var(--accent); font-weight: 700; }
+.menu-item .shortcut ~ .mi-check { margin-left: 10px; }
+.menu-item:hover .mi-check { color: inherit; }
 .modal-overlay { position: fixed; inset: 0; z-index: 200; background: var(--overlay); display: flex; align-items: center; justify-content: center; }
 .modal-overlay[hidden] { display: none; }
 .modal { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-pop); padding: 20px; min-width: 360px; max-width: 560px; max-height: 86vh; overflow: auto; }

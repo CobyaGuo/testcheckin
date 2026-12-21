@@ -70,9 +70,8 @@
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
 }
 .icon-btn:hover { background: var(--panel-3); color: var(--text); }
-.theme-glyph { font-size: 14px; color: var(--accent); }
 
-/* 苹果风格开关已移入「视图」菜单的勾选项（.mi-check），不再有右上角胶囊开关。 */
+/* 苹果风格与明暗主题已移入「视图」菜单的勾选项（.mi-check），不再有右上角主题按钮。 */
 
 /* ---------- 快捷入口行：纯图标，无文字 ---------- */
 .quickbar {
@@ -586,8 +585,8 @@
   font-size: 12px; color: var(--text); cursor: pointer;
 }
 .mi:hover { background: var(--accent); color: var(--accent-text); }
-/* 菜单勾选槽：macOS 风格，勾选态显示 ✓，未勾选留空占位保证图标对齐 */
-.mi-check { width: 12px; flex: 0 0 12px; text-align: center; color: var(--accent); font-weight: 700; }
+/* 菜单勾选槽：macOS 风格，勾选态显示 ✓，未勾选留空占位；统一靠条目末尾（与 CommandMap 一致） */
+.mi-check { width: 12px; flex: 0 0 12px; margin-left: auto; text-align: center; color: var(--accent); font-weight: 700; }
 /* hover 时勾选符继承 .mi:hover 的 --accent-text（蓝底白字），无需另设颜色 */
 .mi-check.on { opacity: 1; }
 .mi .mk { margin-left: auto; font-size: 11px; opacity: .9; }

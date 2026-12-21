@@ -383,7 +383,7 @@
     else if (usage.count) parts.push('×' + usage.count);
     else parts.push('未运行');
     if (cmd.parallel === '互斥') parts.push('互斥');
-    if (isRunningCmd(cmd.id)) parts.push('运行中');
+    // 运行中标志统一放在卡片右上角固定槽位，不再在名字/副标题里重复出现。
     return parts.join(' · ');
   }
   function isRunningCmd(cid) {
@@ -465,10 +465,13 @@
   function menuHtml(items) {
     return items.map((it) => {
       if (it.sep) return '<div class="menu-sep"></div>';
-      return '<div class="menu-item" data-act="' + esc(it.act) + '">' +
+      const checked = it.checked ? '<span class="mi-check" aria-hidden="true">✓</span>' : '';
+      return '<div class="menu-item' + (it.checked ? ' is-checked' : '') + '" data-act="' + esc(it.act) + '"' +
+        (it.checked ? ' aria-checked="true"' : '') + '>' +
         (it.ico ? ico(it.ico, 'mi-ic') : '<span class="mi-ic"></span>') +
         '<span>' + esc(it.label) + '</span>' +
-        (it.shortcut ? '<span class="shortcut">' + esc(it.shortcut) + '</span>' : '') + '</div>';
+        (it.shortcut ? '<span class="shortcut">' + esc(it.shortcut) + '</span>' : '') +
+        checked + '</div>';
     }).join('');
   }
   function bindMenu(el, items, onAct) {
@@ -1382,12 +1385,15 @@
     host.innerHTML = rows.map((cmd) => {
       const hits = hitFields(cmd, words);
       const badge = timeBadge((state.usage[cmd.id] || {}).last_ts || 0);
+      const running = isRunningCmd(cmd.id);
+      // 运行标志固定在卡片右上角单一槽位（与 c-more 互斥占位）：所有卡片位置一致，
+      // 不随命令名长短浮动；运行中时隐藏 c-more，避免两个图标右上打架。
       return '<div class="cmd-card' + (cmd.id === state.selectedId ? ' selected' : '') +
-        '" data-id="' + esc(cmd.id) + '" title="' + cmdTooltip(cmd) + '">' +
-        '<div class="c-name">' + esc(cmd.alias) +
-        (isRunningCmd(cmd.id) ? ' ' + runningIcon() : '') + '</div>' +
+        (running ? ' running' : '') + '" data-id="' + esc(cmd.id) + '" title="' + cmdTooltip(cmd) + '">' +
+        '<div class="c-name">' + esc(cmd.alias) + '</div>' +
         '<div class="c-info">' + esc(entryInfo(cmd, badge)) + '</div>' +
         (hits.length ? '<div class="c-hits">' + hits.map((h) => '<span class="hit">' + esc(h) + '</span>').join('') + '</div>' : '') +
+        (running ? '<span class="c-run">' + runningIcon() + '</span>' : '') +
         '<button type="button" class="c-more" title="更多操作（与右键菜单相同）">' + ico('more', 'sm') + '</button>' +
         '</div>';
     }).join('');
@@ -1475,7 +1481,35 @@
       '<button class="mini-btn" data-ra="log" data-rid="' + esc(r.rid) + '">查看日志</button>' +
       '</div></div>';
   }
+  // 执行记录滚动跟随：贴底则跟随到新底部，上翻查看历史时保留距底偏移不抢位置。
+  // 真正的滚动容器是 .page（statsPage/detailPage）与每条 .record-out，而非 #*Records。
+  // 记录「距底距离」而非布尔值：重建 DOM 后 scrollTop 归零，按偏移恢复可同时满足两种意图。
+  function captureScrollState() {
+    const st = {};
+    const dist = (el) => el.scrollHeight - el.scrollTop - el.clientHeight;
+    ['statsPage', 'detailPage'].forEach((id) => {
+      const el = $(id); if (el) st['page:' + id] = dist(el);
+    });
+    $$('.record-out').forEach((el) => {
+      const rec = el.closest('.record');
+      if (rec && rec.dataset.rid) st['out:' + rec.dataset.rid] = dist(el);
+    });
+    return st;
+  }
+  function restoreScrollState(st) {
+    const apply = (el, key) => {
+      if (!el) return;
+      const d = (key in st) ? st[key] : 0;  // 新容器无记录，默认贴底
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - d);
+    };
+    ['statsPage', 'detailPage'].forEach((id) => apply($(id), 'page:' + id));
+    $$('.record-out').forEach((el) => {
+      const rec = el.closest('.record');
+      if (rec && rec.dataset.rid) apply(el, 'out:' + rec.dataset.rid);
+    });
+  }
   function renderRecords() {
+    const scrollState = captureScrollState();
     const all = state.records.slice(0, 10);
     const detail = state.records.filter((r) => r.cid === state.selectedId).slice(0, 10);
     const hint = '<span class="muted">日志：app/logs/commandmap.log（点「查看日志」打开）</span>';
@@ -1484,6 +1518,7 @@
     $('#globalRecords').innerHTML = all.map(recordHtml).join('');
     $('#detailRecords').innerHTML = detail.map(recordHtml).join('') ||
       '<div class="muted">暂无执行记录</div>';
+    restoreScrollState(scrollState);
     $$('[data-ra]').forEach((b) => b.addEventListener('click', () => {
       const rid = b.dataset.rid, act = b.dataset.ra;
       const r = state.records.find((x) => x.rid === rid);
@@ -2065,6 +2100,18 @@
     state.ui.theme = name;
     fire('setTheme', name);
   }
+  // 苹果风格皮肤：默认开启，与明暗主题正交，只叠加视觉层，不改 DOM/布局/功能。
+  // 唯一入口：同步写 html[data-skin] + localStorage；菜单勾选态由 data-skin 派生。
+  function applySkin(on, persist) {
+    const apple = !!on;
+    document.documentElement.setAttribute('data-skin', apple ? 'apple' : 'standard');
+    try { localStorage.setItem('desktools-skin-commandmap', apple ? 'apple' : 'standard'); } catch (e) {}
+    state.ui.skin = apple ? 'apple' : 'standard';
+    if (persist) persistSoon();
+  }
+  function isAppleSkin() {
+    return document.documentElement.getAttribute('data-skin') !== 'standard';
+  }
   function applyFontScale(scale) {
     state.ui.fontScale = scale;
     document.documentElement.style.zoom = String(1 + scale * 0.06);
@@ -2132,8 +2179,9 @@
         { act: 'zoom-out', label: '缩小', shortcut: 'Ctrl+-' },
         { act: 'zoom-reset', label: '恢复默认', shortcut: 'Ctrl+0' },
         { act: 'sep2', sep: true },
-        { act: 'theme-dark', label: '深色' },
-        { act: 'theme-light', label: '浅色（米灰）' },
+        { act: 'appleskin', label: '苹果风格', checked: isAppleSkin() },
+        { act: 'theme-dark', label: '深色', checked: state.ui.theme === 'dark' },
+        { act: 'theme-light', label: '浅色（米灰）', checked: state.ui.theme === 'light' },
       ] : [
         { act: 'help', label: '帮助 / 关于', shortcut: 'F1', ico: 'help' },
         { act: 'about', label: '关于 CommandMap' },
@@ -2145,6 +2193,7 @@
         else if (act === 'zoom-in') applyFontScale(state.ui.fontScale + 1);
         else if (act === 'zoom-out') applyFontScale(state.ui.fontScale - 1);
         else if (act === 'zoom-reset') applyFontScale(0);
+        else if (act === 'appleskin') applySkin(!isAppleSkin(), true);
         else if (act === 'theme-dark') applyTheme('dark');
         else if (act === 'theme-light') applyTheme('light');
         else if (act === 'help' || act === 'about') showHelp();
@@ -2170,8 +2219,7 @@
       el.addEventListener('mouseenter', cancelMenuHide);
       el.addEventListener('mouseleave', hideMenuSoon);
     });
-    $('#themeBtn').addEventListener('click', () =>
-      applyTheme(state.ui.theme === 'dark' ? 'light' : 'dark'));
+    // 主题入口统一在「视图」菜单（苹果风格 / 深色 / 浅色），右上角不再放切换按钮
     document.addEventListener('click', () => {
       closeMenus();
       if (_pickerOpen && !_suppressDocClick) closePicker();
@@ -2323,6 +2371,8 @@
     state.ui = boot.ui || state.ui;
     const ui = state.ui;
     document.documentElement.setAttribute('data-theme', ui.theme === 'light' ? 'light' : 'dark');
+    // 苹果皮肤默认开启：仅后端显式存档 standard 才回退，尊重首屏脚本已应用的状态。
+    if (ui.skin === 'standard') applySkin(false, false);
     document.documentElement.style.zoom = String(1 + (ui.fontScale || 0) * 0.06);
     const nav = ui.nav || {};
     state.nav = {

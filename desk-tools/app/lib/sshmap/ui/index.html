@@ -10,12 +10,16 @@
   try {
     var t = localStorage.getItem('desktools-theme-sshmap');
     if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+    // 苹果皮肤默认开启，仅显式 standard 才回退经典皮肤（与 FileMap / CommandMap 口径一致）。
+    var s = localStorage.getItem('desktools-skin-sshmap');
+    if (s !== 'standard') document.documentElement.setAttribute('data-skin', 'apple');
   } catch (e) {}
 })();
 </script>
 <link rel="stylesheet" href="../../ui-common/theme.css">
 <link rel="stylesheet" href="vendor/xterm.min.css">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="apple.css">
 </head>
 <body>
 <div class="app" id="app">
@@ -31,7 +35,6 @@
     <div class="menubar-spacer"></div>
     <span class="app-summary" id="appSummary">0 会话 · 0 在线</span>
     <button class="icon-btn small tool-plus" id="newSessionBtn" title="新建：主机 / 快捷命令 / 会话" aria-label="新建" data-ico="plus"></button>
-    <button class="icon-btn small" id="themeBtn" title="切换主题 (Ctrl+Shift+L)" aria-label="切换主题" data-ico="theme"></button>
   </div>
 
   <!-- 四栏主体 -->

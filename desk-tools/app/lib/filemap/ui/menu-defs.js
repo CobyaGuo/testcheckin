@@ -34,6 +34,8 @@
       { ico: 'eye', label: '显示隐藏文件', key: 'Ctrl+.', act: 'hidden', check: 'showHidden' },
       { sep: true },
       { ico: 'sparkle', label: '苹果风格', act: 'appleskin', check: 'appleSkin' },
+      { ico: 'theme', label: '深色', act: 'theme-dark', check: 'themeDark' },
+      { ico: 'theme', label: '浅色（米灰）', act: 'theme-light', check: 'themeLight' },
       { sep: true },
       { ico: 'plus', label: '字号 ＋', act: 'fontplus' },
       { ico: 'minus', label: '字号 −', act: 'fontminus' },

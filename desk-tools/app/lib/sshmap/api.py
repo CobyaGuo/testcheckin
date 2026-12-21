@@ -88,6 +88,10 @@ class Api(SessionMixin, StoreMixin, NavMixin):
         theme = self.ui_layout.get("theme", "dark")
         if theme not in ("dark", "light"):
             theme = "dark"
+        # 苹果皮肤默认开启；仅显式保存 standard 才回退经典皮肤
+        skin = self.ui_layout.get("skin", "apple")
+        if skin not in ("apple", "standard"):
+            skin = "apple"
         return _j({
             "hosts": self.hosts,
             "commands": self.commands,
@@ -95,6 +99,7 @@ class Api(SessionMixin, StoreMixin, NavMixin):
             "warnings": list(self.warnings),
             "ui": {
                 "theme": theme,
+                "skin": skin,
                 "fontScale": clamp_font_scale(self.ui_layout.get("fontScale", 0)),
                 "splitterRatio": self.ui_layout.get("splitterRatio", []),
                 "maximized": bool(self.ui_layout.get("maximized", False)),
