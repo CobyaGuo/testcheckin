@@ -12,6 +12,8 @@
 """
 import json
 import os
+import shlex
+import subprocess
 import threading
 import traceback
 import uuid
@@ -82,6 +84,30 @@ class _BoundSignal:
 
 def _j(obj):
     return json.dumps(obj, ensure_ascii=False)
+
+
+def _exe_from_command(cmd):
+    """从注册表 shell\\open\\command 值里提取可执行文件绝对路径。
+
+    形如 `"C:\\Program Files\\X\\app.exe" "%1"` / `C:\\x\\app.exe %1`；
+    只接受存在的 .exe，避免把参数当程序。
+    """
+    if not cmd or not isinstance(cmd, str):
+        return ""
+    try:
+        parts = shlex.split(cmd, posix=False)
+    except ValueError:
+        parts = cmd.split()
+    for part in parts:
+        p = part.strip().strip('"')
+        if not p or "%" in p:
+            continue
+        if not os.path.isabs(p):
+            continue
+        if os.path.splitext(p)[1].lower() != ".exe":
+            continue
+        return p if os.path.isfile(p) else ""
+    return ""
 
 
 def _decode_cmd_bytes(data):
@@ -492,6 +518,240 @@ class Api:
             if config.add_recent(self.cfg, path, persist=True):
                 self.storeChanged.emit()
         return _j(result)
+
+    @Slot(str, result=str)
+    def listOpenWithApps(self, path):
+        """列出可以打开该文件的程序，供右键「打开方式」二级菜单使用。
+
+        Windows 从注册表 FileAssociations / OpenWithProgids / App Paths 汇总，
+        macOS 从 /Applications 归纳常见程序。只返回真实存在的可执行文件，
+        去重后按名称排序；失败返回空列表而不是报错，菜单自动降级为「选择其他应用」。
+        """
+        try:
+            target = os.path.abspath(os.path.expanduser(path or ""))
+            if not os.path.isfile(target):
+                return _j({"ok": False, "error": "文件不存在", "apps": []})
+            apps, seen = [], set()
+
+            def add(exe, name=None, source=""):
+                if not exe or not os.path.isfile(exe):
+                    return
+                key = os.path.normcase(os.path.normpath(exe))
+                if key in seen:
+                    return
+                seen.add(key)
+                apps.append({
+                    "id": exe,
+                    "name": name or os.path.splitext(os.path.basename(exe))[0],
+                    "exe": exe,
+                    "source": source,
+                })
+
+            if os.name == "nt":
+                try:
+                    import winreg
+                    ext = os.path.splitext(target)[1].lower()
+                    roots = [(winreg.HKEY_CURRENT_USER, r"Software\Classes"),
+                             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes"),
+                             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes\WOW6432Node")]
+                    # 1) 该扩展名已登记的 OpenWithProgids / FileAssociations
+                    for root, base in roots:
+                        for sub in ("OpenWithProgids", "FileAssociations"):
+                            try:
+                                with winreg.OpenKey(root, base + ext + "\\" + sub) as k:
+                                    i = 0
+                                    while True:
+                                        try:
+                                            prog, _ = winreg.EnumValue(k, i)
+                                        except OSError:
+                                            break
+                                        i += 1
+                                        for r2, b2 in roots:
+                                            try:
+                                                with winreg.OpenKey(r2, b2 + "\\" + prog +
+                                                                    r"\shell\open\command") as ck:
+                                                    cmd = winreg.QueryValueEx(ck, "")[0]
+                                                    exe = _exe_from_command(cmd)
+                                                    add(exe, prog.split(".")[0], "assoc")
+                                                    break
+                                            except OSError:
+                                                continue
+                            except OSError:
+                                continue
+                    # 2) App Paths：常见编辑器/浏览器即使未登记扩展名也允许临时打开
+                    for root, base in ((winreg.HKEY_LOCAL_MACHINE,
+                                        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"),
+                                       (winreg.HKEY_CURRENT_USER,
+                                        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths")):
+                        try:
+                            with winreg.OpenKey(root, base) as k:
+                                i = 0
+                                while True:
+                                    try:
+                                        name = winreg.EnumKey(k, i)
+                                    except OSError:
+                                        break
+                                    i += 1
+                                    if not name.lower().endswith(".exe"):
+                                        continue
+                                    try:
+                                        with winreg.OpenKey(root, base + "\\" + name) as ck:
+                                            try:
+                                                exe = winreg.QueryValueEx(ck, "")[0]
+                                            except OSError:
+                                                exe = ""
+                                            exe = exe.strip('"') if exe else ""
+                                            if not exe or not os.path.isfile(exe):
+                                                continue
+                                            add(exe, os.path.splitext(name)[0], "apppaths")
+                                    except OSError:
+                                        continue
+                        except OSError:
+                            continue
+                except Exception:
+                    pass
+                # 3) 系统自带兜底：记事本对文本文件总可用
+                system32 = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32")
+                add(os.path.join(system32, "notepad.exe"), "记事本", "builtin")
+                add(os.path.join(system32, "mspaint.exe"), "画图", "builtin")
+                add(os.path.join(system32, "write.exe"), "写字板", "builtin")
+            elif os.name == "darwin":
+                # macOS：Finder 的「打开方式」列出能处理该类型的 App；这里给常见候选，
+                # 由 openWithSystem 调起系统选择器补齐其余应用。
+                candidates = [
+                    ("TextEdit", "/Applications/TextEdit.app"),
+                    ("Preview", "/Applications/Preview.app"),
+                    ("Safari", "/Applications/Safari.app"),
+                    ("Visual Studio Code", "/Applications/Visual Studio Code.app"),
+                    ("Google Chrome", "/Applications/Google Chrome.app"),
+                ]
+                for name, app in candidates:
+                    if os.path.isdir(app):
+                        add(app, name, "common")
+            apps.sort(key=lambda a: (a["name"] or "").lower())
+            return _j({"ok": True, "apps": apps[:40], "platform": os.name})
+        except Exception as exc:
+            return _j({"ok": False, "error": str(exc), "apps": []})
+
+    @Slot(str, str, result=str)
+    def openWithApp(self, path, appId):
+        """用 listOpenWithApps 返回的 id（可执行文件路径）打开文件。"""
+        try:
+            target = os.path.abspath(os.path.expanduser(path or ""))
+            if not os.path.isfile(target):
+                return _j({"ok": False, "error": "文件不存在"})
+            exe = os.path.abspath(os.path.expanduser(appId or ""))
+            if not os.path.isfile(exe):
+                return _j({"ok": False, "error": "程序不存在"})
+            if os.name == "nt":
+                subprocess.Popen([exe, target], shell=False)  # noqa: S603
+            elif os.name == "darwin":
+                subprocess.Popen(["open", "-a", exe, target], shell=False)  # noqa: S603
+            else:
+                subprocess.Popen([exe, target], shell=False)  # noqa: S603
+            config.add_recent(self.cfg, target, persist=True)
+            self.storeChanged.emit()
+            return _j({"ok": True})
+        except Exception as exc:
+            return _j({"ok": False, "error": str(exc)})
+
+    @Slot(str, result=str)
+    def openWithSystem(self, path):
+        """调起系统「打开方式」对话框，让用户选择未列出的其他程序。"""
+        try:
+            target = os.path.abspath(os.path.expanduser(path or ""))
+            if not os.path.isfile(target):
+                return _j({"ok": False, "error": "文件不存在"})
+            if os.name == "nt":
+                # ShellExecuteEx 的 openas 谓词会弹出系统「打开方式」对话框
+                import ctypes
+                from ctypes import wintypes
+                SEE_MASK_NOCLOSEPROCESS = 0x00000040
+                class SHELLEXECUTEINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.DWORD), ("fMask", wintypes.ULONG),
+                                ("hwnd", wintypes.HWND), ("lpVerb", wintypes.LPCWSTR),
+                                ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+                                ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int),
+                                ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                                ("lpClass", wintypes.LPCWSTR), ("hKeyClass", wintypes.HKEY),
+                                ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE),
+                                ("hProcess", wintypes.HANDLE)]
+                sei = SHELLEXECUTEINFO()
+                sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFO)
+                sei.fMask = SEE_MASK_NOCLOSEPROCESS
+                sei.lpVerb = "openas"
+                sei.lpFile = target
+                sei.nShow = 1
+                ok = ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei))
+                return _j({"ok": bool(ok), "error": "" if ok else "系统打开方式对话框调用失败"})
+            elif os.name == "darwin":
+                # macOS 无命令行等价的「打开方式」对话框；打开 Finder 让用户在访达里选
+                subprocess.Popen(["open", "-R", target], shell=False)  # noqa: S603
+                return _j({"ok": True, "hint": "macOS 请在访达中右键文件选择「打开方式」"})
+            return _j({"ok": False, "error": "当前系统不支持打开方式对话框"})
+        except Exception as exc:
+            return _j({"ok": False, "error": str(exc)})
+
+    @Slot(str, result=str)
+    def copyFileDrop(self, paths):
+        """把真实文件写入系统剪贴板的 CF_HDROP，供粘贴到 Outlook/编辑器作为附件。"""
+        try:
+            arr = json.loads(paths) if isinstance(paths, str) else paths
+            if not isinstance(arr, list) or not arr:
+                return _j({"ok": False, "error": "没有选中文件"})
+            valid = [os.path.abspath(os.path.expanduser(p)) for p in arr]
+            valid = [p for p in valid if os.path.exists(p)]
+            if not valid:
+                return _j({"ok": False, "error": "文件不存在"})
+            if os.name != "nt":
+                return _j({"ok": False, "error": "仅 Windows 支持复制文件本体"})
+            import ctypes
+            from ctypes import wintypes
+            CF_HDROP = 15
+            GMEM_MOVEABLE = 0x0002
+
+            class DROPFILES(ctypes.Structure):
+                _fields_ = [("pFiles", wintypes.DWORD), ("pt", wintypes.POINT),
+                            ("fNC", wintypes.BOOL), ("fWide", wintypes.BOOL)]
+
+            payload = "\0".join(valid) + "\0\0"
+            data = payload.encode("utf-16-le")
+            size = ctypes.sizeof(DROPFILES) + len(data)
+            kernel32 = ctypes.windll.kernel32
+            user32 = ctypes.windll.user32
+            # 64 位下 DWORD 会截断 size，必须显式声明 size_t 参数类型
+            kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+            kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+            kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalLock.restype = wintypes.LPVOID
+            kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+            user32.OpenClipboard.argtypes = [wintypes.HWND]
+            user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+            h = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
+            if not h:
+                return _j({"ok": False, "error": "内存分配失败"})
+            p = kernel32.GlobalLock(h)
+            df = DROPFILES.from_address(p)
+            df.pFiles = ctypes.sizeof(DROPFILES)
+            df.fNC = 0
+            df.fWide = 1
+            ctypes.memmove(p + ctypes.sizeof(DROPFILES), data, len(data))
+            kernel32.GlobalUnlock(h)
+            if not user32.OpenClipboard(None):
+                kernel32.GlobalFree(h)
+                return _j({"ok": False, "error": "无法打开剪贴板"})
+            try:
+                user32.EmptyClipboard()
+                if not user32.SetClipboardData(CF_HDROP, h):
+                    kernel32.GlobalFree(h)
+                    return _j({"ok": False, "error": "写入剪贴板失败"})
+                h = None  # 所有权移交系统，不能在这里释放
+            finally:
+                user32.CloseClipboard()
+            return _j({"ok": True, "count": len(valid)})
+        except Exception as exc:
+            return _j({"ok": False, "error": str(exc)})
 
     @Slot(str, result=str)
     def browseFolder(self, start_path):

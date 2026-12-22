@@ -22,6 +22,7 @@
     forward: '<path d="M9 5l7 7-7 7"/>',
     up: '<path d="M5 15l7-7 7 7"/>',
     refresh: '<path d="M20 11a8 8 0 1 0-2 6"/><path d="M20 5v6h-6"/>',
+    swap: '<path d="M4 8h13M14 5l3 3-3 3M20 16H7M10 13l-3 3 3 3"/>',
     close: '<path d="M6 6l12 12M18 6L6 18"/>',
     clear: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
     folder: '<path d="M3 7h6l2 2h10v10H3z"/>',
@@ -52,6 +53,8 @@
     terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
     save: '<path d="M5 3h11l3 3v15H5z"/><path d="M8 3v6h8V3M8 21v-7h8v7"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
+    // 新建标签：带 + 的标签页，区别于普通 plus（新建文件/文件夹）
+    newtab: '<path d="M3 7h11l2 2h5v10H3z"/><path d="M11 12v5M8.5 14.5h5"/>',
     minus: '<path d="M5 12h14"/>',
     check: '<path d="m5 12 5 5L20 7"/>',
     warn: '<path d="M12 3 2 20h20z"/><path d="M12 9v5M12 17h.01"/>',
@@ -70,6 +73,8 @@
     freq: '<path d="M3 17l5-5 4 4 8-8"/><path d="M20 8v5h-5"/>',
     recent: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     sets: '<path d="M3 8h6l2 2h10v10H3z"/><path d="M3 8V6h6l2 2"/>',
+    // FileMap 收藏集专属：层叠符号，避免与普通目录 folder 图标混淆
+    favset: '<path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 12 9 5 9-5"/>',
     smarts: '<path d="m12 3 2.2 5.2L20 9l-4 4 1 6-5-3-5 3 1-6-4-4 5.8-.8z"/>',
     cmd: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
     play: '<path d="M8 5v14l11-7z"/>',
@@ -139,8 +144,9 @@
     if (o.dot) inner += '<span class="tag-dot" style="background:' + esc(o.dot) + '"></span>';
     else if (o.icon) {
       const solid = o.color && (o.icon === 'folder' || o.icon === 'drive') ? 'folderSolid' : null;
-      inner += '<span class="tn-ic"' + (solid ? ' data-solid="1" style="color:' + esc(o.color) + '"' : '') +
-        '>' + ico(solid || o.icon) + '</span>';
+      inner += '<span class="tn-ic' + (o.icon === 'favset' ? ' is-favset' : '') + '"' +
+        (solid ? ' data-solid="1" style="color:' + esc(o.color) + '"' : '') +
+        '>' + ico(solid || o.icon, o.icon === 'favset' ? 'favset-ic' : '') + '</span>';
     } else if (o.color) inner += '<span class="tn-mark"></span>';
     // 描述统一只在 hover 信息卡（FileMap treeTip / CommandMap 原生 title）显示，
     // 列表节点一律单行；忽略 o.desc，避免任一 app 把描述塞回行内副标题。

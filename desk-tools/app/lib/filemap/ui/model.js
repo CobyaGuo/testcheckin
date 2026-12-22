@@ -47,7 +47,9 @@
   };
   function typeLabel(name) {
     const ext = String(name || '').split('.').pop().toLowerCase();
-    return TYPE_LABEL[ext] || (ext && ext.length <= 5 ? ext.toUpperCase() : 'FILE');
+    const label = TYPE_LABEL[ext] || (ext && /^[a-z0-9]{1,8}$/.test(ext) ? ext.toUpperCase() : 'FILE');
+    // 图标砖仅 23×23，最多显示前 4 个字母，避免 4 字母后缀溢出
+    return label.slice(0, 4);
   }
   function treeFileIconName(name) {
     const ext = String(name || '').split('.').pop().toLowerCase();

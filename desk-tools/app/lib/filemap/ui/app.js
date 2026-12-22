@@ -92,10 +92,13 @@
     active: 0,
     clip: null,          // { paths:[], mode:'copy'|'cut' }
     showHidden: false,
+    layout: 'dual',       // 单栏 / 双栏，持久化到 cfg.ui.layout
+    singleSide: 0,        // 单栏模式显示哪一栏：0=左 / 1=右（交换按钮切换）
     busy: false,
     // 数据中心（标签/链接/收藏/智能文件夹/最近文档）
     data: { tags: [], tagDefs: {}, fileTags: {}, links: [], favorites: [],
             favSets: {}, smarts: [], itemMeta: {}, recentFiles: [], newFileTypes: [] },
+    places: [],          // 系统常用位置（桌面/下载/文档/盘符/主目录），只读快捷入口
     virtual: null,       // 当前虚拟视图: {kind, name, ...}
     treeExpanded: {},    // 收藏树/标签展开状态
     pathKinds: {},       // 路径类型缓存: norm(path) -> {isDir, exists}，用于收藏集子项图标
@@ -310,10 +313,11 @@
     }));
   }
 
-  // 把两栏当前可见目录同步给后端轮询监视器，实现外部改动自动刷新
+  // 把当前可见栏的目录同步给后端轮询监视器；单栏时不监视隐藏的右栏
   function syncWatch() {
-    const paths = state.panes.map((p) => {
-      const t = p.tabs[p.activeTab];
+    const idxs = state.layout === 'single' ? [state.singleSide] : [0, 1];
+    const paths = idxs.map((i) => {
+      const p = state.panes[i], t = p && p.tabs[p.activeTab];
       return t ? t.path : '';
     }).filter(Boolean);
     fire('watchPaths', JSON.stringify(paths));
@@ -366,12 +370,15 @@
     state.sectionCollapsed = parseBoolMap(uiCfg.sectionCollapsed);
     state.sidebarFilter = String(uiCfg.sidebarFilter || '');
     state.splitRatio = Number((boot.window || {}).splitRatio) || .5;
+    state.layout = uiCfg.layout === 'single' ? 'single' : 'dual';
+    state.singleSide = uiCfg.singleSide === 1 || uiCfg.singleSide === '1' ? 1 : 0;
     state.showHidden = !!boot.showHidden;
     syncHiddenLabel();
     applyData(boot);
     const panes = boot.panes || [];
     state.active = boot.activePane || 0;
-    renderPlaces(boot.places || []);
+    state.places = boot.places || [];
+    renderPlaces(state.places);
     state.panes.forEach((pane, i) => {
       const saved = panes[i] || {};
       const tabs = Array.isArray(saved.tabs) && saved.tabs.length ? saved.tabs : [saved];
@@ -403,6 +410,7 @@
     applySplitRatio();
     await Promise.all([refreshPane(0), refreshPane(1)]);
     await hydrateVirtualTabs();
+    applyLayout();
     setActive(state.active);
     updateDisk();
     renderSidebarTrees();
@@ -539,10 +547,9 @@
   }
 
   /* ---------- 侧栏 ---------- */
-  // 所有常用位置统一放到快捷入口行（第三行）：桌面/下载/文档/图片/音乐/视频/主目录 + 各磁盘
-  // 固定锚点布局：位置区宽度固定，盘符超过 2 个时折叠为 +N，不推动后面的路径操作列。
-  const MAX_VISIBLE_DRIVES = 2;
-  let hiddenDrivePlaces = [];
+  // 系统常用位置统一放在侧栏「快捷入口」只读分组：桌面/下载/文档/图片/音乐/视频 + 盘符 + 主目录。
+  // 它们由后端按当前用户/系统动态生成，不属于用户收藏，不允许改名/删除/拖动。
+  const BUILTIN_PLACE_NAMES = ['桌面', '下载', '文档', '图片', '音乐', '视频', '主目录'];
 
   function isDrivePlace(pl) {
     return !!(pl && (pl.kind === 'drive' || /^[A-Za-z]:\\?$/.test(String(pl.path || ''))));
@@ -550,58 +557,45 @@
   function driveLetter(pl) {
     return String((pl && pl.path) || '').replace(/[:\\/].*$/, '').toUpperCase() || '?';
   }
-  function renderPlaces(places) {
-    renderQuickPlaces(places);
+  function normPlacePath(p) {
+    return String(p || '').replace(/[\\/]+$/, '').toLowerCase();
+  }
+  // 系统内置位置按固定名称判定：桌面/下载/文档/图片/音乐/视频/主目录。
+  // 收藏入口与收藏集子项里出现这些名称时一律只读：不改名/取消收藏/移除/拖动。
+  function isBuiltinName(name) {
+    return BUILTIN_PLACE_NAMES.indexOf(String(name || '')) >= 0;
+  }
+  // 收藏入口：名称命中内置即只读（放宽路径精确匹配——系统位置名称固定，路径写法会变）。
+  function isBuiltinFavorite(f) {
+    return !!f && isBuiltinName(f.name);
+  }
+  // 收藏集子项：按路径末段名判定内置（用户收藏到集合里的系统位置同样只读）。
+  function isBuiltinPath(path) {
+    if (!path) return false;
+    return isBuiltinName(fileName(path));
   }
 
-  function renderQuickPlaces(places) {
-    const host = $('#quickPlaces'); if (!host) return;
+  function renderPlaces(places) {
+    const host = $('#placesTree'); if (!host) return;
+    state.places = places || [];
     host.innerHTML = '';
-    const list = places || [];
-    const drives = list.filter(isDrivePlace);
-    const visiblePaths = new Set(drives.slice(0, MAX_VISIBLE_DRIVES).map(p => p.path));
-    hiddenDrivePlaces = drives.slice(MAX_VISIBLE_DRIVES);
-
-    // 分组留白：用户目录 | 盘符 | 主目录，避免一排图标挤在一起看不出层级
-    let homeSepEl = null;
-    const sep = () => {
-      const s = document.createElement('span'); s.className = 'quick-sep';
-      host.appendChild(s); return s;
-    };
-    let driveSep = false, homeSep = false;
+    const q = sidebarQuery();
+    const list = state.places.filter(p => !q || treeMatch(q, p.name, p.path));
     list.forEach((pl) => {
-      const isDrive = isDrivePlace(pl);
-      // 超出预算的盘符不在主行渲染，改由 +N 菜单承载
-      if (isDrive && !visiblePaths.has(pl.path)) return;
-      if (isDrive && !driveSep) { sep(); driveSep = true; }
-      if (pl.name === '主目录' && !homeSep) { homeSepEl = sep(); homeSep = true; }
-      const b = document.createElement('button');
-      b.className = 'quick-chip place-chip' + (isDrive ? ' is-drive' : '');
-      b.dataset.path = pl.path;
+      const drive = isDrivePlace(pl);
+      const label = drive ? driveLetter(pl) + ':' : pl.name;
       const g = placeGlyph(pl);
-      // 盘符只保留字母：系统动态生成、不过分突出，也更整齐
-      if (isDrive) {
-        // 与 demo 一致：蓝色小圆点 + 带冒号盘符，整枚是一个轻量胶囊
-        b.innerHTML = `<span class="drive-dot" aria-hidden="true"></span><span class="drive-letter">${esc(driveLetter(pl))}:</span>`;
-      } else {
-        b.innerHTML = badgeIcon(g.name, g.tone);
-      }
-      b.title = (isDrive ? '磁盘 ' : '') + pl.name + '（点击前往）';
-      b.setAttribute('aria-label', pl.name);
-      // 高亮不在这里锁定：统一由 syncQuickChips() 按当前栏真实路径派生。
-      b.addEventListener('click', () => navigate(state.active, pl.path));
-      host.appendChild(b);
+      const node = mkTreeNode({
+        label, icon: drive ? 'drive' : ((g && g.name) || 'folder'), path: pl.path, depth: 0,
+        className: 'place-node' + (drive ? ' place-drive' : ''),
+        onClick: () => navigate(state.active, pl.path),
+      });
+      node.dataset.path = pl.path;
+      node.dataset.place = '1';
+      node.title = pl.name + '（快捷入口，点击前往）';
+      node.setAttribute('aria-label', node.title);
+      host.appendChild(node);
     });
-
-    if (hiddenDrivePlaces.length) {
-      const more = document.createElement('button');
-      more.className = 'quick-chip place-chip is-drive quick-drive-more';
-      more.dataset.drivemore = '1';
-      more.textContent = '+' + hiddenDrivePlaces.length;
-      more.title = '更多磁盘：' + hiddenDrivePlaces.map(p => p.name || driveLetter(p)).join('、');
-      more.setAttribute('aria-label', more.title);
-      if (homeSepEl) host.insertBefore(more, homeSepEl); else host.appendChild(more);
-    }
     syncQuickChips();
   }
 
@@ -852,6 +846,8 @@
     fire('setUiPref', 'dirExpanded', JSON.stringify(state.dirExpanded));
     fire('setUiPref', 'sectionCollapsed', JSON.stringify(state.sectionCollapsed));
     fire('setUiPref', 'sidebarFilter', state.sidebarFilter || '');
+    fire('setUiPref', 'layout', state.layout);
+    fire('setUiPref', 'singleSide', state.singleSide);
   }
   let _uiSaveTimer = null;
   function scheduleUiSave() {
@@ -890,13 +886,228 @@
       splitTabRepaintQueued = true;
       requestAnimationFrame(() => {
         splitTabRepaintQueued = false;
-        // 窄栏隐藏次要列：阈值 420px（低于此值名称列会被 88+122px 挤到 <200px）
-        [left, right].forEach(p => p.classList.toggle('narrow', p.clientWidth > 0 && p.clientWidth < 420));
-        renderAllTabBars();
+        // 宽度动画期间冻结窄栏列切换与标签栏重排，避免动画中途列/标签突然跳变；
+        // 终态由 cancelLayoutWidthAnim(true) 一次提交。
+        if (!isLayoutAnimating()) {
+          [left, right].forEach(p => p.classList.toggle('narrow', p.clientWidth > 0 && p.clientWidth < 420));
+          renderAllTabBars();
+        }
       });
     }
   }
+  // Apple 皮肤流体动效：仅 data-skin=apple 且未开启减弱动态时启用，可随时打断。
+  function appleMotionEnabled() {
+    return document.documentElement.getAttribute('data-skin') === 'apple' &&
+           !window.matchMedia('(prefers-reduced-motion: reduce)').matches &&
+           typeof Element.prototype.animate === 'function';
+  }
+  const LAYOUT_FLEX_ITEMS = ['.pane[data-side="0"]', '.splitter', '.pane[data-side="1"]', '#infoPane'];
+  function captureLayoutWidths() {
+    const out = {};
+    LAYOUT_FLEX_ITEMS.forEach((sel) => {
+      const el = $(sel);
+      out[sel] = el ? el.getBoundingClientRect().width : 0;
+    });
+    return out;
+  }
+  let layoutAnim = null;
+  function isLayoutAnimating() { return !!layoutAnim; }
+  // 取消进行中的宽度动画并立刻提交终态；commit=true 时按终态重算标签栏与激活胶囊。
+  function cancelLayoutWidthAnim(commit) {
+    if (!layoutAnim) return;
+    const anim = layoutAnim;
+    clearTimeout(anim.timer);
+    cancelAnimationFrame(anim.raf);
+    layoutAnim = null;
+    // 动画结束/打断：把 tab 的过渡像素宽还原为响应式百分比，窗口后续缩放仍自适应
+    [0, 1].forEach((i) => {
+      const bar = $('[data-role="tabbar"]', $(`.pane[data-side="${i}"]`));
+      if (!bar) return;
+      const perRow = Number(bar.dataset.perRow) || 4;
+      const tabBasis = `calc((100% - 30px - ${(perRow - 1) * 3}px) / ${perRow})`;
+      $$('.tab', bar).forEach((el) => { el.style.flexBasis = tabBasis; });
+    });
+    LAYOUT_FLEX_ITEMS.forEach((sel) => {
+      const el = $(sel);
+      if (!el) return;
+      ['flex', 'transition', 'overflow', 'opacity', 'display', 'margin-right'].forEach((k) => el.style.removeProperty(k));
+    });
+    // 恢复 applySplitRatio 的分栏比例：否则清除行内 flex 后两栏会弹回 CSS 默认等宽，
+    // 单栏→双栏结束时出现「闪回初始」以及右栏 tab/胶囊二次跳变。
+    const splitLeft = $('.pane[data-side="0"]'), splitRight = $('.pane[data-side="1"]');
+    if (splitLeft && splitRight) {
+      const ratio = Math.max(.22, Math.min(.78, Number(state.splitRatio) || .5));
+      splitLeft.style.flex = `0 0 ${ratio * 100}%`;
+      splitRight.style.flex = '1 1 0';
+    }
+    const panes = $('#panes');
+    if (panes) panes.classList.remove('layout-animating');
+    if (commit) {
+      ['.pane[data-side="0"]', '.pane[data-side="1"]'].forEach((sel) => {
+        const p = $(sel);
+        if (p) p.classList.toggle('narrow', p.clientWidth > 0 && p.clientWidth < 420);
+      });
+      // 终态标签栏在动画起点已按终态宽度定好，这里只做亚像素几何对齐，不重建 DOM。
+      positionTabIndicator(0);
+      positionTabIndicator(1);
+    }
+  }
+  // 单双栏切换的滑动收展：三栏片段按旧/新宽度插值，信息栏保持完整宽度以负 margin-right 滑出/滑入。
+  // （若把信息栏 flex-basis 压到 0，其 16px 左右 padding + 1px 边框会卡出 33px 底宽，
+  //   导致 #panes 少 33px、左右栏溢出并在动画结束时闪一下。）
+  // 动画起点按终态栏宽一次定好 perRow / flexBasis，随后 tab 宽度随栏宽连续缩放；
+  // 全程只做亚像素胶囊跟随，不逐帧重算换行，避免多 tab 时反复跳变闪动。
+  function animateLayoutWidths(before) {
+    if (!appleMotionEnabled() || !before) return;
+    cancelLayoutWidthAnim(false); // 先清上一次残留行内样式，量到真实终态宽度再起新动画
+    const panesEl = $('#panes');
+    const infoEl = $('#infoPane');
+    const items = [];
+    LAYOUT_FLEX_ITEMS.forEach((sel) => {
+      if (sel === '#infoPane') return;
+      const el = $(sel);
+      if (el) items.push({ el, from: before[sel] || 0, to: el.getBoundingClientRect().width });
+    });
+    const active = items.filter((it) => Math.abs(it.from - it.to) >= 1);
+    const infoFrom = before['#infoPane'] || 0;
+    const infoTo = infoEl ? infoEl.getBoundingClientRect().width : 0;
+    const infoChanged = !!(infoEl && Math.abs(infoFrom - infoTo) >= 1);
+    if (!active.length && !infoChanged) return;
+    const anim = { timer: null, raf: 0 };
+    layoutAnim = anim;
+    if (panesEl) panesEl.classList.add('layout-animating');
+    active.forEach((it) => {
+      const wasVisible = it.from > 1, isVisible = it.to > 1;
+      it.el.style.transition = 'none';
+      it.el.style.display = it.el.classList.contains('pane') ? 'flex' : 'block';
+      it.el.style.overflow = 'hidden';
+      it.el.style.opacity = isVisible ? (wasVisible ? '1' : '0') : '1';
+      it.el.style.setProperty('flex', `0 0 ${it.from}px`, 'important');
+    });
+    const infoFull = infoTo > 1 ? infoTo : (infoFrom > 1 ? infoFrom : 0);
+    if (infoChanged) {
+      infoEl.style.transition = 'none';
+      infoEl.style.display = 'block';
+      infoEl.style.overflow = 'hidden';
+      infoEl.style.setProperty('flex', `0 0 ${infoFull}px`, 'important');
+      infoEl.style.marginRight = `-${Math.max(0, infoFull - infoFrom)}px`;
+      infoEl.style.opacity = infoFrom > 1 ? '1' : '0';
+    }
+    void panesEl.offsetWidth; // 强制起始宽度生效
+    // 按终态栏宽一次定好 tab 行数与 flexBasis；动画中百分比随栏宽连续缩放，不再逐帧重排。
+    [0, 1].forEach((i) => {
+      const it = items.find((x) => x.el === $(`.pane[data-side="${i}"]`));
+      if (it && it.to > 1) updateTabBarLayout(i, it.to);
+    });
+    active.forEach((it) => {
+      it.el.style.transition = 'flex 300ms var(--spring), opacity 220ms var(--spring)';
+      it.el.style.setProperty('flex', `0 0 ${it.to}px`, 'important');
+      if (it.to <= 1) it.el.style.opacity = '0';
+      else if (it.from <= 1) it.el.style.opacity = '1';
+    });
+    if (infoChanged) {
+      infoEl.style.transition = 'margin-right 300ms var(--spring), opacity 220ms var(--spring)';
+      infoEl.style.marginRight = `-${Math.max(0, infoFull - infoTo)}px`;
+      infoEl.style.opacity = infoTo > 1 ? '1' : '0';
+    }
+    positionTabIndicator(0);
+    positionTabIndicator(1);
+    const track = () => {
+      if (layoutAnim !== anim) return;
+      positionTabIndicator(0);
+      positionTabIndicator(1);
+      anim.raf = requestAnimationFrame(track);
+    };
+    anim.raf = requestAnimationFrame(track);
+    anim.timer = setTimeout(() => {
+      if (layoutAnim !== anim) return;
+      cancelLayoutWidthAnim(true);
+    }, 320);
+  }
+  // 交换两栏：新内容从来源方向柔和滑入，消除瞬切顿挫。
+  function pulseSwapMotion() {
+    if (!appleMotionEnabled()) return;
+    [0, 1].forEach((i) => {
+      const pane = $(`.pane[data-side="${i}"]`);
+      if (!pane) return;
+      pane.classList.remove('apple-swap-left', 'apple-swap-right');
+      void pane.offsetWidth;
+      pane.classList.add(i === 0 ? 'apple-swap-right' : 'apple-swap-left');
+    });
+  }
+  // 单双栏：只切可见性，非显示栏标签与状态完整保留；单栏时工具栏作用于当前显示的栏。
+  function applyLayout() {
+    const panes = $('#panes');
+    if (panes) {
+      panes.dataset.layout = state.layout;
+      panes.dataset.singleSide = String(state.singleSide);
+    }
+    $$('.layout-seg-btn').forEach((b) => {
+      const on = b.dataset.layout === state.layout;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    const seg = $('.layout-seg');
+    if (seg) seg.dataset.active = state.layout;
+    if (state.layout === 'single' && state.active !== state.singleSide) state.active = state.singleSide;
+    renderInfoPane();
+  }
+  function setLayout(mode) {
+    const next = mode === 'single' ? 'single' : 'dual';
+    if (state.layout === next) return;
+    const before = captureLayoutWidths();
+    state.layout = next;
+    applyLayout();
+    applySplitRatio();
+    animateLayoutWidths(before);
+    if (next === 'single') setActive(state.singleSide);
+    else refreshPane(1, true);
+    scheduleUiSave();
+  }
+  // 重绘一栏当前标签的内容：虚拟标签走聚合视图，普通目录走 refreshPane。
+  // 交换两栏后两栏的 tab 都换了，必须逐栏按新 tab 重绘；只调 refreshPane 会在
+  // 虚拟标签上提前 return（保留对方残留 DOM），表现为「交换后两边内容一样」。
+  async function repaintPane(idx) {
+    const t = cur(idx);
+    if (!t) return;
+    if (t.virtual) {
+      if (t.virtualStale) {
+        await hydrateViewEntries(t.virtual, t);
+        t.virtualStale = false;
+      }
+      t.dirStale = false;
+      renderVirtual(idx);
+    } else {
+      await refreshPane(idx);
+      t.dirStale = false;
+    }
+  }
+  // 交换两栏：单栏时切换显示的左/右栏；双栏时交换两栏的 tabs/activeTab（内容对调）。
+  function swapPanes() {
+    const before = captureLayoutWidths();
+    let done;
+    if (state.layout === 'single') {
+      state.singleSide = state.singleSide === 0 ? 1 : 0;
+      applyLayout();
+      animateLayoutWidths(before);
+      setActive(state.singleSide);
+      done = repaintPane(state.singleSide);
+    } else {
+      const a = state.panes[0], b = state.panes[1];
+      state.panes[0] = b; state.panes[1] = a;
+      const idx = state.active;
+      renderAllTabBars();
+      done = Promise.all([repaintPane(0), repaintPane(1)]).then(() => setActive(idx));
+    }
+    Promise.resolve(done).catch(() => {}).then(() => pulseSwapMotion());
+    scheduleUiSave();
+    toast(state.layout === 'single'
+      ? ('单栏显示' + (state.singleSide === 0 ? '左栏' : '右栏'))
+      : '已交换两栏', 'info');
+  }
   function renderSidebarTrees() {
+    // 快捷入口是只读系统分组，同样跟随侧栏搜索过滤。
+    renderPlaces(state.places);
     // 与 index.html 分区顺序一致：收藏集 / 智能文件夹 / 标签 / 链接 / 最近文档
     renderFavTree();
     renderSmartTree();
@@ -949,52 +1160,101 @@
     const visiblePaths = []; // 已展开可见的收藏集子项，按需补查类型（缓存命中不再 stat）
     (state.data.favorites || []).filter((f) => treeMatch(q, f.name, f.path)).forEach((f) => {
       const meta = getMeta('fav', f.path);
-      // 描述只在 hover 信息卡显示（bindTreeTip），列表内不再内联副标题。
+      // 系统内置入口（桌面/下载/文档/…）只读：不显示编辑按钮，右键只给「打开」。
+      const builtin = isBuiltinFavorite(f);
       const n = mkTreeNode({ label: f.name, color: meta.color, icon: 'star', path: f.path, depth: 0,
-        onEdit: () => openItemEditor('fav', f.path, { path: f.path, name: f.name }, meta),
+        onEdit: builtin ? null : () => openItemEditor('fav', f.path, { path: f.path, name: f.name }, meta),
+        editSlot: builtin,
         onClick: () => navigate(state.active, f.path) });
+      if (builtin) n.classList.add('builtin-place');
       bindTreeTip(n, 'favset', { name: f.name, path: f.path, count: 1 }, meta);
-      bindTreeMenu(n, (x, y) => showFavNodeMenu(x, y, f));
+      if (builtin) {
+        bindTreeMenu(n, (x, y) => showSimpleMenu(x, y,
+          [{ ico: 'folder', label: '打开', act: 'nav:' + f.path }],
+          (act) => simpleMenuAction(act)));
+      } else {
+        bindTreeMenu(n, (x, y) => showFavNodeMenu(x, y, f));
+      }
       host.appendChild(n);
     });
+    // 收藏集：名称含 / 表示层级（如「收藏集1/coby1」是「收藏集1」的子节点）。
+    // 按 / 拆成森林，父子同树；折叠 key 仍用完整集合名，兼容既有展开状态。
+    // 图标：集合用专属 favset（层叠符号），目录子项用 folder，普通文件按扩展名取语义图标。
     const sets = state.data.favSets || {};
-    Object.keys(sets).sort().forEach((name) => {
-      const meta = getMeta('favset', name);
-      const allPaths = sets[name] || [];
-      const paths = q ? allPaths.filter((p) => treeMatch(q, fileName(p), p)) : allPaths;
-      if (q && !treeMatch(q, name, meta.desc) && !paths.length) return;
-      const key = 'set:' + name;
-      const node = mkTreeNode({ label: name, color: meta.color, icon: 'folder', depth: 0,
-        className: 'tree-group tree-group-root',
-        count: paths.length,
-        expanded: treeExpanded(key, q),
-        chevronSlot: true, tkey: key,
-        onEdit: () => openItemEditor('favset', name, { name, count: allPaths.length, parent: meta.parent || '' }, meta),
-        onToggle: () => { state.treeExpanded[key] = !treeExpanded(key); renderFavTree(); scheduleUiSave(); },
-        onClick: () => openFavSetView(name, allPaths) });
-      bindTreeTip(node, 'favset', { name, parent: meta.parent || '', count: allPaths.length }, meta);
-      bindTreeMenu(node, (x, y) => showFavSetMenu(x, y, name, allPaths));
-      bindTreeDrop(node, (paths) => {
-        Promise.all(paths.map(p => call('addToSet', name, p))).then(() => toast(`已加入收藏集「${name}」`));
+    const names = Object.keys(sets).sort((a, b) => a.localeCompare(b));
+    const roots = {}, allNodes = {};
+    names.forEach((name) => {
+      const parts = String(name).split('/').map(s => s.trim()).filter(Boolean);
+      let cur = roots, full = '';
+      parts.forEach((seg) => {
+        full = full ? full + '/' + seg : seg;
+        if (!cur[seg]) {
+          const nd = { _seg: seg, _full: full, _children: {}, _paths: [] };
+          cur[seg] = nd; allNodes[full] = nd;
+        }
+        cur = cur[seg]._children;
       });
-      host.appendChild(node);
-      if (treeExpanded(key, q)) {
-        paths.forEach((p, pi) => {
-          const kind = state.pathKinds[norm(p)];
-          const missing = kind && kind.exists === false;
-          // 目录显示文件夹，普通文件按扩展名取语义图标；不存在的路径保留 link + ghost 提示。
-          const icon = missing ? 'link' : (kind && kind.isDir ? 'folder' : treeFileIconName(fileName(p)));
-          const child = mkTreeNode({ label: fileName(p), icon, path: p, depth: 1,
-            ghost: !!missing,
-            chevronSlot: true, tkey: key + '/' + p, tparent: key,
-            guides: guideGeom(1, [pi === paths.length - 1]),
-            onClick: () => newTabAt(state.active, p) });
-          bindTreeMenu(child, (x, y) => showSetItemMenu(x, y, name, p));
-          host.appendChild(child);
-          visiblePaths.push(p);
-        });
-      }
     });
+    names.forEach((name) => { if (allNodes[name]) allNodes[name]._paths = sets[name] || []; });
+
+    const subtreeMatches = (nd) => {
+      if (!q) return true;
+      if (treeMatch(q, nd._seg, getMeta('favset', nd._full).desc)) return true;
+      if ((nd._paths || []).some(p => treeMatch(q, fileName(p), p))) return true;
+      return Object.keys(nd._children).some(k => subtreeMatches(nd._children[k]));
+    };
+    // afterCount：同一兄弟层之后还有几个同级项，决定末子竖线是否收口。
+    const drawSets = (map, depth, lastFlags, parentKey, afterCount) => {
+      const segs = Object.keys(map).sort((a, b) => a.localeCompare(b))
+        .filter(seg => subtreeMatches(map[seg]));
+      segs.forEach((seg, si) => {
+        const nd = map[seg], full = nd._full;
+        const meta = getMeta('favset', full);
+        const allPaths = nd._paths || [];
+        const paths = q ? allPaths.filter(p => treeMatch(q, fileName(p), p)) : allPaths;
+        const key = 'set:' + full;
+        const flags = (lastFlags || []).concat([si === segs.length - 1 && !afterCount]);
+        const hasKids = Object.keys(nd._children).length > 0;
+        const hasPaths = paths.length > 0;
+        const expanded = treeExpanded(key, q);
+        const isReal = !!allNodes[full];
+        const node = mkTreeNode({
+          label: seg, color: meta.color, icon: 'favset', depth,
+          className: 'tree-group' + (depth === 0 ? ' tree-group-root' : ''),
+          count: allPaths.length || undefined,
+          guides: depth ? guideGeom(depth, flags) : null,
+          chevronSlot: true, tkey: key, tparent: parentKey || '',
+          expanded: (hasKids || hasPaths) ? expanded : undefined,
+          onToggle: (hasKids || hasPaths) ? () => { state.treeExpanded[key] = !expanded; renderFavTree(); scheduleUiSave(); } : null,
+          onEdit: isReal ? () => openItemEditor('favset', full, { name: full, count: allPaths.length, parent: meta.parent || '' }, meta) : null,
+          onClick: () => openFavSetView(full, allPaths),
+        });
+        bindTreeTip(node, 'favset', { name: full, parent: meta.parent || '', count: allPaths.length }, meta);
+        bindTreeMenu(node, (x, y) => showFavSetMenu(x, y, full, allPaths));
+        bindTreeDrop(node, (dropped) => {
+          Promise.all(dropped.map(p => call('addToSet', full, p))).then(() => toast(`已加入收藏集「${full}」`));
+        });
+        host.appendChild(node);
+        if (expanded) {
+          const pathCount = hasPaths ? paths.length : 0;
+          if (hasKids) drawSets(nd._children, depth + 1, flags, key, pathCount);
+          if (hasPaths) paths.forEach((p, pi) => {
+            const kind = state.pathKinds[norm(p)];
+            const missing = kind && kind.exists === false;
+            const icon = missing ? 'link' : (kind && kind.isDir ? 'folder' : treeFileIconName(fileName(p)));
+            const child = mkTreeNode({ label: fileName(p), icon, path: p, depth: depth + 1,
+              ghost: !!missing,
+              chevronSlot: true, tkey: key + '/' + p, tparent: key,
+              guides: guideGeom(depth + 1, flags.concat([pi === pathCount - 1])),
+              onClick: () => newTabAt(state.active, p) });
+            bindTreeMenu(child, (x, y) => showSetItemMenu(x, y, full, p));
+            host.appendChild(child);
+            visiblePaths.push(p);
+          });
+        }
+      });
+    };
+    drawSets(roots, 0, [], '', 0);
     if (visiblePaths.length) {
       // 首次看到新路径时异步补一次 stat；拿到 isDir 后仅重绘一次，后续命中缓存不再查询。
       ensurePathKinds(visiblePaths).then((changed) => { if (changed) renderFavTree(); });
@@ -1367,7 +1627,7 @@
     const paneEl = $(`.pane[data-side="${idx}"]`);
     const list = $('[data-role="filelist"]', paneEl);
     const vb = $('[data-role="vbanner"]', paneEl); if (vb) vb.remove();
-    if (!silent) list.innerHTML = '<div class="empty-state"><div class="big">' + ico('clock') + '</div><div>读取中…</div></div>';
+    // 不显示「读取中…」占位：本地目录读取很快，闪一下空态比直接保留旧内容更打扰。
 
     const data = await call('listDir', p.path);
     if (!data || !data.ok) {
@@ -1430,6 +1690,69 @@
     return p._listEntries || p.entries || [];
   }
 
+  // Mac Finder 风格分组头：文件夹与文件分开展示，计数为该组实际条数。
+  // 用 data-role=grouphead 标记，选择器一律用 .row，避免分组头混进选择/键盘导航。
+  function makeGroupHead(label, count, group, idx) {
+    const h = document.createElement('div');
+    const p = cur(idx);
+    const collapsed = !!(p && p._collapsedGroups && p._collapsedGroups.has(group));
+    h.className = 'grouphead' + (collapsed ? ' collapsed' : '');
+    h.dataset.role = 'grouphead';
+    h.dataset.group = group;
+    h.setAttribute('role', 'button');
+    h.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    h.title = collapsed ? '点击展开' : '点击折叠';
+    h.innerHTML = `<span class="gh-tw" aria-hidden="true">▾</span><span class="gh-label">${esc(label)}</span><span class="gh-count">${count}</span>`;
+    const toggle = (ev) => {
+      ev.stopPropagation();
+      const pane = cur(idx);
+      if (!pane) return;
+      if (!pane._collapsedGroups) pane._collapsedGroups = new Set();
+      if (pane._collapsedGroups.has(group)) pane._collapsedGroups.delete(group);
+      else pane._collapsedGroups.add(group);
+      if (pane.virtual && pane.virtual.entries) renderVirtualList(idx, pane.virtual.entries);
+      else renderList(idx, pane._listEntries || pane.entries || []);
+    };
+    h.addEventListener('click', toggle);
+    h.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(ev); }
+    });
+    return h;
+  }
+  // 在有序（文件夹在前）条目序列的指定区间插入分组头，返回要追加的节点数组。
+  function rowsWithGroupHeads(idx, entries, from, to) {
+    const out = [];
+    const p = cur(idx);
+    const collapsed = p && p._collapsedGroups;
+    const dirCount = countDirs(entries);
+    const fileCount = entries.length - dirCount;
+    for (let i = from; i < to; i++) {
+      if (dirCount && i === 0) out.push(makeGroupHead('文件夹', dirCount, 'folders', idx));
+      if (fileCount && i === dirCount) out.push(makeGroupHead('文件', fileCount, 'files', idx));
+      const group = i < dirCount ? 'folders' : 'files';
+      if (collapsed && collapsed.has(group)) continue;
+      out.push(makeListRow(idx, entries[i]));
+    }
+    return out;
+  }
+  function countDirs(entries) {
+    let n = 0;
+    for (const e of entries) if (e && e.isDir) n++;
+    return n;
+  }
+
+  // demo 在名称列右缘显示文件标签圆点；数据来自后端 fileTags，没有标签则不渲染。
+  function fileTagDots(e) {
+    const marks = (state.data.fileTags || {})[String(e.path || '').toLowerCase()] || [];
+    if (!marks.length) return '';
+    const dots = marks.map((m) => {
+      const name = typeof m === 'string' ? m : (m && m.t) || '';
+      const color = (state.data.tagDefs[name] || {}).color || '#8e8e93';
+      return `<i class="tag-dot" style="background:${esc(color)}" title="${esc(name)}"></i>`;
+    }).join('');
+    return `<span class="tags-mini">${dots}</span>`;
+  }
+
   function makeListRow(idx, e) {
     const row = document.createElement('div');
     const chosen = cur(idx).selected.has(e.path);
@@ -1441,7 +1764,7 @@
     row.dataset.isdir = e.isDir ? '1' : '';
     row.draggable = true;               // 关键：不设置 draggable，dragstart 永不触发
     row.innerHTML =
-      `<span class="r-name">${fileIcon(e)}<span class="label">${esc(e.name)}</span></span>` +
+      `<span class="r-name">${fileIcon(e)}<span class="label">${esc(e.name)}</span>${fileTagDots(e)}</span>` +
       `<span class="r-size">${esc(e.sizeText)}</span>` +
       `<span class="r-time">${esc(e.mtimeText)}</span>`;
     return row;
@@ -1482,7 +1805,7 @@
     if (from >= all.length) return;
     const to = Math.min(all.length, from + LIST_STEP);
     const frag = document.createDocumentFragment();
-    for (let i = from; i < to; i++) frag.appendChild(makeListRow(idx, all[i]));
+    rowsWithGroupHeads(idx, all, from, to).forEach((n) => frag.appendChild(n));
     const more = listMoreEl(list);
     if (more) list.insertBefore(frag, more); else list.appendChild(frag);
     p._listLimit = to;
@@ -1561,7 +1884,52 @@
     setViewMode(idx, order[(i + 1) % order.length]);
   }
 
+  // 列表 FLIP：排序/刷新重绘时按路径记录旧位置，重建后让同一行从旧位置滑到新位置。
+  // 新出现的行做一次极轻的上浮淡入；画廊视图已有 3D 变换，跳过 transform 位移。
+  const APPLE_EASE = 'cubic-bezier(.2,.9,.25,1)';
+  function captureListFlip(idx) {
+    const list = $('[data-role="filelist"]', $(`.pane[data-side="${idx}"]`));
+    if (!appleMotionEnabled() || !list) return null;
+    const base = list.getBoundingClientRect().top - list.scrollTop;
+    const map = Object.create(null);
+    const rows = list.querySelectorAll('.row[data-path]');
+    for (let i = 0; i < rows.length && i < 80; i++) {
+      map[rows[i].dataset.path] = rows[i].getBoundingClientRect().top - base;
+    }
+    return { list, map, gallery: list.classList.contains('gallery-view') };
+  }
+  function playListFlip(snap) {
+    if (!snap || !snap.list || !snap.list.isConnected) return;
+    const base = snap.list.getBoundingClientRect().top - snap.list.scrollTop;
+    const rows = snap.list.querySelectorAll('.row[data-path]');
+    // 整栏换目录 / 切标签时新旧路径无一匹配：直接呈现新内容，不做逐行淡入，避免全屏闪一下。
+    let matched = false;
+    for (let i = 0; i < rows.length && i < 80; i++) {
+      if (snap.map[rows[i].dataset.path] != null) { matched = true; break; }
+    }
+    if (!matched) return;
+    let stagger = 0;
+    for (let i = 0; i < rows.length && i < 80; i++) {
+      const row = rows[i];
+      const oldTop = snap.map[row.dataset.path];
+      if (oldTop != null) {
+        if (snap.gallery) continue;
+        const dy = oldTop - (row.getBoundingClientRect().top - base);
+        if (Math.abs(dy) > 1) {
+          row.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }],
+                      { duration: 280, easing: APPLE_EASE });
+        }
+      } else if (stagger < 10) {
+        row.animate([{ opacity: 0, transform: snap.gallery ? 'none' : 'translateY(6px)' },
+                     { opacity: 1, transform: 'none' }],
+                    { duration: 220, delay: stagger * 22, easing: APPLE_EASE });
+        stagger++;
+      }
+    }
+  }
+
   function renderList(idx, entries) {
+    const flip = captureListFlip(idx);
     const paneEl = $(`.pane[data-side="${idx}"]`);
     const list = $('[data-role="filelist"]', paneEl);
     const p = cur(idx);
@@ -1579,10 +1947,11 @@
     list.innerHTML = '';
     const frag = document.createDocumentFragment();
     const limit = Math.min(p._listEntries.length, LIST_PAGE);
-    for (let i = 0; i < limit; i++) frag.appendChild(makeListRow(idx, p._listEntries[i]));
+    rowsWithGroupHeads(idx, p._listEntries, 0, limit).forEach((n) => frag.appendChild(n));
     list.appendChild(frag);
     p._listLimit = limit;
     updateListMore(idx);
+    playListFlip(flip);
   }
 
   function renderPathbar(idx, path) {
@@ -1706,15 +2075,9 @@
   // 都会经 updateNavButtons() 重算，因此不会出现「点了之后一直白着不复原」。
   function syncQuickChips() {
     const activePath = norm(cur(state.active).path || '');
-    $$('#quickPlaces .quick-chip[data-path]').forEach((b) => {
+    $$('#placesTree .tree-node[data-path]').forEach((b) => {
       b.classList.toggle('active', !!activePath && norm(b.dataset.path || '') === activePath);
     });
-    // 当前路径落在折叠盘符里时，+N 按钮承担高亮，避免出现「没有一处被选中」
-    const more = $('#quickPlaces .quick-drive-more');
-    if (more) {
-      const hit = !!activePath && hiddenDrivePlaces.some(p => norm(p.path || '') === activePath);
-      more.classList.toggle('active', hit);
-    }
   }
 
   // 共享工具栏只有一套，按钮状态跟随当前激活栏（idx 参数保留兼容旧调用）。
@@ -1943,6 +2306,7 @@
     updateNavButtons(idx);
   }
   function renderVirtualList(idx, entries) {
+    const flip = captureListFlip(idx);
     const paneEl = $(`.pane[data-side="${idx}"]`);
     const list = $('[data-role="filelist"]', paneEl);
     const p = cur(idx);
@@ -1953,7 +2317,13 @@
       return;
     }
     const frag = document.createDocumentFragment();
-    sorted.forEach((e) => {
+    const dirCount = countDirs(sorted);
+    const fileCount = sorted.length - dirCount;
+    sorted.forEach((e, i) => {
+      if (dirCount && i === 0) frag.appendChild(makeGroupHead('文件夹', dirCount, 'folders', idx));
+      if (fileCount && i === dirCount) frag.appendChild(makeGroupHead('文件', fileCount, 'files', idx));
+      const group = i < dirCount ? 'folders' : 'files';
+      if (p._collapsedGroups && p._collapsedGroups.has(group)) return;
       const row = document.createElement('div');
       const chosen = p.selected.has(e.path);
       row.className = 'row' + (e.exists === false ? ' ghost' : '') + (chosen ? ' selected' : '');
@@ -1964,12 +2334,13 @@
       row.dataset.isdir = (e.isDir && !/^filemap:\/\//.test(e.path)) ? '1' : '';
       row.draggable = true;
       const icon = fileIcon(e);
-      row.innerHTML = `<span class="r-name">${icon}<span class="label">${esc(e.name)}</span></span>` +
+      row.innerHTML = `<span class="r-name">${icon}<span class="label">${esc(e.name)}</span>${fileTagDots(e)}</span>` +
         `<span class="r-size">${esc(e.sizeText || '')}</span>` +
         `<span class="r-time">${esc(e.mtimeText || '')}</span>`;
       frag.appendChild(row);
     });
     list.innerHTML = ''; list.appendChild(frag);
+    playListFlip(flip);
   }
   function onJobResult(jobId, resultJson) {
     // 统一过滤器结果回填
@@ -2124,6 +2495,7 @@
     let perRow = Math.max(1, Math.floor((avail + 6) / 123)); // 目标标签宽 120px
     if (Math.ceil(slots / perRow) > 3) perRow = Math.ceil(slots / 3);
     bar.style.setProperty('--tab-per-row', String(perRow));
+    bar.dataset.perRow = String(perRow);
     // 直接把每行宽度写成具体 calc，避免 CSS 变量参与除法在 WebView2 下被判定为无效值。
     const tabBasis = `calc((100% - 30px - ${(perRow - 1) * 3}px) / ${perRow})`;
     pane.tabs.forEach((t, i) => {
@@ -2131,6 +2503,8 @@
       el.className = 'tab' + (i === pane.activeTab ? ' active' : '');
       el.style.flexBasis = tabBasis;
       el.dataset.tab = String(i);
+      // 标签自身给出 tooltip；否则悬停会继承父级 .tabbar 的「双击空白处新建标签」
+      el.title = tabTitle(t);
       if (i % perRow === 0) el.setAttribute('data-row-first', '1'); // 行首不画共享分隔线
       if (t.color) {
         // 目录色用于彩色图标块（tab-fav），整枚标签保持中性底。
@@ -2169,15 +2543,7 @@
       });
       bar.appendChild(el);
     });
-    // 行尾“＋”新建按钮：与双击空白处等价，显式可见避免新用户找不到入口。
-    const addBtn = document.createElement('button');
-    addBtn.className = 'tab-add';
-    addBtn.type = 'button';
-    addBtn.dataset.addTab = String(idx);
-    addBtn.title = '新建标签（Ctrl+T）';
-    addBtn.innerHTML = ico('plus', 'sm');
-    addBtn.addEventListener('click', (e) => { e.stopPropagation(); newTabAt(idx); });
-    bar.appendChild(addBtn);
+    // 新建标签入口已移到共享工具栏工具组（data-sbquick="newtab"）；本栏仍支持双击空白新建。
     // 滑动激活胶囊：与 iOS segmented 同一语言，切 tab 时只移动这一枚，不重建标签
     const indicator = document.createElement('div');
     indicator.className = 'tab-indicator';
@@ -2188,7 +2554,7 @@
       bar.dataset.newBound = '1';
       bar.title = '双击空白处新建标签（Ctrl+T）';
       bar.addEventListener('dblclick', (e) => {
-        if (e.target.closest('.tab') || e.target.closest('.tab-add')) return;
+        if (e.target.closest('.tab')) return;
         e.preventDefault();
         newTabAt(idx);
       });
@@ -2215,6 +2581,44 @@
     }
   }
   function renderAllTabBars() { renderTabBar(0); renderTabBar(1); }
+  // 只更新胶囊几何，用亚像素 rect 避免整数取整导致的逐帧 1px 阶梯抖动。
+  function positionTabIndicator(idx) {
+    const bar = $('[data-role="tabbar"]', $(`.pane[data-side="${idx}"]`));
+    if (!bar) return;
+    const ind = $('.tab-indicator', bar);
+    const active = $('.tab.active', bar);
+    if (!ind || !active) return;
+    const br = bar.getBoundingClientRect(), ar = active.getBoundingClientRect();
+    const x = (ar.left - br.left) + 'px', y = (ar.top - br.top) + 'px';
+    const w = ar.width + 'px', h = ar.height + 'px';
+    if (ind.style.getPropertyValue('--ind-x') !== x) ind.style.setProperty('--ind-x', x);
+    if (ind.style.getPropertyValue('--ind-y') !== y) ind.style.setProperty('--ind-y', y);
+    if (ind.style.getPropertyValue('--ind-w') !== w) ind.style.setProperty('--ind-w', w);
+    if (ind.style.getPropertyValue('--ind-h') !== h) ind.style.setProperty('--ind-h', h);
+  }
+  // 与 renderTabBar 同公式；targetWidth 省略时取当前栏宽。
+  // 动画起点按终态栏宽一次定好 perRow / flexBasis / 行首标记，随后百分比随栏宽连续缩放，不重建 DOM。
+  function updateTabBarLayout(idx, targetWidth) {
+    const bar = $('[data-role="tabbar"]', $(`.pane[data-side="${idx}"]`));
+    if (!bar) return;
+    const tabs = $$('.tab', bar);
+    if (!tabs.length) return;
+    const slots = tabs.length;
+    const avail = Math.max(120, (targetWidth || bar.clientWidth || 480) - 30);
+    let perRow = Math.max(1, Math.floor((avail + 6) / 123));
+    if (Math.ceil(slots / perRow) > 3) perRow = Math.ceil(slots / 3);
+    if (bar.dataset.perRow !== String(perRow)) {
+      bar.dataset.perRow = String(perRow);
+      bar.style.setProperty('--tab-per-row', String(perRow));
+      const tabBasis = `calc((100% - 30px - ${(perRow - 1) * 3}px) / ${perRow})`;
+      tabs.forEach((el, i) => {
+        el.style.flexBasis = tabBasis;
+        if (i % perRow === 0) el.setAttribute('data-row-first', '1');
+        else el.removeAttribute('data-row-first');
+      });
+    }
+    positionTabIndicator(idx);
+  }
 
   // 标签原地重命名：双击标签或右键菜单都走这里，不弹对话框
   function inlineTabRename(idx, i) {
@@ -2480,6 +2884,76 @@
     else { p.selected.add(path); p.anchor = path; }
     syncSelection(idx);
   }
+  // Ctrl+A：全选当前栏（用完整数据而非已渲染行，窗口化大目录也能一次选全）
+  function selectAllCurrent() {
+    const idx = state.active;
+    const paths = listEntries(idx).map(e => e.path);
+    const p = cur(idx);
+    p.selected.clear();
+    paths.forEach(path => p.selected.add(path));
+    if (paths.length) p.anchor = paths[paths.length - 1];
+    syncSelection(idx);
+    if (paths.length) toast('已全选 ' + paths.length + ' 项');
+  }
+  // 单栏右侧信息栏：读取当前激活栏首个选中项，展示种类/大小/修改日期/备注/标签与常用操作。
+  // 双栏由 CSS 隐藏不占位，切回单栏自动出现；按钮全部复用 runAction 的真实文件操作。
+  function infoEntry(idx) {
+    const p = cur(idx);
+    if (!p) return null;
+    const paths = Array.from(p.selected || []);
+    if (!paths.length) return null;
+    const want = String(paths[0]).toLowerCase();
+    const pools = [p.entries, p._listEntries, p.filterResults, vcur(idx) && vcur(idx).entries];
+    for (const arr of pools) {
+      if (!arr) continue;
+      const e = arr.find(x => x && String(x.path || '').toLowerCase() === want);
+      if (e) return e;
+    }
+    return { name: fileName(paths[0]), path: paths[0], sizeText: '', mtimeText: '', ext: '' };
+  }
+  function renderInfoPane() {
+    const host = $('#infoPane');
+    if (!host || state.layout !== 'single') return;
+    const idx = state.active;
+    const e = infoEntry(idx);
+    const path = e && e.path;
+    if (!e || !path) {
+      host.innerHTML = `<div class="ip-empty">${ico('eye')}<div>选中文件后显示信息</div></div>`;
+      return;
+    }
+    const p = cur(idx);
+    const marks = (state.data.fileTags || {})[String(path).toLowerCase()] || [];
+    const tagNames = marks.map(m => typeof m === 'string' ? m : (m && m.t) || '').filter(Boolean);
+    const desc = (getMeta('fav', path).desc || getMeta('dir', norm(path)).desc || '').trim();
+    const kind = e.isDir ? '文件夹' : (e.isLink ? '链接' : (e.ext ? typeLabel(e.name) : '文件'));
+    const hero = e.isDir ? ico('folder') : esc(kind.slice(0, 3).toUpperCase());
+    const selCount = p && p.selected ? p.selected.size : 0;
+    host.innerHTML =
+      `<div class="ip-hero"><div class="ip-hero-ic">${hero}</div></div>` +
+      `<div class="ip-name" title="${esc(e.name)}">${esc(e.name)}</div>` +
+      `<div class="ip-path" title="${esc(path)}">${esc(path)}</div>` +
+      `<div class="ip-card"><h5>信息</h5><dl class="ip-kv">` +
+        `<dt>种类</dt><dd>${esc(kind)}</dd>` +
+        `<dt>大小</dt><dd>${esc(e.isDir ? '—' : (e.sizeText || humanSize(Number(e.size) || 0)))}</dd>` +
+        `<dt>修改日期</dt><dd>${esc(e.mtimeText || '—')}</dd>` +
+      `</dl></div>` +
+      (desc ? `<div class="ip-card"><h5>备注</h5><div class="ip-desc">${esc(desc)}</div></div>` : '') +
+      `<div class="ip-card"><h5>标签</h5><div class="ip-tags">` +
+        (tagNames.length ? tagNames.map((n) => {
+          const color = (state.data.tagDefs[n] || {}).color || 'var(--accent)';
+          return `<span class="ip-tag"><i class="ip-tag-dot" style="background:${esc(color)}"></i>${esc(n)}</span>`;
+        }).join('') : '<span class="ip-none">无标签</span>') +
+      `</div></div>` +
+      (selCount > 1 ? `<div class="ip-multi">已选中 ${selCount} 项，以下操作仅作用于第一项</div>` : '') +
+      `<div class="ip-actions">` +
+        `<button class="ip-btn primary" type="button" data-ipact="open">打开</button>` +
+        `<button class="ip-btn" type="button" data-ipact="view">速览</button>` +
+        `<button class="ip-btn" type="button" data-ipact="rename">重命名</button>` +
+        `<button class="ip-btn danger" type="button" data-ipact="trash">移到废纸篓</button>` +
+      `</div>`;
+    $$('.ip-btn', host).forEach((btn) => btn.addEventListener('click', () => runAction(btn.dataset.ipact, path)));
+  }
+
   // 人类可读体积
   // 每栏状态条独立展示项数/文件夹/文件/选中体积；底部单行只留临时状态与路径。
   function updateStatusDetail(idx) {
@@ -2512,6 +2986,7 @@
     if (idx === state.active) {
       const pathBadge = $('#pathBadge');
       if (pathBadge) { pathBadge.textContent = p.path || ''; pathBadge.title = p.path || ''; }
+      renderInfoPane();
     }
   }
   function syncSelection(idx) {
@@ -2615,22 +3090,26 @@
 
   function doTrash(purge) {
     const paths = needSelection(); if (!paths) return;
-    if (purge) {
-      openDialog({
-        title: '永久删除', danger: true, okText: '永久删除',
-        desc: `确定永久删除 ${paths.length} 项？此操作不可恢复。`,
-        onOk: async () => {
-          const r = await call('purgePaths', JSON.stringify(paths));
-          toast(r && r.ok ? '已永久删除' : ((r && r.error) || '删除失败'), r && r.ok ? '' : 'error');
-          cur(state.active).selected.clear();
-        },
-      });
-    } else {
-      call('trashPaths', JSON.stringify(paths)).then((r) => {
-        toast(r && r.ok ? '已移入回收站' : ((r && r.error) || '删除失败'), r && r.ok ? '' : 'error');
+    // 删除与永久删除一律点确认按钮才执行；确认框只有说明和按钮，
+    // 不再提供输入框（永久删除旧的「输入确认」方式已去掉）。
+    openDialog({
+      title: purge ? '永久删除' : '删除到回收站',
+      danger: !!purge,
+      okText: purge ? '永久删除' : '删除',
+      noField: true,
+      desc: purge
+        ? `确定永久删除 ${paths.length} 项？此操作不可恢复，也不会进入回收站。`
+        : `确定将 ${paths.length} 项移入回收站？`,
+      onOk: async () => {
+        const r = purge
+          ? await call('purgePaths', JSON.stringify(paths))
+          : await call('trashPaths', JSON.stringify(paths));
+        toast(r && r.ok ? (purge ? '已永久删除' : '已移入回收站')
+                       : ((r && r.error) || '删除失败'), r && r.ok ? '' : 'error');
         cur(state.active).selected.clear();
-      });
-    }
+        syncSelection(state.active);
+      },
+    });
   }
 
   function doZip() {
@@ -2689,15 +3168,19 @@
   }
 
   /* ---------- 对话框 ---------- */
+  let _dlgEsc = null;
   function openDialog(opts) {
     const host = $('#modalHost');
+    if (_dlgEsc) { document.removeEventListener('keydown', _dlgEsc, true); _dlgEsc = null; }
     host.innerHTML = '';
     const scrim = document.createElement('div'); scrim.className = 'scrim';
     const dlg = document.createElement('div'); dlg.className = 'dialog' + (opts.large ? ' dialog-large' : '');
     // multiline：命令输出等长文本用 textarea 多行展示（原来单行 input 会被挤成一行 + 乱码）
-    const field = opts.multiline
-      ? `<textarea class="dlg-text" rows="${opts.rows || 12}" ${opts.readonly ? 'readonly' : ''}>${esc(opts.value || '')}</textarea>`
-      : `<input type="text" ${opts.readonly ? 'readonly' : ''} value="${esc(opts.value || '')}">`;
+    // noField：纯确认框（删除类）只显示说明和按钮，不给输入框/无需键入确认
+    const field = opts.noField ? ''
+      : (opts.multiline
+        ? `<textarea class="dlg-text" rows="${opts.rows || 12}" ${opts.readonly ? 'readonly' : ''}>${esc(opts.value || '')}</textarea>`
+        : `<input type="text" ${opts.readonly ? 'readonly' : ''} value="${esc(opts.value || '')}">`);
     // select：统一「新建收藏/新建标签」这类需要先选类型或父级的场景。
     // 支持单个对象（旧调用）或数组（多个下拉），顺序与 options 一致。
     const selectDefs = opts.select
@@ -2715,7 +3198,17 @@
     host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
     const input = $('input, textarea', dlg);
     if (input && !opts.readonly) { input.focus(); input.select(); }
-    const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+    const close = () => {
+      host.classList.remove('show'); host.innerHTML = '';
+      if (_dlgEsc) { document.removeEventListener('keydown', _dlgEsc, true); _dlgEsc = null; }
+    };
+    // 纯确认框没有输入框，Esc 关闭兜底在文档层；同时阻止全局快捷键穿透
+    _dlgEsc = (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault(); e.stopPropagation(); close();
+    };
+    document.addEventListener('keydown', _dlgEsc, true);
+    if (!input) $('.dbtn.primary, .dbtn.danger', dlg).focus();
     $('.dbtn.ghost', dlg).addEventListener('click', close);
     scrim.addEventListener('click', close);
     const ok = () => {
@@ -2984,8 +3477,11 @@
       { ico: 'trash', label: '删除链接', act: 'linkdel', key: 'Del', danger: true },
     ] : path ? [
       { ico: 'explorer', label: '打开', act: 'open', key: 'Enter' },
+      // 打开方式仅对真实文件有意义：目录/虚拟链接走系统默认或专属动作
+      ...(!targetIsDir ? [{ ico: 'grid', label: '打开方式…', sub: 'openwith' }] : []),
       { ico: 'search', label: '查看（快速预览）', act: 'view', key: '空格' },
       { ico: 'copy', label: '复制完整路径', act: 'copypath', key: 'Ctrl+Alt+I' },
+      { ico: 'copy', label: '复制文件本体（可粘贴到邮件/编辑器）', act: 'copyfiledrop' },
       { sep: true },
       { ico: 'copy', label: '复制', act: 'copy', key: 'Ctrl+C' },
       { ico: 'cut', label: '移动', act: 'cut', key: 'Ctrl+X' },
@@ -2999,8 +3495,9 @@
       { ico: 'key', label: 'MD5 校验', act: 'md5' },
       { sep: true },
       { ico: 'trash', label: '删除到回收站', act: 'trash', key: 'Del', danger: true },
-      { ico: 'warn', label: '永久删除…', act: 'purge', danger: true },
+      { ico: 'warn', label: '永久删除…', act: 'purge', key: 'Shift+Del', danger: true },
     ] : [
+      { ico: 'check', label: '全选', act: 'selectall', key: 'Ctrl+A' },
       { ico: 'folder', label: '新建文件夹', act: 'newfolder', key: 'F7' },
       { ico: 'file', label: '新建文件', sub: 'newfile' },
       { ico: 'paste', label: '粘贴', act: 'paste', key: 'Ctrl+V' },
@@ -3024,6 +3521,8 @@
       };
       if (it.sub === 'newfile') {
         bindSub(() => showNewFileSubMenu(el));
+      } else if (it.sub === 'openwith') {
+        bindSub(() => showOpenWithMenu(el, path, true));
       } else if (it.sub === 'dircolor') {
         bindSub(() => showDirColorPicker(el, path, true));
       } else if (it.sub === 'dircolor-current') {
@@ -3047,6 +3546,49 @@
     menu.classList.remove('tag-menu');
     placeMenu(menu, x, y, 200);
     anchorMenuOrigin(menu, x, y);
+  }
+
+  /* ---------- 打开方式选择器 ---------- */
+  // 列出系统登记的候选程序（后端 listOpenWithApps），点选即用该程序打开；
+  // 底部「选择其他应用…」调系统原生对话框补上未列出的程序（macOS 回退到访达）。
+  function showOpenWithMenu(anchorEl, path, hoverMode) {
+    if (!path) return;
+    togglePicker(anchorEl, (sub) => {
+      pickerHead(sub, '打开方式', fileName(path));
+      const list = document.createElement('div'); list.className = 'picker-list'; sub.appendChild(list);
+      const hint = document.createElement('div'); hint.className = 'picker-empty';
+      hint.textContent = '正在读取可用程序…'; list.appendChild(hint);
+      call('listOpenWithApps', path).then((r) => {
+        if (!sub.isConnected) return;   // 菜单已关闭，避免异步回填
+        list.innerHTML = '';
+        const apps = (r && r.apps) || [];
+        if (!apps.length) {
+          const el = document.createElement('div'); el.className = 'picker-empty';
+          el.textContent = '未检测到已登记程序，请用下方「选择其他应用」'; list.appendChild(el);
+        }
+        apps.forEach((app) => {
+          pickerRow(list, {
+            icon: 'grid', label: app.name || fileName(app.exe), title: app.exe || '',
+            filter: app.name || app.exe,
+            onClick: async () => {
+              const res = await call('openWithApp', path, app.id || app.exe);
+              if (res && res.ok) { closePicker(); toast('已用 ' + (app.name || '所选程序') + ' 打开'); }
+              else toast((res && res.error) || '打开失败', 'error');
+            },
+          });
+        });
+      });
+      pickerFoot(sub, '未列出想要的程序？', {
+        label: '选择其他应用…',
+        onClick: async () => {
+          const res = await call('openWithSystem', path);
+          if (res && res.ok) {
+            closePicker();
+            if (res.hint) toast(res.hint);
+          } else toast((res && res.error) || '无法打开系统选择框', 'error');
+        },
+      });
+    }, hoverMode);
   }
 
   /* ---------- 打标签选择器（层级、多选同步、点选后保持打开） ---------- */
@@ -3120,9 +3662,19 @@
   function runAction(act, path, ax, ay) {
     setActive(state.active);
     switch (act) {
+      case 'selectall': selectAllCurrent(); break;
       case 'copypath':
         if (path) copyText(path).then((ok) => toast(ok ? ('已复制完整路径：' + path) : '复制失败', ok ? '' : 'error'));
         break;
+      case 'copyfiledrop': {
+        // 复制文件本体（CF_HDROP）：粘贴到 Outlook/编辑器是真实附件，不是路径文本
+        const paths = path ? [path] : needSelection(); if (!paths) return;
+        call('copyFileDrop', JSON.stringify(paths)).then((r) => {
+          if (r && r.ok) toast('已复制 ' + (r.count || paths.length) + ' 个文件，可直接粘贴到邮件/编辑器');
+          else toast((r && r.error) || '复制文件失败', 'error');
+        });
+        break;
+      }
       case 'copy': {
         const p = needSelection(); if (!p) return;
         state.clip = { paths: p, mode: 'copy' }; toast('已复制 ' + p.length + ' 项'); break;
@@ -3281,14 +3833,8 @@
         { sep: true },
         { ico: 'refresh', label: '默认顺序', act: 'sort:none' },
       ],
-      misc: [
-        { ico: 'eye', label: '显示隐藏文件', key: 'Ctrl+.', act: 'hidden', check: 'showHidden' },
-        { ico: 'terminal', label: '在此处打开终端', act: 'term' },
-        { ico: 'explorer', label: '在系统文件管理器中打开', act: 'explorer' },
-        { ico: 'copy', label: '复制完整路径', act: 'copypath' },
-        { sep: true },
-        { ico: 'tree', label: '显示/隐藏目录树', act: 'tree' },
-      ],
+      // 「更多」三点已移除：隐藏文件→状态栏眼睛，文件管理器/复制路径→工具栏常驻按钮，
+      // 终端→工具栏，目录树→侧栏开关。此处不再保留 misc 下拉。
     };
     // 排序菜单的勾选：跟随当前栏 tab 的 sort.key；「默认顺序」在 key 为空时勾选。
     const sortChecked = (act) => {
@@ -3310,6 +3856,7 @@
       }
       switch (act) {
         case 'hidden': toggleHidden(); return;
+        case 'newtab': newTabAt(state.active); return;
         case 'term': call('openTerminal', effectivePath(idx)).then(r => { if (r && r.error) toast(r.error, 'error'); }); return;
         case 'tree': { const s = $('#sidebar'); if (s) s.classList.toggle('collapsed'); return; }
         case 'browse':
@@ -3359,10 +3906,13 @@
         holder.hidden = false;
       });
     });
-    // 常驻快捷按钮：隐藏文件 / 终端（已有钩子，直接复用 doAction）
+    // 常驻快捷按钮：终端 / 系统文件管理器 / 复制完整路径，直接复用 doAction 分发
     $$('[data-sbquick]', sb).forEach(btn => {
-      btn.addEventListener('click', () => doAction(btn.dataset.sbquick === 'hidden' ? 'hidden' : 'term'));
+      btn.addEventListener('click', () => doAction(btn.dataset.sbquick));
     });
+    // 交换两栏按钮
+    const swapBtn = $('[data-swap-panes]', sb);
+    if (swapBtn) swapBtn.addEventListener('click', swapPanes);
     // 高级过滤：重新接回 F9 搜索窗口（工具栏收敛时曾丢失入口）
     const advBtn = $('[data-filter-adv]', sb);
     if (advBtn) advBtn.addEventListener('click', () => openSearchWindow());
@@ -3437,22 +3987,6 @@
       } else if (act === 'addfav') addCurrentToFavorites();
     }));
 
-    // 位置区折叠盘符：+N 下拉。路径操作列固定，菜单里的盘符与可见盘符行为一致。
-    const quickHost = $('#quickPlaces');
-    if (quickHost) quickHost.addEventListener('click', (e) => {
-      const more = e.target.closest('[data-drivemore]');
-      if (!more) return;
-      e.stopPropagation();
-      const sb = $('#sharedbar');
-      if (sb) $$('.sb-dropdown', sb).forEach(d => { d.hidden = true; });
-      const r = more.getBoundingClientRect();
-      const items = hiddenDrivePlaces.map(p => ({
-        label: p.name || (driveLetter(p) + ': 本地磁盘'),
-        act: 'nav:' + p.path
-      }));
-      showSimpleMenu(r.left, r.bottom + 4, items, (act) => simpleMenuAction(act));
-    });
-
     // ---- 共享工具栏：全窗口唯一一套，自动作用于当前激活栏 ----
     const sb = $('#sharedbar');
     if (sb) {
@@ -3477,10 +4011,30 @@
           }
         }
       }));
+      // 收藏按钮：先选「当前位置 / 选中文件」，收藏目标复用右键收藏选择器。
+      const favBtn = $('[data-sbfav]', sb);
+      if (favBtn) favBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeMenus();
+        const sel = selectedPaths() || [];
+        const r = favBtn.getBoundingClientRect();
+        showSimpleMenu(r.left, r.bottom + 6, [
+          { ico: 'star', label: '收藏当前位置', act: 'favbar-current' },
+          { ico: 'star', label: '收藏选中文件', act: 'favbar-selection', disabled: !sel.length },
+        ], (act) => {
+          const paths = act === 'favbar-current'
+            ? [cur(state.active).path].filter(Boolean)
+            : (selectedPaths() || []);
+          if (!paths.length) { toast('没有可收藏的项目', 'warn'); return; }
+          showFavTargetMenu(favBtn, paths);
+        });
+      });
       // 视图三态 → 当前栏
       $$('[data-view-mode]', sb).forEach(b => b.addEventListener('click', () => {
         setViewMode(state.active, b.dataset.viewMode);
       }));
+      // 单双栏切换：最右组，和侧栏开关同一组
+      $$('.layout-seg-btn', sb).forEach(b => b.addEventListener('click', () => setLayout(b.dataset.layout)));
       // 统一过滤 → 当前栏
       const filter = $('.filter-input', sb);
       let filterTimer = null;
@@ -3749,8 +4303,10 @@
       dt.effectAllowed = 'copyMove';
       try {
         dt.setData(MIME_INTERNAL, JSON.stringify(paths));       // 内部识别
-        dt.setData('text/uri-list', paths.map(toUri).join('\r\n') + '\r\n'); // 拖出到外部
-        dt.setData('text/plain', paths.join('\n'));             // 通用纯文本回退
+        // 拖出到外部：只给 file:// URI 列表，让 Chromium/WebView2 生成 CF_HDROP（真实文件）。
+        // 绝不能写 text/plain 裸路径——Outlook/VSCode/Word 会优先取它并粘贴成「地址文本」，
+        // 这是「拖出去变成复制地址」的根因。要复制真实文件请用右键「复制文件本体」。
+        dt.setData('text/uri-list', paths.map(toUri).join('\r\n') + '\r\n');
       } catch (_) {}
       row.classList.add('dragging');
     });
@@ -3841,6 +4397,7 @@
     const sp = $('#splitter');
     let dragging = false;
     sp.addEventListener('pointerdown', (e) => {
+      cancelLayoutWidthAnim(true);
       dragging = true; sp.setPointerCapture(e.pointerId); sp.classList.add('dragging');
       e.preventDefault();
     });
@@ -3905,14 +4462,13 @@
     toast(on ? '苹果风格已开启' : '已恢复经典风格');
   }
   function syncHiddenLabel() {
+    // 隐藏文件入口已移到右下角状态栏，只保留眼睛图标与激活态，不再显示文字。
     const b = $('#hiddenToggle');
     if (b) {
-      b.textContent = '隐藏文件：' + (state.showHidden ? '开' : '关');
       b.classList.toggle('on', state.showHidden);
+      b.title = (state.showHidden ? '隐藏隐藏文件' : '显示隐藏文件') + ' (Ctrl+.)';
+      b.setAttribute('aria-label', state.showHidden ? '隐藏隐藏文件' : '显示隐藏文件');
     }
-    // 共享栏的隐藏文件快捷按钮同步激活态（工具栏收敛后这是主入口之一）
-    const sbBtn = $('#sharedbar [data-sbquick="hidden"]');
-    if (sbBtn) sbBtn.classList.toggle('on', state.showHidden);
   }
   async function toggleHidden() {
     state.showHidden = !state.showHidden;
@@ -4023,6 +4579,9 @@
       if (e.key === 'Escape') document.activeElement.blur();
       return;
     }
+    // 对话框打开时全局快捷键不穿透：尤其避免确认框里再按 Delete 叠开第二个确认框
+    const modalEl = $('#modalHost');
+    if (modalEl && modalEl.classList.contains('show')) return;
     const mod = e.ctrlKey || e.metaKey;
     // 字母快速定位：单字母/数字且无修饰键（打标签快捷键改为 Alt+T）
     if (!mod && !e.altKey && /^[a-zA-Z0-9]$/.test(e.key)) {
@@ -4032,6 +4591,7 @@
     if (mod && e.shiftKey && e.key.toLowerCase() === 'l') { e.preventDefault(); toggleTheme(); return; }
     if (mod) {
       switch (e.key.toLowerCase()) {
+        case 'a': e.preventDefault(); selectAllCurrent(); return;
         case 'c': e.preventDefault(); runAction('copy'); return;
         case 'x': e.preventDefault(); runAction('cut'); return;
         case 'v': e.preventDefault(); runAction('paste'); return;
@@ -4069,7 +4629,7 @@
         if (vcur(state.active)) { e.preventDefault(); leaveVirtual(); }
         break;
       }
-      case 'Delete': e.preventDefault(); runAction('trash'); break;
+      case 'Delete': e.preventDefault(); runAction(e.shiftKey ? 'purge' : 'trash'); break;
       case 'Enter': {
         const p = selectedPaths()[0];
         if (p) {
@@ -4203,7 +4763,7 @@
       case 'search': openSearchWindow(); return;
       case 'addfav': addCurrentToFavorites(); return;
       case 'newfolder': case 'copy': case 'cut': case 'paste': case 'rename':
-      case 'trash': case 'tagmenu':
+      case 'trash': case 'purge': case 'selectall': case 'tagmenu':
         runAction(act); return;
       default:
         // moreAction 覆盖 undo/redo/newfile/batchrename/terminal/tagmgr/savesmart/import/export/health/font/help 等
@@ -4501,6 +5061,11 @@
     ]);
   }
   function showSetItemMenu(x, y, name, path) {
+    // 系统内置位置（桌面/下载/文档…）只读：右键只给「打开」，不给移除。
+    if (isBuiltinPath(path)) {
+      showTreeMenu(x, y, [{ label: '打开', act: `treenav:${path}` }]);
+      return;
+    }
     showTreeMenu(x, y, [
       { label: '打开', act: `treenav:${path}` },
       { sep: true },
@@ -5120,8 +5685,8 @@
         '核心价值：命名层级标签 · 智能搜索 · 虚拟链接',
         '',
         'F2 重命名   空格 快速查看   F5 刷新   F7 新建文件夹   F9 搜索',
-        'Delete 删除到回收站   Enter 打开/进入（带提示）',
-        'Ctrl+C/X/V 复制/移动/粘贴   Ctrl+. 隐藏文件   Ctrl+Shift+L 切换主题',
+        'Delete 删除到回收站（需确认）   Shift+Delete 永久删除（需确认）   Enter 打开/进入（带提示）',
+        'Ctrl+C/X/V 复制/移动/粘贴   Ctrl+A 全选   Ctrl+. 隐藏文件   Ctrl+Shift+L 切换主题',
         'Alt+G 地址栏原位编辑路径   Alt+←/→/↑ 后退/前进/上级   ↑/↓ 选择   T 打标签   Esc 退出聚合视图',
         '地址栏：点路径文字跳转，点每段右侧箭头列出子文件夹；点编辑图标或空白处原地改路径，点「前往」或回车前往。',
         '地址栏按钮：编辑路径 · 浏览选择文件夹 · 系统文件管理器打开 · 复制完整路径 · 上级（上级请用导航栏按钮）。',

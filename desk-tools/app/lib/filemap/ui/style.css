@@ -126,19 +126,18 @@
 }
 
 /* ---------- 共享工具栏：全窗口唯一一套，自动作用于当前激活栏 ----------
-   信息架构（固定锚点）：
-   位置区（固定预算）｜路径操作（固定 176px）｜留白｜视图/检索｜窗口工具。
-   盘符数量变化只在位置区内部折叠，绝不推动路径操作列。 */
+   信息架构（快捷入口移入侧栏后）：
+   收藏（无容器）｜竖线｜视图组（胶囊）｜竖线｜导航组（裸按钮）｜竖线｜搜索｜留白｜窗口工具（贴右）。
+   固定锚点：各段宽度固定，留白吸收窗口宽度变化；竖线居中分隔，胶囊宽度贴合内容不与竖线贴连。 */
 .sharedbar {
-  --sb-loc-w: 420px;
-  --sb-nav-w: 152px;
-  --sb-org-w: 420px;
-  --sb-tools-w: 220px;
+  --sb-fav-w: 36px;
+  --sb-view-w: 116px;   /* 胶囊 92px 居中，左右各 12px，到两侧竖线距离一致 */
+  --sb-nav-w: 128px;
+  --sb-filter-w: 300px;
+  --sb-tools-w: 316px;
   height: 40px; flex: 0 0 40px;
   display: grid;
-  grid-template-columns:
-    minmax(0, var(--sb-loc-w)) 1px var(--sb-nav-w)
-    minmax(0, 1fr) var(--sb-org-w) var(--sb-tools-w);
+  grid-template-columns: var(--sb-fav-w) 1px var(--sb-view-w) 1px var(--sb-nav-w) 1px var(--sb-filter-w) minmax(0, 1fr) var(--sb-tools-w);
   align-items: center;
   padding: 0 12px;
   background: var(--panel-2);
@@ -147,36 +146,58 @@
   position: relative; z-index: 15;
 }
 @media (max-width: 1180px) {
-  .sharedbar { --sb-loc-w: 320px; --sb-org-w: 340px; --sb-tools-w: 200px; }
+  .sharedbar { --sb-filter-w: 250px; --sb-tools-w: 302px; }
 }
 @media (max-width: 900px) {
-  .sharedbar { --sb-loc-w: 240px; --sb-org-w: 260px; --sb-tools-w: 170px; }
+  .sharedbar { --sb-nav-w: 120px; --sb-filter-w: 210px; --sb-tools-w: 282px; }
 }
 @media (max-width: 760px) {
-  .sharedbar { --sb-loc-w: 200px; --sb-org-w: 200px; --sb-tools-w: 140px; }
+  .sharedbar { --sb-view-w: 112px; --sb-nav-w: 116px; --sb-filter-w: 170px; --sb-tools-w: 252px; }
   .sb-tools [data-sbquick="term"] { display: none; }
 }
-.sb-group { display: flex; align-items: center; gap: 1px; min-width: 0; }
-.sb-group[data-sb="nav"] { grid-column: 3; justify-content: flex-start; }
-.sb-sep { grid-column: 2; width: 1px; height: 18px; background: var(--line); justify-self: center; }
-.sb-spacer { grid-column: 4; min-width: 0; }
-.sb-org,
+.sharedbar > .fav-tool { grid-column: 1; justify-self: start; }
+.sb-group { display: flex; align-items: center; gap: 1px; min-width: 0; height: 30px; }
+.sharedbar > .sb-sep:nth-of-type(1) { grid-column: 2; width: 1px; height: 20px; background: var(--line); justify-self: center; }
+.sb-group[data-sb="view"] { grid-column: 3; justify-self: center; justify-content: center; width: max-content; }
+.sharedbar > .sb-sep:nth-of-type(2) { grid-column: 4; width: 1px; height: 20px; background: var(--line); justify-self: center; }
+.sb-group[data-sb="nav"] { grid-column: 5; justify-content: flex-start; width: max-content; }
+.sharedbar > .sb-sep:nth-of-type(3) { grid-column: 6; width: 1px; height: 20px; background: var(--line); justify-self: center; }
+.sb-filter { grid-column: 7; }
+.sb-spacer { grid-column: 8; min-width: 0; }
 .sb-tools { position: relative; display: flex; align-items: center; min-width: 0; height: 100%; }
-.sb-org { grid-column: 5; gap: 8px; padding-left: 12px; }
-.sb-tools { grid-column: 6; gap: 1px; padding-left: 8px; justify-content: flex-end; }
-.sb-org::before,
+/* 右侧工具组按内容收窄并贴右；竖线到首个按钮留 12px，与搜索框/胶囊两侧留白一致 */
+.sb-tools { grid-column: 9; width: max-content; justify-self: end; gap: 1px; padding-left: 12px; justify-content: flex-end; }
 .sb-tools::before {
   content: ""; position: absolute; left: 0; top: 11px; bottom: 11px;
   width: 1px; background: var(--line); pointer-events: none;
 }
-.sb-filter { flex: 1 1 auto; min-width: 0; margin: 0; }
+/* 最右组：侧栏开关与单双栏分段之间的竖线 */
+.sb-tools-sep { width: 1px; height: 20px; margin: 0 6px; flex: 0 0 1px; background: var(--line); }
+/* 单双栏切换：iOS 风格分段控件，选中项抬起为白色小胶囊 */
+.layout-seg {
+  display: inline-flex; align-items: center; height: 26px; padding: 2px;
+  border-radius: 8px; background: var(--panel-3); flex: 0 0 auto;
+}
+.layout-seg-btn {
+  min-width: 38px; height: 22px; padding: 0 9px;
+  border: 0; border-radius: 6px; background: transparent;
+  color: var(--text-2); font-size: 12px; line-height: 1; cursor: pointer;
+}
+.layout-seg-btn.active {
+  background: var(--panel); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .12);
+}
+/* 交换两栏：紧随分段控件、工具栏最右一枚裸按钮 */
+.layout-swap { margin-left: 2px; }
+.layout-swap:active { transform: scale(.9); }
+.sb-filter { min-width: 0; margin: 0; }
 /* 视图三态分段：选中态用 accent 淡底 + 强调色，与菜单勾选一致 */
 .sb-group[data-sb="view"] {
   gap: 2px; padding: 2px; flex: 0 0 auto;
   border-radius: 9px; background: var(--panel-3);
 }
 .view-seg {
-  width: 28px; height: 24px; padding: 0; border-radius: 7px;
+  width: 28px; height: 26px; padding: 0; border-radius: 7px;
   display: inline-flex; align-items: center; justify-content: center;
   border: 1px solid transparent; border-radius: var(--radius);
   background: transparent; color: var(--text-3); cursor: pointer;
@@ -345,6 +366,64 @@
 
 /* 双栏 */
 .panes { flex: 1; display: flex; min-width: 0; }
+/* 单栏：隐藏分隔条，按 data-single-side 只显示其中一栏（覆盖 applySplitRatio 的行内 flex）。
+   默认显示左栏；交换按钮把 data-single-side 切到 1 即显示右栏。 */
+.panes[data-layout="single"] .splitter { display: none; }
+.panes[data-layout="single"][data-single-side="0"] .pane[data-side="1"],
+.panes[data-layout="single"][data-single-side="1"] .pane[data-side="0"] { display: none; }
+.panes[data-layout="single"][data-single-side="0"] .pane[data-side="0"],
+.panes[data-layout="single"][data-single-side="1"] .pane[data-side="1"] { flex: 1 1 100% !important; }
+
+/* 单栏右侧信息栏：单栏自动展开以填充多余横向空间，双栏完全隐藏不占位 */
+.info-pane {
+  display: none; flex: 0 0 320px; width: 320px; min-width: 0;
+  border-left: 1px solid var(--line); background: var(--panel-2);
+  overflow-y: auto; padding: 16px;
+}
+#panes[data-layout="single"] + .info-pane { display: block; }
+@media (max-width: 1060px) { .info-pane { flex-basis: 268px; width: 268px; } }
+.ip-hero {
+  height: 132px; border-radius: var(--radius-lg); display: grid; place-items: center;
+  background: var(--panel); border: 1px solid var(--line); margin-bottom: 12px;
+}
+.ip-hero-ic {
+  width: 62px; height: 62px; border-radius: var(--radius-lg); display: grid; place-items: center;
+  background: var(--panel-2); border: 1px solid var(--line); color: var(--accent);
+  font-size: 16px; font-weight: 800;
+}
+.ip-hero-ic svg { width: 26px; height: 26px; }
+.ip-name { text-align: center; font-weight: 650; font-size: 13px; word-break: break-all; color: var(--text); }
+.ip-path { text-align: center; color: var(--text-3); font-size: 10.5px; word-break: break-all; margin: 3px 0 13px; }
+.ip-card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg);
+  padding: 12px 14px; margin-bottom: 10px;
+}
+.ip-card h5 { margin: 0 0 8px; font-size: 11.5px; font-weight: 650; color: var(--text-3); }
+.ip-kv { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; font-size: 12px; }
+.ip-kv dt { color: var(--text-3); }
+.ip-kv dd { margin: 0; text-align: right; font-weight: 600; word-break: break-all; color: var(--text); }
+.ip-desc { font-size: 12px; line-height: 1.5; color: var(--text); padding-left: 8px; border-left: 2px solid var(--accent); }
+.ip-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.ip-tag {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
+  border-radius: 999px; background: var(--accent-soft); color: var(--text); font-size: 11px;
+}
+.ip-tag-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.ip-none { color: var(--text-3); font-size: 11px; }
+.ip-multi { color: var(--text-3); font-size: 10.5px; margin: -2px 0 8px; }
+.ip-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+.ip-btn {
+  height: 32px; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--panel); color: var(--text); font-size: 12px; cursor: pointer;
+}
+.ip-btn:hover { background: var(--panel-3); }
+.ip-btn.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.ip-btn.danger { color: var(--red); }
+.ip-empty {
+  height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 10px; color: var(--text-3); font-size: 11.5px;
+}
+.ip-empty svg { width: 26px; height: 26px; }
 .pane {
   flex: 1 1 0; min-width: 0;
   display: flex; flex-direction: column;
@@ -374,7 +453,8 @@
 }
 .tab {
   position: relative;
-  min-width: 0; max-width: none; height: 28px;
+  /* 单栏窗口很宽时也不要把 tab 拉长；与 app.js 的目标标签宽度（120px）保持一致 */
+  min-width: 0; max-width: 120px; height: 28px;
   flex: 0 0 auto; /* 实际宽度由 app.js 按每行数量直接计算，避免 calc 中变量除法在 WebView2 下失效 */
   display: flex; align-items: center; gap: 5px;
   padding: 0 7px;
@@ -458,6 +538,8 @@
 .path-edit-ok .ic, .path-edit-cancel .ic { display: inline-flex; vertical-align: -3px; }
 .path-edit-ok .ic svg, .path-edit-cancel .ic svg { width: 13px; height: 13px; }
 .path-edit-input { flex: 1; min-width: 0; height: 22px; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 12px; }
+/* 覆盖 theme.css 的 input:focus-visible{outline:2px}，否则地址栏编辑时左右各出现一条蓝色竖线 */
+.path-edit-input:focus-visible { outline: 0; outline-offset: 0; }
 .path-edit-ok, .path-edit-cancel { height: 21px; padding: 0 7px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); color: var(--text-2); cursor: pointer; font-size: 11px; white-space: nowrap; flex: 0 0 auto; }
 .path-edit-cancel { padding: 0 5px; }
 .path-edit-ok:hover { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
@@ -492,7 +574,8 @@
 .filter-box {
   height: 28px; flex: 1 1 auto; min-width: 180px;
   display: flex; align-items: center; gap: 6px;
-  padding: 0 10px; margin-left: auto;
+  /* 搜索框到左侧竖线保持 12px，和视图胶囊两侧留白一致 */
+  padding: 0 10px; margin-left: 12px;
   border: 1px solid var(--line); border-radius: 9px;
   background: var(--panel);
 }
@@ -512,9 +595,11 @@
   box-shadow: none !important; -webkit-focus-ring-color: transparent;
 }
 .filter-input::placeholder { color: var(--text-3); letter-spacing: 0; }
-.clear-filter { border: 0; background: transparent; color: var(--text-3); cursor: pointer; opacity: 0; display: inline-flex; padding: 2px; }
+/* 清除按钮：未聚焦时不占位（display:none），聚焦时才出现，避免框右端留下空白；
+   位于高级过滤左侧，用负 margin 抵消 gap，与高级过滤紧贴无空隙。 */
+.clear-filter { border: 0; background: transparent; color: var(--text-3); cursor: pointer; display: none; padding: 2px; margin-right: -6px; }
 .clear-filter .ic { font-size: 11px; }
-.filter-box:focus-within .clear-filter { opacity: 1; }
+.filter-box:focus-within .clear-filter { display: inline-flex; }
 .filter-scope { border: 0; background: transparent; color: var(--text-3); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 2px; border-radius: 4px; }
 .filter-scope .ic svg { width: 13px; height: 13px; }
 /* 递归开关不再用蓝色块，改用更深图标色区分，避免过滤框里出现蓝色块 */
@@ -566,6 +651,19 @@
   cursor: pointer; text-align: center;
 }
 .list-more:hover { border-color: var(--accent-line); color: var(--accent); }
+/* Mac Finder 式分组头：文件夹 / 文件 分段，计数在右。不参与选择/拖放（无 .row 类） */
+.grouphead {
+  display: flex; align-items: center; gap: 6px;
+  height: 24px; padding: 0 10px; margin-top: 2px;
+  font-size: 11px; font-weight: 600; color: var(--text-2);
+  background: var(--panel-2); border-bottom: 1px solid var(--line-soft);
+  border-radius: 5px 5px 0 0; position: sticky; top: 0; z-index: 2;
+  cursor: pointer; user-select: none;
+}
+.grouphead .gh-tw { display: inline-flex; align-items: center; justify-content: center; width: 12px; color: var(--text-3); }
+.grouphead .gh-count { font-variant-numeric: tabular-nums; color: var(--text-3); font-weight: 500; }
+.file-list.grid-view .grouphead { grid-column: 1 / -1; position: static; margin: 4px 0 2px; }
+.file-list.gallery-view .grouphead { display: none; }
 .row {
   display: grid; grid-template-columns: 1fr 88px 122px;
   align-items: center; height: 34px; padding: 0 10px;
@@ -575,6 +673,8 @@
 }
 .row .r-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .row .r-name .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* demo 的标签圆点：贴在名称列右缘，与大小列之间留出明确空格 */
+.row .r-name .tags-mini { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; margin-right: 8px; flex: 0 0 auto; }
 .row .r-size, .row .r-time { text-align: right; color: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .row:hover { background: var(--panel-2); }
 .row.selected { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
@@ -582,7 +682,7 @@
 .row.drop-target { background: var(--accent-soft); outline: 1px dashed var(--accent); }
 .row.dragging { opacity: .42; }
 .fico {
-  width: 22px; height: 20px; flex: 0 0 22px;
+  width: 23px; height: 23px; flex: 0 0 23px;
   display: inline-flex; align-items: center; justify-content: center;
   color: var(--text-2);
 }
@@ -748,6 +848,8 @@
 #diskBadge { padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; color: var(--text-2); }
 .st-path { color: var(--text-3); max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 .hidden-toggle { border: 0; background: transparent; color: var(--text-3); font-size: 11px; cursor: pointer; padding: 2px 5px; border-radius: 5px; }
+.hidden-toggle.icon-only { width: 22px; height: 20px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.hidden-toggle .ic, .hidden-toggle .ic svg, .hidden-toggle > span > svg { width: 13px; height: 13px; display: block; }
 .hidden-toggle:hover { background: var(--panel-3); color: var(--text); }
 .hidden-toggle.on { color: var(--accent); }
 

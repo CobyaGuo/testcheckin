@@ -19,6 +19,7 @@
       { ico: 'copy', label: '复制', key: 'Ctrl+C', act: 'copy' },
       { ico: 'cut', label: '移动', key: 'Ctrl+X', act: 'cut' },
       { ico: 'file', label: '粘贴', key: 'Ctrl+V', act: 'paste' },
+      { ico: 'check', label: '全选', key: 'Ctrl+A', act: 'selectall' },
       { sep: true },
       { ico: 'edit', label: '重命名', key: 'F2', act: 'rename' },
       { ico: 'trash', label: '删除到回收站', key: 'Delete', act: 'trash' },

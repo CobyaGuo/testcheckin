@@ -163,8 +163,8 @@
 .badges { display: flex; gap: 5px; flex-wrap: wrap; }
 .badge { border-radius: var(--radius); padding: 2px 9px; font-size: 10px; font-weight: 600; }
 .badge.type { background: var(--accent-soft); color: var(--accent); }
-.badge.tag { background: var(--accent-soft); color: var(--amber); }
-.badge.set { background: var(--accent-soft); color: var(--amber); }
+.badge.tag { background: var(--amber-soft); color: var(--amber); }
+.badge.set { background: var(--amber-soft); color: var(--amber); }
 .badge.smart { background: var(--accent-soft); color: var(--green); }
 .badge.status { background: transparent; color: var(--amber); border: 1px solid var(--amber); }
 .hit-label { font-size: 10px; line-height: 1.5; }

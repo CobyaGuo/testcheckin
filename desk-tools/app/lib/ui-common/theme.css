@@ -43,6 +43,7 @@ html[data-theme="light"] {
   --accent-text: #fff;     /* 仅用于 --accent 实底之上的前景 */
   --green: #14784a;        /* 加深，白底上对比 5.5:1 */
   --amber: #93560a;        /* 加深，accent-soft 底上对比 5.15:1 */
+  --amber-soft: #f6efe6;   /* 琥珀徽章淡底，--amber 之上对比 >=5:1 */
   --red: #c23b3b;
   --purple: #6b6478;       /* 聚合面包屑：去蓝紫改中性灰紫 */
   /* 完全扁平：浮层靠 1px 边框与底色分层，不依赖投影 */
@@ -75,6 +76,7 @@ html[data-theme="dark"] {
   --accent-text: #0f1319;  /* 浅灰实底之上用深字，对比 >=9:1 */
   --green: #4f9c76;
   --amber: #b8945b;
+  --amber-soft: #2f2a22;
   --red: #c96a6a;
   --purple: #9a94a8;       /* 聚合视图面包屑：哑光灰紫 */
   --shadow-pop: none;
@@ -200,6 +202,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 /* 分组节点：靠字重与缩进分层，不再给每个分组单独画横线，避免细线杂乱 */
 .tree-node.tree-group .tn-label { font-weight: 500; color: var(--text-2); }
 .tree-node.tree-group .tn-ic { color: var(--text-3); }
+/* 收藏集专属层叠图标：非激活态用强调色，和普通目录的灰色 folder 一眼区分 */
+.tree-node.tree-group:not(.active) .tn-ic.is-favset { color: var(--accent); }
 /* 子层条目比根分组更轻，避免整棵树下半部分一片深色 */
 .tree-node:not([data-depth="0"]):not(.active) .tn-label { color: var(--text-3); font-weight: 400; }
 .tree-node.tree-group-root { margin-top: 2px; }

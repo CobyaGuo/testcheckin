@@ -46,52 +46,63 @@
   <!-- 已移除旧第二行工具条（复制/剪贴等）：命令保留在菜单栏与快捷键中 -->
 
   <!-- 共享工具栏：全窗口唯一一行，自动作用于当前激活栏（点哪栏就作用于哪栏）。
-       快捷入口 + 导航/视图/过滤/低频操作合并于此一行；面包屑与路径编辑仍留在每栏。 -->
+       快捷入口已移入侧栏只读分组；本行为 收藏 | 竖线 | 视图组 | 竖线 | 导航组 | 竖线 | 搜索 | 留白 | 窗口工具。 -->
   <div class="sharedbar" id="sharedbar" role="toolbar" aria-label="当前栏工具栏">
-    <!-- 快捷入口：位置区，固定预算；盘符过多在区内折叠，不推动路径操作 -->
-    <div class="quickbar" id="quickbar">
-      <div class="quick-chips" id="quickPlaces"></div>
+    <!-- 收藏：最左，强调色星标，与右键「添加到收藏」同一套语义 -->
+    <button class="nav-btn icon-only fav-tool" data-sbfav="1" title="收藏当前位置或选中文件"><span class="nb-ic" data-ico="star"></span></button>
+    <span class="sb-sep" aria-hidden="true"></span>
+    <!-- 视图三态：Apple 分段控件，胶囊宽度贴合内容 -->
+    <div class="sb-group sb-view-group" data-sb="view">
+      <button class="view-seg" data-view-mode="list" title="详细列表 (Alt+1)"><span data-ico="list"></span></button>
+      <button class="view-seg" data-view-mode="grid" title="大图标 (Alt+2)"><span data-ico="grid"></span></button>
+      <button class="view-seg" data-view-mode="gallery" title="画廊 (Alt+3)"><span data-ico="sparkle"></span></button>
     </div>
     <span class="sb-sep" aria-hidden="true"></span>
-    <div class="sb-group" data-sb="nav">
+    <!-- 导航：当前栏唯一一组，Finder 式裸按钮 -->
+    <div class="sb-group sb-nav-group" data-sb="nav">
       <button class="nav-btn icon-only" data-nav="back" title="后退 (Alt+←)"><span class="nb-ic" data-ico="back"></span></button>
       <button class="nav-btn icon-only" data-nav="forward" title="前进 (Alt+→)"><span class="nb-ic" data-ico="forward"></span></button>
       <button class="nav-btn icon-only" data-nav="up" title="上一级 (Alt+↑)"><span class="nb-ic" data-ico="up"></span></button>
       <button class="nav-btn icon-only" data-nav="refresh" title="刷新 (Ctrl+R)"><span class="nb-ic" data-ico="refresh"></span></button>
     </div>
-    <div class="sb-spacer" aria-hidden="true"></div>
-    <div class="sb-org">
-      <div class="sb-group" data-sb="view">
-        <button class="view-seg" data-view-mode="list" title="详细列表 (Alt+1)"><span data-ico="list"></span></button>
-        <button class="view-seg" data-view-mode="grid" title="大图标 (Alt+2)"><span data-ico="grid"></span></button>
-        <button class="view-seg" data-view-mode="gallery" title="画廊 (Alt+3)"><span data-ico="sparkle"></span></button>
-      </div>
-      <div class="filter-box sb-filter">
-        <span class="filter-ic" data-ico="search"></span>
-        <input type="text" class="filter-input" placeholder="搜索当前文件夹" aria-label="过滤：关键词 / ext:py / size:&gt;1mb / tag:重要">
-        <button class="filter-adv" data-filter-adv title="高级过滤 (F9)" aria-label="高级过滤">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6.4 7.5V19l-3.2 1.6v-8.1z"/></svg>
-        </button>
-        <button class="filter-scope" data-filter-scope title="包含子目录：关（点击切换）" aria-label="包含子目录" data-ico="tree"></button>
-        <button class="clear-filter" title="清除" data-ico="close"></button>
-      </div>
+    <span class="sb-sep" aria-hidden="true"></span>
+    <!-- 搜索：紧跟导航组，中间以竖线分隔 -->
+    <div class="filter-box sb-filter">
+      <span class="filter-ic" data-ico="search"></span>
+      <input type="text" class="filter-input" placeholder="搜索当前文件夹" aria-label="过滤：关键词 / ext:py / size:&gt;1mb / tag:重要">
+      <!-- 清除按钮放在高级过滤左侧并紧贴；未聚焦时不占位，避免框右端留白 -->
+      <button class="clear-filter" title="清除" data-ico="close"></button>
+      <button class="filter-adv" data-filter-adv title="高级过滤 (F9)" aria-label="高级过滤">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6.4 7.5V19l-3.2 1.6v-8.1z"/></svg>
+      </button>
+      <button class="filter-scope" data-filter-scope title="包含子目录：关（点击切换）" aria-label="包含子目录" data-ico="tree"></button>
     </div>
+    <!-- 大留白：吸收窗口宽度变化；收藏按钮已并入导航组末尾 -->
+    <div class="sb-spacer" aria-hidden="true"></div>
     <div class="sb-tools">
+      <!-- 新建标签：从每栏标签栏移到共享工具栏工具组（作用于当前激活栏） -->
+      <button class="nav-btn icon-only" data-sbquick="newtab" title="新建标签 (Ctrl+T)"><span class="nb-ic" data-ico="newtab"></span></button>
       <div class="sb-menu-anchor">
         <button class="nav-btn icon-only" data-sbmore="new" title="新建"><span class="nb-ic" data-ico="plus"></span></button>
         <div class="sb-dropdown" id="sbMoreNew" hidden></div>
       </div>
-      <button class="nav-btn icon-only" data-sbquick="hidden" title="显示隐藏文件 (Ctrl+.)"><span class="nb-ic" data-ico="eye"></span></button>
-      <button class="nav-btn icon-only" data-nav="tree" title="显示/隐藏侧栏"><span class="nb-ic"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></span></button>
+      <button class="nav-btn icon-only" data-sbquick="term" title="在此处打开终端"><span class="nb-ic" data-ico="terminal"></span></button>
+      <button class="nav-btn icon-only" data-sbquick="explorer" title="在系统文件管理器中打开"><span class="nb-ic" data-ico="explorer"></span></button>
+      <button class="nav-btn icon-only" data-sbquick="copypath" title="复制完整路径"><span class="nb-ic" data-ico="copy"></span></button>
+      <!-- 本组顺序调整：排序按钮置于工具组最右（仍在窗口工具竖线之前） -->
       <div class="sb-menu-anchor">
         <button class="nav-btn icon-only" data-sbmore="sort" title="排序"><span class="nb-ic sb-sort-ic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16M7 20l-3-3M7 4l3 3M17 20V4M17 4l-3 3M17 20l3-3"/></svg></span></button>
         <div class="sb-dropdown" id="sbMoreSort" hidden></div>
       </div>
-      <button class="nav-btn icon-only" data-sbquick="term" title="在此处打开终端"><span class="nb-ic" data-ico="terminal"></span></button>
-      <div class="sb-menu-anchor">
-        <button class="nav-btn icon-only" data-sbmore="misc" title="更多操作"><span class="nb-ic" data-ico="more"></span></button>
-        <div class="sb-dropdown" id="sbMoreMisc" hidden></div>
+      <!-- 最右组：侧栏开关 + 单双栏分段 + 交换两栏，和前面的工具按钮用竖线分开 -->
+      <span class="sb-tools-sep" aria-hidden="true"></span>
+      <button class="nav-btn icon-only" data-nav="tree" title="显示/隐藏侧栏"><span class="nb-ic"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></span></button>
+      <div class="layout-seg" role="group" aria-label="栏布局">
+        <button class="layout-seg-btn" data-layout="single" aria-pressed="false">单栏</button>
+        <button class="layout-seg-btn active" data-layout="dual" aria-pressed="true">双栏</button>
       </div>
+      <!-- 交换两栏：单栏时切换显示左/右栏，双栏时交换两栏内容；置于工具栏最右 -->
+      <button class="nav-btn icon-only layout-swap" data-swap-panes title="交换两栏 (单栏切换显示的栏)"><span class="nb-ic" data-ico="swap"></span></button>
     </div>
   </div>
 
@@ -108,6 +119,13 @@
         <button id="sidebarSearchClear" class="ss-clear" title="清除" data-ico="close"></button>
       </div>
       <div class="sidebar-scroll">
+        <!-- 系统快捷入口：由后端按当前用户/系统生成，只读；收藏/目录两个视图都可见 -->
+        <div class="sidebar-section" data-tree="places">
+          <div class="sidebar-label" data-tree-label="places">
+            <span class="tw" data-ico="expand"></span><span class="lb-ic" data-ico="home"></span><span class="lb-text">快捷入口</span>
+          </div>
+          <div id="placesTree" class="tree-box"></div>
+        </div>
         <div class="tree-view" id="dirView" hidden>
           <div id="dirTree" class="tree-box"></div>
         </div>
@@ -158,16 +176,13 @@
       <div class="disk-info" id="diskInfo"></div>
     </nav>
 
-    <div class="panes" id="panes" data-active="0">
+    <div class="panes" id="panes" data-active="0" data-layout="dual" data-single-side="0">
       <!-- 左栏 -->
       <section class="pane" data-side="0">
         <div class="tabbar" data-role="tabbar"></div>
-        <!-- 地址栏：面包屑（每段带子目录下拉）+ 右侧动作 -->
+        <!-- 地址栏：面包屑（每段带子目录下拉）；编辑路径按钮已去掉，保留 Ctrl+L 快捷键 -->
         <div class="pane-addr">
           <div class="pathbar" data-role="pathbar"></div>
-          <div class="addr-actions">
-            <button class="addr-btn" data-addr="edit" title="编辑路径 (Ctrl+L)"><span data-ico="edit"></span></button>
-          </div>
         </div>
         <div class="list-head">
           <span class="col-name" data-sort-key="name" role="button" tabindex="0" title="按名称排序（点击切换升序/降序）">名称</span>
@@ -184,12 +199,9 @@
       <!-- 右栏 -->
       <section class="pane" data-side="1">
         <div class="tabbar" data-role="tabbar"></div>
-        <!-- 地址栏：面包屑（每段带子目录下拉）+ 右侧动作 -->
+        <!-- 地址栏：面包屑（每段带子目录下拉）；编辑路径按钮已去掉，保留 Ctrl+L 快捷键 -->
         <div class="pane-addr">
           <div class="pathbar" data-role="pathbar"></div>
-          <div class="addr-actions">
-            <button class="addr-btn" data-addr="edit" title="编辑路径 (Ctrl+L)"><span data-ico="edit"></span></button>
-          </div>
         </div>
         <div class="list-head">
           <span class="col-name" data-sort-key="name" role="button" tabindex="0" title="按名称排序（点击切换升序/降序）">名称</span>
@@ -200,6 +212,9 @@
         <div class="pane-status" data-role="status"></div>
       </section>
     </div>
+
+    <!-- 单栏信息栏：单栏时自动展开选中项详情，双栏隐藏不占位 -->
+    <aside class="info-pane" id="infoPane" aria-label="文件信息栏"></aside>
   </div>
 
   <!-- 底部单行状态栏：命令输入 + 临时状态 + 当前路径/磁盘/隐藏开关 -->
@@ -212,7 +227,7 @@
     <div class="status-right">
       <span id="pathBadge" class="st-path" title="当前栏路径"></span>
       <span id="diskBadge" class="st-disk"></span>
-      <button class="hidden-toggle" id="hiddenToggle" title="显示隐藏文件 (Ctrl+.)">隐藏文件：关</button>
+      <button class="hidden-toggle icon-only" id="hiddenToggle" title="显示隐藏文件 (Ctrl+.)" aria-label="显示隐藏文件"><span data-ico="eye"></span></button>
     </div>
   </footer>
 </div>
