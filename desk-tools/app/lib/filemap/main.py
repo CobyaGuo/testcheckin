@@ -23,7 +23,8 @@ _APP_ICON = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "assets", "filemap.ico")
 
 # 信号 → 前端全局回调名（前端 app.js 暴露 __fmEmit）
-_JS_EMIT = "window.__fmEmit && window.__fmEmit(%s, %s)"
+# 显式返回布尔值供后端判断推送是否送达（页面未就绪时返回 false，下轮重试）
+_JS_EMIT = "(function(){ if (!window.__fmEmit) return false; window.__fmEmit(%s, %s); return true; })()"
 # 共享前端底座入口：用于把 pywebview 内置 HTTP 服务的根目录撑到 app/lib。
 _SHARED_CSS = os.path.join(os.path.dirname(os.path.dirname(_UI_DIR)), "ui-common", "theme.css")
 
@@ -126,10 +127,11 @@ def _make_front_emit(window):
     def emit(name, args):
         try:
             script = _JS_EMIT % (json.dumps(name), json.dumps(list(args), ensure_ascii=False))
-            window.evaluate_js(script)
+            res = window.evaluate_js(script)
+            return res is not False and res is not None
         except Exception:
-            # 页面尚未就绪 / 正在关闭时推送失败属正常，忽略
-            pass
+            # 页面尚未就绪 / 正在关闭时推送失败属正常，返回 False 让轮询下轮重试
+            return False
     return emit
 
 

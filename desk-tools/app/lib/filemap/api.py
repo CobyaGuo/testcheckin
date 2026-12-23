@@ -10,15 +10,19 @@
 - 为兼容既有调用点，保留 @Slot 装饰器（no-op）与 Signal.emit/.connect 语义：
   connect 供本地测试订阅，emit 同时触发本地订阅 + 注入的前端回调。
 """
+import base64
+import ctypes
 import json
 import os
 import shlex
+import struct
 import subprocess
 import threading
 import traceback
 import uuid
+import zlib
 
-from . import config, core, store, log, undo, shellnew
+from . import config, core, store, log, undo, shellnew, nativedrag
 
 
 class Slot:
@@ -77,9 +81,9 @@ class _BoundSignal:
             except Exception:
                 pass
         try:
-            self._owner._emit_to_front(self._name, args)
+            return self._owner._emit_to_front(self._name, args)
         except Exception:
-            pass
+            return False
 
 
 def _j(obj):
@@ -189,6 +193,134 @@ def _call(fn, *args, **kwargs):
         return {"ok": False, "error": str(exc)}
 
 
+# ---- Windows 程序图标提取（纯标准库，供「打开方式」菜单显示各程序真实图标） ----
+_EXE_ICON_CACHE = {}
+
+
+def _bgra_to_png(width, height, bgra):
+    """把 GetDIBits 的 32 位 top-down BGRA 缓冲编码为 PNG（无第三方依赖）。"""
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)  # PNG filter type 0
+        off = y * width * 4
+        for x in range(width):
+            b, g, r, a = bgra[off + x * 4: off + x * 4 + 4]
+            rows.extend((r, g, b, a))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+            + chunk(b"IEND", b""))
+
+
+def _exe_icon_data_uri(exe):
+    """提取 .exe 的 16×16 图标并返回 data:image/png;base64，失败返回空串。"""
+    if os.name != "nt" or not exe or not os.path.isfile(exe):
+        return ""
+    # SHGetFileInfoW 不认正斜杠路径（注册表/前端可能传 C:/...），先规范化为反斜杠
+    exe = os.path.normpath(exe)
+    key = os.path.normcase(exe)
+    if key in _EXE_ICON_CACHE:
+        return _EXE_ICON_CACHE[key]
+    result = ""
+    try:
+        import ctypes.wintypes as wt
+        u32, g32, s32 = ctypes.windll.user32, ctypes.windll.gdi32, ctypes.windll.shell32
+        # 64 位下 HANDLE/HICON 必须显式声明原型，默认 c_int 会截断句柄。
+        g32.GetObjectW.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p]
+        g32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT,
+                                  ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+        g32.DeleteObject.argtypes = [wt.HANDLE]
+        u32.GetIconInfo.argtypes = [wt.HICON, ctypes.c_void_p]
+        u32.GetDC.argtypes = [wt.HWND]
+        u32.GetDC.restype = wt.HDC
+        u32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+        u32.DestroyIcon.argtypes = [wt.HICON]
+        s32.SHGetFileInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.c_void_p, wt.UINT, wt.UINT]
+
+        class SHFILEINFOW(ctypes.Structure):
+            _fields_ = [("hIcon", wt.HICON), ("iIcon", ctypes.c_int), ("dwAttributes", wt.DWORD),
+                        ("szDisplayName", wt.WCHAR * 260), ("szTypeName", wt.WCHAR * 80)]
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG),
+                        ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+                        ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", wt.LONG),
+                        ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD)]
+
+        class BITMAPINFO(ctypes.Structure):
+            _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
+
+        class ICONINFO(ctypes.Structure):
+            _fields_ = [("fIcon", wt.BOOL), ("xHotspot", wt.DWORD), ("yHotspot", wt.DWORD),
+                        ("hbmMask", wt.HBITMAP), ("hbmColor", wt.HBITMAP)]
+
+        class BITMAP(ctypes.Structure):
+            _fields_ = [("bmType", wt.LONG), ("bmWidth", wt.LONG), ("bmHeight", wt.LONG),
+                        ("bmWidthBytes", wt.LONG), ("bmPlanes", wt.WORD),
+                        ("bmBitsPixel", wt.WORD), ("bmBits", ctypes.c_void_p)]
+
+        sh = SHFILEINFOW()
+        # SHGFI_ICON | SHGFI_SMALLICON：取系统为该程序登记的小图标（与桌面一致）
+        if not s32.SHGetFileInfoW(exe, 0, ctypes.byref(sh), ctypes.sizeof(sh), 0x101) or not sh.hIcon:
+            return ""
+        ii = ICONINFO()
+        if not u32.GetIconInfo(sh.hIcon, ctypes.byref(ii)):
+            u32.DestroyIcon(sh.hIcon)
+            return ""
+        try:
+            hbm = ii.hbmColor or ii.hbmMask
+            bm = BITMAP()
+            g32.GetObjectW(hbm, ctypes.sizeof(bm), ctypes.byref(bm))
+            w, h = bm.bmWidth, bm.bmHeight
+            if not ii.hbmColor:
+                h //= 2  # 单色图标的 hbmMask 上下拼放 XOR / AND 两张位图
+            if not (1 <= w <= 128 and 1 <= h <= 128):
+                return ""
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight = w, -h  # 负高度 = top-down
+            bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount, bmi.bmiHeader.biCompression = 1, 32, 0
+            buf = (ctypes.c_ubyte * (w * h * 4))()
+            hdc = u32.GetDC(0)
+            try:
+                got = g32.GetDIBits(hdc, hbm, 0, h, buf, ctypes.byref(bmi), 0)
+            finally:
+                u32.ReleaseDC(0, hdc)
+            if got != h:
+                return ""
+            bgra = bytearray(bytes(buf))
+            if ii.hbmColor and ii.hbmMask:
+                # 1 位 AND 蒙版：黑色像素保留，白色像素置透明
+                mi = BITMAPINFO()
+                mi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+                mi.bmiHeader.biWidth, mi.bmiHeader.biHeight = w, -h
+                mi.bmiHeader.biPlanes, mi.bmiHeader.biBitCount, mi.bmiHeader.biCompression = 1, 1, 0
+                stride = ((w + 31) // 32) * 4
+                mb = (ctypes.c_ubyte * (stride * h))()
+                hdc = u32.GetDC(0)
+                try:
+                    if g32.GetDIBits(hdc, ii.hbmMask, 0, h, mb, ctypes.byref(mi), 0) == h:
+                        for y in range(h):
+                            for x in range(w):
+                                if (mb[y * stride + (x // 8)] >> (7 - (x % 8))) & 1:
+                                    bgra[(y * w + x) * 4 + 3] = 0
+                finally:
+                    u32.ReleaseDC(0, hdc)
+            result = "data:image/png;base64," + base64.b64encode(_bgra_to_png(w, h, bgra)).decode("ascii")
+        finally:
+            u32.DestroyIcon(sh.hIcon)
+            g32.DeleteObject(ii.hbmMask)
+            g32.DeleteObject(ii.hbmColor)
+    except Exception:
+        result = ""
+    _EXE_ICON_CACHE[key] = result
+    return result
+
+
 class Api:
     # ---- 推给前端的信号 ----
     directoryChanged = Signal()                          # path
@@ -210,8 +342,9 @@ class Api:
         self._front_emit = None
         # 原生对话框注入点：由宿主设置 callable(kind, **kw) -> 结果。
         self._dialog = None
-        # 目录自动刷新：纯 Python 轮询当前可见目录的 mtime 签名，
+        # 目录自动刷新：纯 Python 轮询当前可见目录的直接子项签名，
         # 变化后防抖推 directoryChanged（替代 QFileSystemWatcher + QTimer）。
+        self._watch_lock = threading.Lock()
         self._watch_paths = []
         self._watch_sigs = {}
         self._dirty_dirs = set()
@@ -220,7 +353,8 @@ class Api:
         self._watch_thread.start()
 
     def set_front_emit(self, fn):
-        """宿主注入：fn(signal_name, args_tuple) -> None，用 evaluate_js 推前端。"""
+        """宿主注入：fn(signal_name, args_tuple) -> bool|None，用 evaluate_js 推前端。
+        返回 False 表示页面尚未就绪或推送失败，调用方可据此重试。"""
         self._front_emit = fn
 
     def set_dialog(self, fn):
@@ -229,32 +363,50 @@ class Api:
 
     def _emit_to_front(self, name, args):
         if self._front_emit:
-            self._front_emit(name, args)
+            return self._front_emit(name, args) is not False
+        return True  # 离线测试无前端桥接时视为已送达
 
     # ---- 目录轮询（替代 QFileSystemWatcher）----
     @staticmethod
     def _dir_signature(path):
+        """直接子项 (名称, mtime_ns, size, mode) + 目录自身签名。
+        Windows 上目录 mtime / 子项数量在覆盖同名文件、异步写入完成时经常不变，
+        只看这两项会漏刷；scandir 一次即可拿到真实子项元数据。"""
         try:
             st = os.stat(path)
-            # 目录自身 mtime + 直接子项数量，足以覆盖常见增删改
-            try:
-                n = len(os.listdir(path))
-            except OSError:
-                n = -1
-            return (st.st_mtime_ns, st.st_size, n)
+            items = []
+            count = 0
+            with os.scandir(path) as it:
+                for e in it:
+                    count += 1
+                    if count > 3000:
+                        continue  # 超大目录只保留数量与目录自身 mtime 兜底
+                    try:
+                        est = e.stat(follow_symlinks=False)
+                        items.append((e.name, est.st_mtime_ns, est.st_size, est.st_mode))
+                    except OSError:
+                        items.append((e.name, -1, -1, 0))
+            items.sort()
+            return (st.st_mtime_ns, st.st_size, count, tuple(items))
         except OSError:
             return None
 
     def _watch_loop(self):
         while not self._watch_stop.wait(0.25):
             try:
+                with self._watch_lock:
+                    paths = list(self._watch_paths)
                 changed = []
-                for p in list(self._watch_paths):
+                for p in paths:
                     sig = self._dir_signature(p)
-                    old = self._watch_sigs.get(p)
-                    if old is not None and sig != old:
+                    with self._watch_lock:
+                        if p not in self._watch_paths:
+                            continue
+                        old = self._watch_sigs.get(p)
+                        self._watch_sigs[p] = sig
+                    # old is None 且 sig 可用：目录刚恢复可访问，也补一次刷新
+                    if (old is not None and sig != old) or (old is None and sig is not None):
                         changed.append(p)
-                    self._watch_sigs[p] = sig
                 for p in changed:
                     self._on_watched_dir_changed(p)
             except Exception:
@@ -356,22 +508,39 @@ class Api:
             except Exception:
                 pass
         # 初始化新目录签名，避免刚 add 就误判为变化
-        for p in want:
-            if p not in self._watch_sigs:
-                self._watch_sigs[p] = self._dir_signature(p)
-        for gone in [p for p in self._watch_sigs if p not in want]:
-            self._watch_sigs.pop(gone, None)
-        self._watch_paths = want
+        with self._watch_lock:
+            for p in want:
+                if p not in self._watch_sigs:
+                    self._watch_sigs[p] = self._dir_signature(p)
+            gone = [p for p in self._watch_sigs if p not in want]
+            for p in gone:
+                self._watch_sigs.pop(p, None)
+            self._watch_paths = want
+            self._dirty_dirs.difference_update(gone)
 
     def _on_watched_dir_changed(self, path):
         # 防抖：批量写入合并为一次刷新（轮询周期 250ms 已天然合并）
-        self._dirty_dirs.add(path)
+        with self._watch_lock:
+            self._dirty_dirs.add(path)
         self._flush_watch_changes()
 
     def _flush_watch_changes(self):
-        for p in list(self._dirty_dirs):
-            self.directoryChanged.emit(p)
-        self._dirty_dirs.clear()
+        with self._watch_lock:
+            pending = list(self._dirty_dirs)
+        failed = set()
+        for p in pending:
+            try:
+                ok = self.directoryChanged.emit(p)
+            except Exception:
+                ok = False
+            if ok is False:
+                failed.add(p)
+        with self._watch_lock:
+            # 推送失败（页面未就绪/正关闭）的目录留在 dirty 中，下个周期重试，
+            # 避免签名已更新但前端永远收不到通知而卡在旧列表。
+            for p in pending:
+                if p not in failed:
+                    self._dirty_dirs.discard(p)
 
     @Slot(result=str)
     def availableDrives(self):
@@ -545,6 +714,7 @@ class Api:
                     "name": name or os.path.splitext(os.path.basename(exe))[0],
                     "exe": exe,
                     "source": source,
+                    "icon": _exe_icon_data_uri(exe),
                 })
 
             if os.name == "nt":
@@ -754,6 +924,28 @@ class Api:
             return _j({"ok": False, "error": str(exc)})
 
     @Slot(str, result=str)
+    def beginNativeDrag(self, paths_json):
+        """启动 Win32 原生 CF_HDROP 拖出，供拖到 Outlook/Teams 等程序作为真实文件。
+
+        页面由本地 HTTP 提供，JS 的 text/uri-list(file:///) 会被 Chromium 系目标
+        过滤成 about:blank#blocked；原生 CF_HDROP 只含真实磁盘路径，无此问题。
+        异步启动，立刻返回，不阻塞 pywebview 的 JS 桥接线程。
+        """
+        try:
+            arr = json.loads(paths_json) if isinstance(paths_json, str) else paths_json
+            ok = nativedrag.begin_native_drag(arr or [], on_done=self._on_native_drag_done)
+            return _j({"ok": bool(ok)})
+        except Exception as exc:
+            return _j({"ok": False, "error": str(exc)})
+
+    def _on_native_drag_done(self, effect):
+        try:
+            if self._front_emit:
+                self._front_emit("nativeDragEnd", [effect])
+        except Exception:
+            pass
+
+    @Slot(str, result=str)
     def browseFolder(self, start_path):
         """原生「浏览文件夹」对话框：返回用户选中的目录。
 
@@ -840,9 +1032,40 @@ class Api:
 
     @Slot(str, result=str)
     def previewPath(self, path, max_lines=500):
-        """F3 / 空格速览只读预览：文本文件默认只读前 500 行（确保查看速度），
-        图片返回标记。逐行读取，超 4MB 或超行数即停，返回 truncated 标记。"""
+        """F3 / 空格 / 信息栏速览的只读预览入口。
+        目录：返回目录详情（修改时间、子目录/文件数）与直接子项列表，最多 300 条；
+        文件：文本文件默认只读前 500 行（确保查看速度），图片返回标记。
+        逐行读取，超 4MB 或超行数即停，返回 truncated 标记。"""
         try:
+            if os.path.isdir(path):
+                listed = core.list_dir(path, self._show_hidden)
+                if not listed.get("ok"):
+                    return _j({"ok": False, "error": listed.get("error") or "目录不可访问"})
+                entries = listed.get("entries") or []
+                limit = 300
+                try:
+                    cap = int(max_lines)
+                    if cap > 0:
+                        limit = min(300, max(20, cap))
+                except (TypeError, ValueError):
+                    pass
+                truncated = len(entries) > limit
+                try:
+                    st = os.stat(path)
+                    mtime_text = core.mtime_text(st.st_mtime)
+                except OSError:
+                    mtime_text = ""
+                dirs = sum(1 for e in entries if e.get("isDir"))
+                return _j({
+                    "ok": True, "kind": "dir", "path": path,
+                    "name": os.path.basename(path.rstrip("\\/")) or path,
+                    "mtimeText": mtime_text,
+                    "dirCount": dirs,
+                    "fileCount": len(entries) - dirs,
+                    "total": len(entries),
+                    "truncated": truncated,
+                    "entries": entries[:limit],
+                })
             if not os.path.isfile(path):
                 return _j({"ok": False, "error": "文件不存在"})
             ext = os.path.splitext(path)[1].lower()
@@ -917,9 +1140,11 @@ class Api:
 
         def fn(is_cancelled, progress):
             r = core.copy_move(paths, dst_dir, mode, progress=progress, is_cancelled=is_cancelled)
-            for p in paths:
-                self.directoryChanged.emit(os.path.dirname(os.path.abspath(p)))
-            self.directoryChanged.emit(os.path.abspath(dst_dir))
+            # 同一来源目录只推一次；去重后避免连续同步 evaluate_js 阻塞 UI 线程
+            dirs = {os.path.dirname(os.path.abspath(p)) for p in paths}
+            dirs.add(os.path.abspath(dst_dir))
+            for d in dirs:
+                self.directoryChanged.emit(d)
             skipped = len(r.get("skipped") or [])
             moved = len(r.get("moved") or [])
             if skipped and not moved:

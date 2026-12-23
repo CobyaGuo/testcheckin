@@ -445,16 +445,16 @@
 .tabbar {
   --tab-per-row: 4;
   position: relative;
-  display: flex; flex-wrap: wrap; align-content: flex-start; gap: 3px;
-  min-height: 34px; max-height: 104px; flex: 0 0 auto;
+  display: flex; flex-wrap: wrap; align-content: flex-start; gap: 2px;
+  min-height: 34px; max-height: 132px; flex: 0 0 auto;
   padding: 4px 5px 0; overflow: hidden;
   background: var(--panel-2);
   border-bottom: 1px solid var(--line);
 }
 .tab {
   position: relative;
-  /* 单栏窗口很宽时也不要把 tab 拉长；与 app.js 的目标标签宽度（120px）保持一致 */
-  min-width: 0; max-width: 120px; height: 28px;
+  /* 单栏窗口很宽时也不要把 tab 拉长；与 app.js 的目标标签宽度（132px）保持一致 */
+  min-width: 0; max-width: 132px; height: 28px;
   flex: 0 0 auto; /* 实际宽度由 app.js 按每行数量直接计算，避免 calc 中变量除法在 WebView2 下失效 */
   display: flex; align-items: center; gap: 5px;
   padding: 0 7px;
@@ -940,7 +940,8 @@
   flex: 1 1 auto; min-width: 0; border: 0; outline: 0;
   background: transparent; color: var(--text); font: inherit; font-size: 12px;
 }
-.picker-list { flex: 1 1 auto; overflow-y: auto; padding: 4px 6px; }
+.picker-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 4px 6px; }
+.picker-row .picker-icon { width: 16px; height: 16px; flex: 0 0 16px; object-fit: contain; display: block; }
 .picker-group {
   padding: 7px 6px 3px; font-size: 10px; letter-spacing: .04em;
   color: var(--text-3); font-weight: 600;
@@ -1029,6 +1030,43 @@
   font-family: ui-monospace, Consolas, "Microsoft YaHei UI", "Microsoft YaHei", monospace;
 }
 .dialog.viewer-dialog .viewer-img { flex: 1 1 auto; min-height: 0; max-height: 62vh; object-fit: contain; }
+/* 原生拖出启动瞬间的浮动标签（OLE 接管后立即移除） */
+.native-drag-ghost {
+  position: fixed; z-index: 9999; pointer-events: none;
+  padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--panel-2); color: var(--text); font-size: 11.5px;
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 目录速览：目录信息条 + 直接子项列表（F3 与空格 Quick Look 共用） */
+.dir-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.dir-view .dv-meta {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--panel-2); font-size: 11.5px; color: var(--text-3); margin-bottom: 10px;
+}
+.dir-view .dv-meta b { color: var(--text); font-weight: 650; }
+.dir-view .dv-path { margin-left: auto; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dir-view .dv-list {
+  flex: 1 1 auto; min-height: 0; overflow: auto;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel);
+}
+.dir-view .dv-row {
+  display: grid; grid-template-columns: 44px minmax(120px, 1fr) 92px 128px;
+  align-items: center; gap: 8px; padding: 6px 10px;
+  border-bottom: 1px solid var(--line); font-size: 12px; color: var(--text);
+}
+.dir-view .dv-row:last-child { border-bottom: none; }
+.dir-view .dv-row:hover { background: var(--panel-2); }
+.dir-view .dv-ico {
+  font-size: 8.5px; font-weight: 700; letter-spacing: -.02em; color: var(--text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dir-view .dv-ico.dir { display: flex; align-items: center; color: var(--accent); }
+.dir-view .dv-ico svg { width: 14px; height: 14px; }
+.dir-view .dv-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dir-view .dv-size, .dir-view .dv-time { color: var(--text-3); font-size: 11px; text-align: right; white-space: nowrap; }
+.dir-view .dv-empty { padding: 18px; text-align: center; color: var(--text-3); font-size: 12px; }
+.dir-view .dv-more { padding: 6px 2px 0; color: var(--text-3); font-size: 10.5px; }
 .dialog input:focus, .dialog textarea:focus, .dialog select:focus { border-color: var(--accent); }
 /* 统一新建收藏：类型选择 */
 .dialog-field { margin: 0 0 12px; }

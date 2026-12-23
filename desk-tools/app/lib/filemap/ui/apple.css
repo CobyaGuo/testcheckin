@@ -1242,14 +1242,14 @@ html[data-skin="apple"] .tab-add:hover { border: 1px solid var(--line); }
    历史 19.2/20.5 规则文本保留（守卫测试依赖），本节靠后写覆盖生效。 */
 html[data-skin="apple"] .tabbar {
   flex-wrap: wrap; align-items: center; align-content: flex-start;
-  min-height: 38px; max-height: 104px; gap: 3px; padding: 4px 8px;
+  min-height: 38px; max-height: 132px; gap: 2px; padding: 4px 8px;
   background: var(--glass-bar);
 }
 html[data-skin="apple"] .pane.focused .tabbar,
 html[data-skin="apple"] .pane:not(.focused) .tabbar { background: var(--glass-bar); }
 /* 同一行相邻标签共享一条细分隔线；行首 / 激活项 / 激活项右邻不画 */
 html[data-skin="apple"] .tab {
-  height: 29px; min-width: 0; max-width: 120px; flex: 0 0 auto;
+  height: 29px; min-width: 0; max-width: 132px; flex: 0 0 auto;
   margin-bottom: 0; padding: 0 8px 0 10px; gap: 7px;
   border: 1px solid transparent; border-bottom: 0;
   border-radius: 8px 8px 0 0;

@@ -231,6 +231,7 @@
             try { h.apply(null, Array.isArray(args) ? args : []); }
             catch (e) { console.error('__fmEmit ' + name, e); }
           }
+          return true;  // 送达确认：后端推送失败时会下轮重试
         };
         wireSignals();
         resolve();
@@ -261,22 +262,24 @@
     // 标签/收藏/链接等数据中心变化：聚合 tab 必须重建条目，不能只重拉数据。
     _signalHandlers.storeChanged = () => scheduleChange('*', true);
     _signalHandlers.undoStateChanged = syncUndoState;
+    _signalHandlers.nativeDragEnd = () => clearNativeDrag();
   }
 
   /* ---------- 变更刷新的可见性调度 ----------
-     批量打标签/连续改收藏会产生一串 storeChanged；70ms 合并成一次快照与重绘。
+     批量打标签/连续改收藏会产生一串 storeChanged；复制/移动会同批发出源目录与目标目录，
+     70ms 合并必须保留「全部路径」，绝不能只留第一条，否则目标栏或另一栏永远不刷。
      聚合视图的查询（尤其 smart）比普通目录列表贵，绝不能对后台 tab 跑。 */
-  let _changeTimer = null, _changePath = '', _changeStore = false;
+  let _changeTimer = null, _changePaths = new Set(), _changeStore = false;
   function scheduleChange(path, withStore) {
-    if (path === '*' || _changePath === '*') _changePath = '*';
-    else if (!_changePath) _changePath = path;
+    if (path === '*') _changePaths = new Set(['*']);
+    else if (!_changePaths.has('*') && path) _changePaths.add(norm(path));
     _changeStore = _changeStore || !!withStore;
     if (_changeTimer) return;
     _changeTimer = setTimeout(() => {
       _changeTimer = null;
-      const p = _changePath, s = _changeStore;
-      _changePath = ''; _changeStore = false;
-      refreshForChange(p, s);
+      const paths = _changePaths, s = _changeStore;
+      _changePaths = new Set(); _changeStore = false;
+      refreshForChange(paths, s);
     }, 70);
   }
   function markStale(t) {
@@ -284,7 +287,11 @@
     if (t.virtual) t.virtualStale = true;
     else t.dirStale = true;
   }
-  async function refreshForChange(path, withStore) {
+  async function refreshForChange(paths, withStore) {
+    const set = paths === '*' ? new Set(['*'])
+      : (paths instanceof Set ? paths : new Set([paths].filter(Boolean).map(norm)));
+    const all = () => set.has('*');
+    const has = (p) => all() || set.has(norm(p));
     if (withStore) {
       const d = await call('storeSnapshot');
       applyData(d);
@@ -294,7 +301,7 @@
       const t = cur(i);
       if (!t) continue;
       // 数据中心变化会影响所有聚合；目录变化只影响该目录与聚合结果。
-      const relevant = path === '*' || norm(t.path) === norm(path) || !!t.virtual;
+      const relevant = all() || has(t.path) || !!t.virtual;
       if (!relevant) continue;
       if (t.virtual) {
         await hydrateViewEntries(t.virtual, t);
@@ -309,8 +316,10 @@
     // 隐藏 tab 不查询、不重绘；仅标记过期，切回时由 switchTab 补刷。
     state.panes.forEach((pane, i) => pane.tabs.forEach((t) => {
       if (t === cur(i)) return;
-      if (path === '*' || !!t.virtual || norm(t.path) === norm(path)) markStale(t);
+      if (all() || !!t.virtual || has(t.path)) markStale(t);
     }));
+    // 刷新后重新对齐后端监视列表：新增目录纳入、失效目录摘除
+    syncWatch();
   }
 
   // 把当前可见栏的目录同步给后端轮询监视器；单栏时不监视隐藏的右栏
@@ -574,6 +583,12 @@
     if (!path) return false;
     return isBuiltinName(fileName(path));
   }
+  // 已在「快捷入口」出现的系统位置不再在「收藏集」分区重复列出；
+  // 数据本身保留（收藏选择器等其他入口仍可用），仅做展示去重。
+  function visibleFavorites() {
+    const placePaths = new Set((state.places || []).map(p => normPlacePath(p.path)));
+    return (state.data.favorites || []).filter(f => !placePaths.has(normPlacePath(f.path)));
+  }
 
   function renderPlaces(places) {
     const host = $('#placesTree'); if (!host) return;
@@ -821,7 +836,7 @@
 
   function updateSectionCounts() {
     const counts = {
-      favsets: (state.data.favorites || []).length + Object.keys(state.data.favSets || {}).length,
+      favsets: visibleFavorites().length + Object.keys(state.data.favSets || {}).length,
       smarts: (state.data.smarts || []).length,
       recent: (state.data.recentFiles || []).length,
       links: (state.data.links || []).length,
@@ -923,8 +938,7 @@
     [0, 1].forEach((i) => {
       const bar = $('[data-role="tabbar"]', $(`.pane[data-side="${i}"]`));
       if (!bar) return;
-      const perRow = Number(bar.dataset.perRow) || 4;
-      const tabBasis = `calc((100% - 30px - ${(perRow - 1) * 3}px) / ${perRow})`;
+      const { tabBasis } = tabBarMetrics(bar.clientWidth, $$('.tab', bar).length);
       $$('.tab', bar).forEach((el) => { el.style.flexBasis = tabBasis; });
     });
     LAYOUT_FLEX_ITEMS.forEach((sel) => {
@@ -1158,7 +1172,7 @@
     host.innerHTML = '';
     const q = sidebarQuery();
     const visiblePaths = []; // 已展开可见的收藏集子项，按需补查类型（缓存命中不再 stat）
-    (state.data.favorites || []).filter((f) => treeMatch(q, f.name, f.path)).forEach((f) => {
+    visibleFavorites().filter((f) => treeMatch(q, f.name, f.path)).forEach((f) => {
       const meta = getMeta('fav', f.path);
       // 系统内置入口（桌面/下载/文档/…）只读：不显示编辑按钮，右键只给「打开」。
       const builtin = isBuiltinFavorite(f);
@@ -1616,12 +1630,22 @@
   }
 
   /* ---------- 目录导航 ---------- */
+  // 并发刷新可能乱序返回（外部变更 + 主动刷新 + 轮询同时触发）：
+  // 每栏递增序号，过期结果直接丢弃，避免旧内容覆盖刚刷出的新列表。
+  const _paneRefreshSeq = [0, 0];
   async function refreshPane(idx, silent) {
+    const seq = ++_paneRefreshSeq[idx];
     // 该标签处于聚合视图时只刷新数据，不覆盖聚合列表（nocache 场景）
     const vTab = cur(idx);
     if (vTab && vTab.virtual) {
       const d = await call('storeSnapshot'); applyData(d);
       return;
+    }
+    // 作废旧筛选作业：否则上一次 listDir 发起的递归查询结果晚到会覆盖新列表
+    if (state.filterJobs) {
+      Object.keys(state.filterJobs).forEach((j) => {
+        if (state.filterJobs[j] === idx) delete state.filterJobs[j];
+      });
     }
     const p = cur(idx);
     const paneEl = $(`.pane[data-side="${idx}"]`);
@@ -1630,6 +1654,7 @@
     // 不显示「读取中…」占位：本地目录读取很快，闪一下空态比直接保留旧内容更打扰。
 
     const data = await call('listDir', p.path);
+    if (seq !== _paneRefreshSeq[idx]) return;
     if (!data || !data.ok) {
       list.innerHTML = `<div class="empty-state"><div class="big">${ico('warn')}</div><div>${esc((data && data.error) || '无法读取目录')}</div></div>`;
       $('[data-role="status"]', paneEl).innerHTML = '';
@@ -1762,7 +1787,9 @@
     row.dataset.path = e.path;
     row.dataset.idx = idx;
     row.dataset.isdir = e.isDir ? '1' : '';
-    row.draggable = true;               // 关键：不设置 draggable，dragstart 永不触发
+    // 真实文件走指针手势 + 后端原生 CF_HDROP（避免 WebView2 的 file:// URI 被拦截）；
+    // 仅虚拟链接保留 HTML5 DnD，用于拖到左侧链接分组改组。
+    row.draggable = /^filemap:\/\/link\//.test(e.path);
     row.innerHTML =
       `<span class="r-name">${fileIcon(e)}<span class="label">${esc(e.name)}</span>${fileTagDots(e)}</span>` +
       `<span class="r-size">${esc(e.sizeText)}</span>` +
@@ -2332,7 +2359,7 @@
       row.dataset.path = e.path; row.dataset.idx = idx;
       // 聚合条目同样可拖动；isdir 仅标记真实目录（虚拟链接 filemap:// 不是放置目标）
       row.dataset.isdir = (e.isDir && !/^filemap:\/\//.test(e.path)) ? '1' : '';
-      row.draggable = true;
+      row.draggable = /^filemap:\/\/link\//.test(e.path);
       const icon = fileIcon(e);
       row.innerHTML = `<span class="r-name">${icon}<span class="label">${esc(e.name)}</span>${fileTagDots(e)}</span>` +
         `<span class="r-size">${esc(e.sizeText || '')}</span>` +
@@ -2483,21 +2510,26 @@
     }[kind] || 'sparkle';
     return ico(icon);
   }
+  // 标签行统一度量：目标宽 132px、留白 20px、间距 2px、最多 4 行
+  // （比原先 120px / 3 行略宽，标签多时也不会压得太窄）。
+  const TAB_TARGET = 132, TAB_PAD = 20, TAB_GAP = 2, TAB_MAX_ROWS = 4;
+  function tabBarMetrics(barWidth, slots) {
+    const avail = Math.max(120, (barWidth || 480) - TAB_PAD);
+    let perRow = Math.max(1, Math.floor((avail + TAB_GAP) / (TAB_TARGET + TAB_GAP)));
+    if (Math.ceil(slots / perRow) > TAB_MAX_ROWS) perRow = Math.ceil(slots / TAB_MAX_ROWS);
+    return { perRow, tabBasis: `calc((100% - ${TAB_PAD}px - ${(perRow - 1) * TAB_GAP}px) / ${perRow})` };
+  }
   function renderTabBar(idx) {
     const bar = $('[data-role="tabbar"]', $(`.pane[data-side="${idx}"]`));
     if (!bar) return;
     bar.innerHTML = '';
     const pane = state.panes[idx];
-    // 多行标签条：按可用宽度排，最多三行；超出时压宽而不是继续加行。
+    // 多行标签条：按可用宽度排，最多四行；超出时压宽而不是继续加行。
     // 方案 A 的视觉（彩色图标块 / 融合激活态）由 CSS 负责，这里只恢复布局计算。
     const slots = Math.max(1, pane.tabs.length);
-    const avail = Math.max(120, (bar.clientWidth || 480) - 30);
-    let perRow = Math.max(1, Math.floor((avail + 6) / 123)); // 目标标签宽 120px
-    if (Math.ceil(slots / perRow) > 3) perRow = Math.ceil(slots / 3);
+    const { perRow, tabBasis } = tabBarMetrics(bar.clientWidth || 480, slots);
     bar.style.setProperty('--tab-per-row', String(perRow));
     bar.dataset.perRow = String(perRow);
-    // 直接把每行宽度写成具体 calc，避免 CSS 变量参与除法在 WebView2 下被判定为无效值。
-    const tabBasis = `calc((100% - 30px - ${(perRow - 1) * 3}px) / ${perRow})`;
     pane.tabs.forEach((t, i) => {
       const el = document.createElement('div');
       el.className = 'tab' + (i === pane.activeTab ? ' active' : '');
@@ -2604,13 +2636,10 @@
     const tabs = $$('.tab', bar);
     if (!tabs.length) return;
     const slots = tabs.length;
-    const avail = Math.max(120, (targetWidth || bar.clientWidth || 480) - 30);
-    let perRow = Math.max(1, Math.floor((avail + 6) / 123));
-    if (Math.ceil(slots / perRow) > 3) perRow = Math.ceil(slots / 3);
+    const { perRow, tabBasis } = tabBarMetrics(targetWidth || bar.clientWidth || 480, slots);
     if (bar.dataset.perRow !== String(perRow)) {
       bar.dataset.perRow = String(perRow);
       bar.style.setProperty('--tab-per-row', String(perRow));
-      const tabBasis = `calc((100% - 30px - ${(perRow - 1) * 3}px) / ${perRow})`;
       tabs.forEach((el, i) => {
         el.style.flexBasis = tabBasis;
         if (i % perRow === 0) el.setAttribute('data-row-first', '1');
@@ -3165,13 +3194,18 @@
     if (message) toast(message, ok ? '' : 'warn');
     if (ok) setStatus(message || '完成');
     state.busy = false;
+    // 文件操作完成后重新对齐监视列表，避免新目录脱离轮询或失效目录残留
+    syncWatch();
   }
 
   /* ---------- 对话框 ---------- */
   let _dlgEsc = null;
+  function clearModalEsc() {
+    if (_dlgEsc) { document.removeEventListener('keydown', _dlgEsc, true); _dlgEsc = null; }
+  }
   function openDialog(opts) {
     const host = $('#modalHost');
-    if (_dlgEsc) { document.removeEventListener('keydown', _dlgEsc, true); _dlgEsc = null; }
+    clearModalEsc();
     host.innerHTML = '';
     const scrim = document.createElement('div'); scrim.className = 'scrim';
     const dlg = document.createElement('div'); dlg.className = 'dialog' + (opts.large ? ' dialog-large' : '');
@@ -3200,7 +3234,7 @@
     if (input && !opts.readonly) { input.focus(); input.select(); }
     const close = () => {
       host.classList.remove('show'); host.innerHTML = '';
-      if (_dlgEsc) { document.removeEventListener('keydown', _dlgEsc, true); _dlgEsc = null; }
+      clearModalEsc();
     };
     // 纯确认框没有输入框，Esc 关闭兜底在文档层；同时阻止全局快捷键穿透
     _dlgEsc = (e) => {
@@ -3302,7 +3336,10 @@
     anchorEl.classList.add('picker-on');
     build(sub);
     const ar = anchorEl.getBoundingClientRect();
-    sub.style.display = 'block'; sub.style.left = '0px'; sub.style.top = '0px';
+    // picker 菜单是 flex 纵向容器（头/列表/脚），不能强行 display:block，
+    // 否则 .picker-list 不会收缩而被 max-height 裁掉、没有滚动条。
+    sub.style.display = sub.classList.contains('picker-menu') ? 'flex' : 'block';
+    sub.style.left = '0px'; sub.style.top = '0px';
     const z = uiZoom();
     // getBoundingClientRect 返回视口坐标（受 zoom 影响），offsetWidth 是布局 px；
     // 边界换算：浮层渲染宽 = offsetWidth * z，视口宽用 vpW()。写入 left/top 除以 z。
@@ -3350,7 +3387,8 @@
     el.dataset.filter = opt.filter || opt.label;
     el.title = opt.title || opt.label;
     el.innerHTML = (opt.dot ? `<span class="tag-dot" style="background:${esc(opt.dot)}"></span>`
-      : (opt.icon ? ico(opt.icon, 'sm') : '')) +
+      : (opt.iconSrc ? `<img class="picker-icon" src="${esc(opt.iconSrc)}" alt="">`
+        : (opt.icon ? ico(opt.icon, 'sm') : ''))) +
       `<span class="mi-label">${esc(opt.label)}</span>` +
       (opt.on ? '<span class="mk">✓</span>' : '');
     el.addEventListener('click', (e) => { e.stopPropagation(); if (opt.onClick) opt.onClick(el); });
@@ -3568,7 +3606,7 @@
         }
         apps.forEach((app) => {
           pickerRow(list, {
-            icon: 'grid', label: app.name || fileName(app.exe), title: app.exe || '',
+            icon: 'grid', iconSrc: app.icon || '', label: app.name || fileName(app.exe), title: app.exe || '',
             filter: app.name || app.exe,
             onClick: async () => {
               const res = await call('openWithApp', path, app.id || app.exe);
@@ -4261,16 +4299,71 @@
     window.addEventListener('resize', () => { saveWindow(); renderAllTabBars(); });
   }
 
-  // WebView2 内部拖拽用的自定义 MIME（跨栏拖放识别），uri-list 供拖出到资源管理器/其他程序
+  // WebView2 内部拖拽用的自定义 MIME（仅虚拟链接改组仍走 HTML5 DnD）
   const MIME_INTERNAL = 'application/x-filemap-paths';
   const MIME_LINK = 'application/x-filemap-link';
-  const toUri = (p) => {
-    const s = String(p || '').replace(/\\/g, '/');
-    return 'file:///' + s.split('/').map((seg, i) =>
-      (i === 0 && /^[A-Za-z]:$/.test(seg)) ? seg : encodeURIComponent(seg)).join('/');
-  };
+
+  /* ---------- 真实文件指针拖拽 → 后端原生 CF_HDROP ----------
+     页面由本地 HTTP 提供，JS 写 text/uri-list 的 file:/// 路径会被 Chromium 系目标
+     （新版 Outlook / Teams）按安全策略替换成 about:blank#blocked。改为：
+     真实文件禁用 HTML5 draggable，用指针手势识别拖拽并调用 api.beginNativeDrag，
+     由 Win32 DoDragDrop 提供纯 CF_HDROP；拖回本窗口时 WebView2 仍会派发
+     HTML5 drop(files)，此时用 state.dragPaths 还原真实路径完成内部移动/复制。 */
+  let nativeDrag = null;
+  function clearNativeDrag() {
+    if (nativeDrag && nativeDrag.ghost) nativeDrag.ghost.remove();
+    nativeDrag = null;
+    state.dragPaths = null;
+    state.dragLinkIds = null;
+    $$('.row.drop-target, .row.dragging').forEach(r => r.classList.remove('drop-target', 'dragging'));
+  }
+  function startNativeDragGesture(e, row, idx) {
+    if (e.button !== 0 || nativeDrag) return;
+    const p = row.dataset.path;
+    if (!p || /^filemap:\/\/link\//.test(p) || !virtualEntryEditable(idx, p)) return;
+    const sel = selectedPaths(idx);
+    const paths = (sel.length ? sel : [p]).filter(x => x && virtualEntryEditable(idx, x));
+    if (!paths.length) return;
+    nativeDrag = { startX: e.clientX, startY: e.clientY, paths, fromPane: idx, fired: false, ghost: null };
+  }
+  function onNativeDragMove(e) {
+    if (!nativeDrag || nativeDrag.fired) return;
+    if (Math.abs(e.clientX - nativeDrag.startX) < 5 && Math.abs(e.clientY - nativeDrag.startY) < 5) return;
+    nativeDrag.fired = true;
+    state.dragPaths = nativeDrag.paths;
+    state.dragFromPane = nativeDrag.fromPane;
+    const ghost = document.createElement('div');
+    ghost.className = 'native-drag-ghost';
+    ghost.textContent = nativeDrag.paths.length > 1
+      ? nativeDrag.paths.length + ' 个项目' : fileName(nativeDrag.paths[0]);
+    document.body.appendChild(ghost);
+    nativeDrag.ghost = ghost;
+    ghost.style.left = (e.clientX + 12) + 'px';
+    ghost.style.top = (e.clientY + 10) + 'px';
+    // 原生 OLE 接管鼠标后这条浮动标签就不需要了
+    const g = ghost;
+    setTimeout(() => { if (nativeDrag && nativeDrag.ghost === g) g.remove(); }, 160);
+    if (api && typeof api.beginNativeDrag === 'function') {
+      api.beginNativeDrag(JSON.stringify(nativeDrag.paths)).then((r) => {
+        if (r && r.ok === false) toast('原生文件拖放不可用，可用右键「复制文件本体」', 'warn');
+      }).catch(() => {});
+    }
+  }
+  document.addEventListener('mousemove', onNativeDragMove);
+  document.addEventListener('mouseup', () => { if (nativeDrag && !nativeDrag.fired) nativeDrag = null; });
+  // 原生拖放回本窗口时，阻止 WebView2 把落放文件当导航打开
+  document.addEventListener('dragover', (e) => {
+    if (state.dragPaths) e.preventDefault();
+  });
+  document.addEventListener('drop', (e) => {
+    if (state.dragPaths) e.preventDefault();
+  });
 
   function bindDragDrop(list, idx) {
+    list.addEventListener('mousedown', (e) => {
+      const row = e.target.closest('.row');
+      if (row) startNativeDragGesture(e, row, idx);
+    });
     // 用模块级变量而非闭包：跨栏拖拽时，源栏 dragstart 与目标栏 drop 是两个不同的 list 实例
     list.addEventListener('dragstart', (e) => {
       const row = e.target.closest('.row'); if (!row) return;
@@ -4294,21 +4387,8 @@
         row.classList.add('dragging');
         return;
       }
-      // 过滤幽灵条目与虚拟链接（filemap://），它们不是真实文件，拖出去会生成无效路径
-      paths = paths.filter((p) => p && virtualEntryEditable(idx, p));
-      if (!paths.length) { e.preventDefault(); return; }
-      state.dragPaths = paths;
-      state.dragFromPane = idx;
-      const dt = e.dataTransfer;
-      dt.effectAllowed = 'copyMove';
-      try {
-        dt.setData(MIME_INTERNAL, JSON.stringify(paths));       // 内部识别
-        // 拖出到外部：只给 file:// URI 列表，让 Chromium/WebView2 生成 CF_HDROP（真实文件）。
-        // 绝不能写 text/plain 裸路径——Outlook/VSCode/Word 会优先取它并粘贴成「地址文本」，
-        // 这是「拖出去变成复制地址」的根因。要复制真实文件请用右键「复制文件本体」。
-        dt.setData('text/uri-list', paths.map(toUri).join('\r\n') + '\r\n');
-      } catch (_) {}
-      row.classList.add('dragging');
+      // 真实文件已改走原生 CF_HDROP，绝不向 text/uri-list 写 file:/// 路径
+      e.preventDefault();
     });
 
     list.addEventListener('dragover', (e) => {
@@ -4342,8 +4422,7 @@
       if (!paths) {
         try { paths = JSON.parse(e.dataTransfer.getData(MIME_INTERNAL)); } catch (_) {}
       }
-      $$('.row.drop-target, .row.dragging', list).forEach(r => r.classList.remove('drop-target', 'dragging'));
-      state.dragPaths = null;
+      clearNativeDrag();
       if (!paths || !paths.length) return;
       const row = e.target.closest('.row');
       const isDirRow = !!(row && row.dataset.isdir === '1');
@@ -4386,11 +4465,7 @@
       });
     });
 
-    list.addEventListener('dragend', () => {
-      state.dragPaths = null;
-      state.dragLinkIds = null;
-      $$('.row.drop-target, .row.dragging').forEach(r => r.classList.remove('drop-target', 'dragging'));
-    });
+    list.addEventListener('dragend', () => clearNativeDrag());
   }
 
   function bindSplitter() {
@@ -4518,6 +4593,20 @@
       } else if (e.key === 'Escape') {
         input.value = ''; input.blur();
       }
+    });
+
+    // 从后台切回前台：强制对齐当前可见栏，兜底覆盖轮询被系统节流或单次推送丢失的情形
+    let _lastFocusSync = 0;
+    const resyncOnFocus = () => {
+      const now = Date.now();
+      if (now - _lastFocusSync < 1000) return;
+      _lastFocusSync = now;
+      scheduleChange('*', false);
+      syncWatch();
+    };
+    window.addEventListener('focus', resyncOnFocus);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') resyncOnFocus();
     });
   }
 
@@ -4848,6 +4937,7 @@
   /* ---------- 搜索窗口 ---------- */
   function openSearchWindow() {
     const host = $('#modalHost');
+    clearModalEsc();
     host.innerHTML = '';
     const scrim = document.createElement('div'); scrim.className = 'scrim';
     const dlg = document.createElement('div');
@@ -4965,22 +5055,49 @@
     $('.close', dlg).addEventListener('click', () => { try { api.jobResult.disconnect(resultHandler); } catch (_) {} });
   }
 
+  /* ---------- 目录速览：目录信息 + 直接子项列表（文件/文件夹各自大小与修改时间） ---------- */
+  function dirPreviewHtml(r) {
+    const entries = Array.isArray(r.entries) ? r.entries : [];
+    const rows = entries.map((e) =>
+      `<div class="dv-row" title="${esc(e.path || e.name)}">` +
+        `<span class="dv-ico${e.isDir ? ' dir' : ''}">${e.isDir ? ico('folder') : esc(String(e.ext || 'FILE').slice(0, 4).toUpperCase())}</span>` +
+        `<span class="dv-name">${esc(e.name)}</span>` +
+        `<span class="dv-size">${esc(e.isDir ? '文件夹' : (e.sizeText || humanSize(Number(e.size) || 0)))}</span>` +
+        `<span class="dv-time">${esc(e.mtimeText || '')}</span>` +
+      `</div>`).join('');
+    return `<div class="dir-view">` +
+      `<div class="dv-meta"><span>子文件夹 <b>${Number(r.dirCount) || 0}</b></span>` +
+        `<span>文件 <b>${Number(r.fileCount) || 0}</b></span>` +
+        (r.mtimeText ? `<span>修改日期 <b>${esc(r.mtimeText)}</b></span>` : '') +
+        `<span class="dv-path" title="${esc(r.path || '')}">${esc(r.path || '')}</span></div>` +
+      `<div class="dv-list">${rows || '<div class="dv-empty">此文件夹为空</div>'}</div>` +
+      (r.truncated ? `<div class="dv-more">仅显示前 ${entries.length} 项，共 ${Number(r.total) || entries.length} 项</div>` : '') +
+      `</div>`;
+  }
+
   /* ---------- 快速查看 F3 ---------- */
   async function quickPreview(path) {
     const paths = path ? [path] : selectedPaths();
     if (!paths.length) { toast('请先选择文件', 'warn'); return; }
     const r = await call('previewPath', paths[0], 500);
     if (!r || !r.ok) { toast((r && r.error) || '无法预览', 'error'); return; }
-    const host = $('#modalHost'); host.innerHTML = '';
+    const host = $('#modalHost'); clearModalEsc(); host.innerHTML = '';
     const scrim = document.createElement('div'); scrim.className = 'scrim';
     const dlg = document.createElement('div'); dlg.className = 'dialog dialog-large viewer-dialog';
-    dlg.innerHTML = `<h3>${esc(fileName(paths[0]))}</h3>` +
-      (r.kind === 'image' ? `<img class="viewer-img" src="file:///${esc(r.path.replace(/\\/g, '/'))}">` :
-        `<pre class="viewer-text">${esc(r.text || '')}${r.truncated ? '\n\n… 仅显示前 500 行（内容已截断）' : ''}</pre>`) +
+    const body = r.kind === 'dir' ? dirPreviewHtml(r)
+      : r.kind === 'image' ? `<img class="viewer-img" src="file:///${esc(r.path.replace(/\\/g, '/'))}">`
+      : `<pre class="viewer-text">${esc(r.text || '')}${r.truncated ? '\n\n… 仅显示前 500 行（内容已截断）' : ''}</pre>`;
+    dlg.innerHTML = `<h3>${esc(r.name || fileName(paths[0]))}</h3>` + body +
       `<div class="dialog-actions"><button class="dbtn ghost close">关闭</button>` +
       `<button class="dbtn edit">用外部编辑器打开</button></div>`;
     host.appendChild(scrim); host.appendChild(dlg); host.classList.add('show');
-    const close = () => { host.classList.remove('show'); host.innerHTML = ''; };
+    const close = () => { host.classList.remove('show'); host.innerHTML = ''; clearModalEsc(); };
+    // 速览弹窗无输入焦点，onKey 会因 modalHost.show 提前返回；用捕获层 Esc 兜底关闭
+    _dlgEsc = (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault(); e.stopPropagation(); close();
+    };
+    document.addEventListener('keydown', _dlgEsc, true);
     $('.close', dlg).addEventListener('click', close);
     scrim.addEventListener('click', close);
     $('.edit', dlg).addEventListener('click', () => call('openPath', paths[0]));
@@ -5004,16 +5121,20 @@
     const iconHtml = isDir
       ? `<span class="ql-ico dir">${ico('folder')}</span>`
       : `<span class="ql-ico">${esc(typeLabel(name))}</span>`;
-    // 内容区：有文本预览就显示，否则给出类型提示；保持当前选择，不改动列表
+    // 内容区：目录展示目录详情与子项，图片直接显示，其余展示文本预览；保持当前选择
     const r = await previewForQuickLook(path);
-    const bodyHtml = r && r.kind === 'image'
+    const bodyHtml = r && r.kind === 'dir' ? dirPreviewHtml(r)
+      : r && r.kind === 'image'
       ? `<img class="ql-image" src="file:///${esc(String(r.path || path).replace(/\\/g, '/'))}" alt="">`
       : `<pre class="ql-text">${esc((r && r.text) || '（此文件没有可预览的文本内容）')}${r && r.truncated ? '\n\n… 仅显示前 500 行（内容已截断）' : ''}</pre>`;
     card.innerHTML =
       `<button class="ql-close" data-ql="close" title="关闭 (Esc)" aria-label="关闭">${ico('close')}</button>` +
       `<div class="ql-head">${iconHtml}<h3>${esc(name)}</h3><p>${esc(path)}</p></div>` +
       `<div class="ql-meta"><span>种类 <b>${isDir ? '文件夹' : esc(typeLabel(name))}</b></span>` +
-      `<span>大小 <b>${esc(sizeText)}</b></span>${timeText ? `<span>修改 <b>${esc(timeText)}</b></span>` : ''}</div>` +
+      (r && r.kind === 'dir'
+        ? `<span>内容 <b>${Number(r.dirCount) || 0} 个文件夹 · ${Number(r.fileCount) || 0} 个文件</b></span>`
+        : `<span>大小 <b>${esc(sizeText)}</b></span>`) +
+      `${timeText ? `<span>修改 <b>${esc(timeText)}</b></span>` : ''}</div>` +
       `<div class="ql-body">${bodyHtml}</div>` +
       `<div class="ql-actions"><button class="dbtn" data-ql="open">用外部程序打开</button>` +
       `<button class="dbtn ghost" data-ql="close">关闭</button></div>`;

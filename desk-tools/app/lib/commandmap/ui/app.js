@@ -772,16 +772,56 @@
       });
   }
 
-  /* ---------- 渲染：范围 chip ---------- */
+  /* ---------- 渲染：范围 chip（苹果皮肤下用滑动蓝胶囊承载选中态） ---------- */
+  function appleMotionEnabled() {
+    return document.documentElement.getAttribute('data-skin') === 'apple' &&
+           !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+  function positionScopePill(instant) {
+    const host = $('#scopeChips');
+    if (!host) return;
+    const apple = document.documentElement.getAttribute('data-skin') === 'apple';
+    const pill = $('.chip-pill', host);
+    const active = $('.chip.active', host);
+    host.classList.toggle('has-pill', !!(apple && pill));
+    if (!apple || !pill || !active) return;
+    const h = host.getBoundingClientRect(), r = active.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    pill.style.transition = (instant || !appleMotionEnabled()) ? 'none' : '';
+    pill.style.left = (r.left - h.left) + 'px';
+    pill.style.top = (r.top - h.top) + 'px';
+    pill.style.width = r.width + 'px';
+    pill.style.height = r.height + 'px';
+    pill.classList.add('ready');
+    if (instant) {
+      void pill.offsetWidth;                 // 强制回流后再恢复过渡，避免启动/切皮肤时误滑
+      pill.style.transition = '';
+    }
+  }
   function renderScopeChips() {
     const host = $('#scopeChips');
-    host.innerHTML = SEARCH_FIELDS.map(([code, name]) =>
-      '<button class="chip' + (state.searchField === code ? ' active' : '') + '" data-field="' + code + '">' + esc(name) + '</button>'
-    ).join('');
-    host.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => {
-      state.searchField = b.dataset.field;
-      renderScopeChips(); renderCmdList(); renderDetail();
-    }));
+    if (!host) return;
+    const apple = document.documentElement.getAttribute('data-skin') === 'apple';
+    // 只建一次 DOM 并绑定一次：renderAll 频繁重拉数据时保留滑块，避免重建导致闪断
+    if (!host._chipsBound) {
+      host.innerHTML = (apple ? '<span class="chip-pill" aria-hidden="true"></span>' : '') +
+        SEARCH_FIELDS.map(([code, name]) =>
+          '<button type="button" class="chip" data-field="' + code + '">' + esc(name) + '</button>'
+        ).join('');
+      host.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => {
+        if (state.searchField === b.dataset.field) return;
+        state.searchField = b.dataset.field;
+        $$('.chip', host).forEach((x) => x.classList.toggle('active', x === b));
+        positionScopePill();
+        renderCmdList(); renderDetail();
+      }));
+      host._chipsBound = true;
+    }
+    const pill = $('.chip-pill', host);
+    if (apple && !pill) host.insertAdjacentHTML('afterbegin', '<span class="chip-pill" aria-hidden="true"></span>');
+    if (!apple && pill) pill.remove();
+    $$('.chip', host).forEach((x) => x.classList.toggle('active', x.dataset.field === state.searchField));
+    positionScopePill(true);
   }
 
   /* ---------- 渲染：树 ---------- */
@@ -2108,6 +2148,7 @@
     try { localStorage.setItem('desktools-skin-commandmap', apple ? 'apple' : 'standard'); } catch (e) {}
     state.ui.skin = apple ? 'apple' : 'standard';
     if (persist) persistSoon();
+    renderScopeChips();
   }
   function isAppleSkin() {
     return document.documentElement.getAttribute('data-skin') !== 'standard';
@@ -2312,6 +2353,7 @@
     });
 
     bindSplitters();
+    window.addEventListener('resize', () => positionScopePill(true));
     window.addEventListener('beforeunload', () => { persistNow(); });
   }
   function bindSplitters() {
@@ -2327,6 +2369,7 @@
           const w = Math.max(idx === 0 ? 180 : 220, Math.min(560, w0 + ev.clientX - x0));
           left.style.width = w + 'px';
           left.style.flexBasis = w + 'px';
+          if (idx === 0) positionScopePill(true);
         };
         const up = () => {
           sp.classList.remove('dragging');

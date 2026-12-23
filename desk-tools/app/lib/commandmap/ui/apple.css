@@ -172,6 +172,8 @@ html[data-skin="apple"] .menu-top,
 html[data-skin="apple"] .btn,
 html[data-skin="apple"] .chip,
 html[data-skin="apple"] .tag-pill,
+html[data-skin="apple"] .tree-node,
+html[data-skin="apple"] .cmd-card,
 html[data-skin="apple"] .mini-btn,
 html[data-skin="apple"] .picker-done {
   transition: background 150ms var(--spring), color 150ms var(--spring),
@@ -224,15 +226,29 @@ html[data-skin="apple"] .search-box:focus-within {
 }
 html[data-skin="apple"] .search-ic { color: var(--text-2); }
 html[data-skin="apple"] .check-row input { accent-color: var(--accent); }
-/* 范围胶囊：选中态恢复 Apple 蓝实底反色（与降噪前一致） */
+/* 范围胶囊：选中态 Apple 蓝实底反色；JS 就位后由单个蓝色滑块承载，跨项平滑滑动 */
 html[data-skin="apple"] .chip {
-  border-radius: 999px; border-color: transparent; background: transparent; color: var(--text-2);
+  position: relative; border-radius: 999px; border-color: transparent; background: transparent; color: var(--text-2);
 }
 html[data-skin="apple"] .chip:hover { background: var(--panel-3); color: var(--text); }
 html[data-skin="apple"] .chip.active {
   background: var(--accent); border-color: var(--accent); color: var(--accent-text);
   font-weight: 600; box-shadow: none;
 }
+html[data-skin="apple"] .scope-chips { position: relative; }
+html[data-skin="apple"] .scope-chips.has-pill .chip { z-index: 1; }
+html[data-skin="apple"] .scope-chips.has-pill .chip.active {
+  background: transparent; border-color: transparent;
+}
+html[data-skin="apple"] .scope-chips.has-pill .chip.active:hover { color: var(--accent-text); }
+html[data-skin="apple"] .chip-pill {
+  position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 0;
+  border-radius: 999px; background: var(--accent); opacity: 0; pointer-events: none;
+  transition: left 240ms var(--spring-bounce), top 240ms var(--spring-bounce),
+              width 240ms var(--spring-bounce), height 240ms var(--spring-bounce),
+              opacity 120ms linear;
+}
+html[data-skin="apple"] .scope-chips.has-pill .chip-pill.ready { opacity: 1; }
 /* 树直接铺在侧栏上：去边框、去圆角盒子、去内边距 */
 html[data-skin="apple"] .tree-scroll {
   background: transparent; border: 0; border-radius: 0; padding: 2px 0;
@@ -291,8 +307,12 @@ html[data-skin="apple"] .cmd-card.selected .hit {
 html[data-skin="apple"] .cmd-card .c-more { border-radius: var(--radius); }
 html[data-skin="apple"] .cmd-card:hover .c-more,
 html[data-skin="apple"] .cmd-card.selected .c-more { color: var(--accent-text); }
+html[data-skin="apple"] .cmd-card.selected .c-more:hover { background: rgba(255, 255, 255, .22); }
 html[data-skin="apple"] .cmd-card .c-run { border-radius: 999px; background: var(--green-soft); }
 html[data-skin="apple"] .run-ind { color: var(--green); }
+/* 蓝底选中行：运行中标志与更多按钮反白，避免深绿压蓝看不见 */
+html[data-skin="apple"] .cmd-card.selected .c-run { background: rgba(255, 255, 255, .22); }
+html[data-skin="apple"] .cmd-card.selected .run-ind { color: var(--accent-text); }
 html[data-skin="apple"] .hit {
   border-radius: var(--radius); color: var(--accent-hover); background: var(--accent-soft);
 }
@@ -436,6 +456,46 @@ html[data-skin="apple"] ::-webkit-scrollbar-track { background: transparent; }
 html[data-skin="apple"] button:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 1px;
 }
+
+/* ============================================================
+   11. 排布舒展：详情元信息双列展开 + 左栏搜索条件收敛
+   ============================================================ */
+/* 右栏：标题与操作按钮分居两端，元信息双列铺开，留白更均匀 */
+html[data-skin="apple"] .page { padding: 18px 20px; gap: 14px; }
+html[data-skin="apple"] .detail-card { padding: 18px 20px; }
+html[data-skin="apple"] .detail-header { gap: 10px; }
+html[data-skin="apple"] .alias { font-size: 15px; }
+html[data-skin="apple"] .badge { padding: 3px 10px; font-size: 11px; }
+html[data-skin="apple"] .detail-card > .muted { margin-top: 2px; font-size: 12px; }
+html[data-skin="apple"] .code-preview {
+  margin-top: 10px; padding: 13px 16px; font-size: 12px; line-height: 1.6;
+}
+html[data-skin="apple"] .detail-card > .cap { margin: 16px 0 8px; }
+html[data-skin="apple"] .meta-grid {
+  grid-template-columns: 68px minmax(0, 1fr) 68px minmax(0, 1fr);
+  column-gap: 10px 18px; row-gap: 10px; font-size: 12px; padding-top: 2px;
+}
+html[data-skin="apple"] .meta-grid .k { font-size: 11px; }
+html[data-skin="apple"] .meta-grid .v { font-size: 12px; }
+@media (max-width: 1024px) {
+  html[data-skin="apple"] .meta-grid {
+    grid-template-columns: 68px minmax(0, 1fr); column-gap: 12px; row-gap: 8px;
+  }
+}
+/* 左栏：搜索条件收敛为一组胶囊，字阶与间距统一（12 / 11 / 10） */
+html[data-skin="apple"] .sidebar { padding: 12px 10px; gap: 5px; }
+html[data-skin="apple"] .search-box input { font-size: 12px; }
+html[data-skin="apple"] .search-box input::placeholder { font-size: 11px; }
+html[data-skin="apple"] .side-label { font-size: 11px; margin: 6px 2px 4px; }
+html[data-skin="apple"] .scope-chips {
+  gap: 4px; padding: 4px; margin: 0 0 2px;
+  background: var(--search-bg); border-radius: 10px;
+}
+html[data-skin="apple"] .chip { padding: 3px 9px; font-size: 11px; line-height: 1.35; }
+html[data-skin="apple"] .check-row { font-size: 12px; padding: 3px 2px; gap: 7px; }
+html[data-skin="apple"] .check-row input { width: 14px; height: 14px; }
+html[data-skin="apple"] .nav-hint { font-size: 11px; line-height: 1.45; padding: 2px 2px 4px; }
+html[data-skin="apple"] .tree-scroll { margin-top: 2px; }
 
 /* ============================================================
    12. 可访问性：减弱动效（栏位已实色，无需透明降级块）
