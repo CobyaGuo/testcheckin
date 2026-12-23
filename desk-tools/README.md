@@ -19,11 +19,11 @@
 ## 依赖与离线运行
 
 - **一键安装**：Windows 双击/运行 `install_deps.bat`；部署机运行 `bash install_deps.sh`。脚本会升级 pip、安装 `app/requirements.txt`、校验关键依赖，并检测 WebView2 Runtime。
-- Python 3.10+；**唯一依赖清单**为 `app/requirements.txt`：`pywebview>=5.0,<7` + `pythonnet>=3.0,<4`（三款产品的 WebView2 宿主）、`PySide6>=6.6,<7`（公共底座 `common/icons.py` 图标绘制，三模块共用）、`paramiko>=3.4,<4`（SSHMap 的 SSH 连接）。测试与真机冒烟复用同一份清单，无第二套依赖。
+- Python 3.10+；**唯一依赖清单**为 `app/requirements.txt`：`pywebview>=5.0,<7` + `pythonnet>=3.0,<4`（三款产品的 WebView2 宿主）、`paramiko>=3.4,<4`（SSHMap 的 SSH 连接）。已完全去除 Qt 依赖，无 PySide6 安装与运行时加载。测试与真机冒烟复用同一份清单，无第二套依赖。
 - 三款产品均已迁移到 WebView2：**启动前检测 Runtime，缺失则原生提示并退出，绝不回退 MSHTML/IE，也绝不主动安装**；安装见 `aka.ms/webview2`。
 - SSHMap 终端为前端 vendored 的 xterm.js 5.3（`app/lib/sshmap/ui/vendor/`，纯本地、不联网），支持 vim/top/htop 等全屏程序；后端只收发字节，SGR/光标/备用屏由 xterm 原生处理。
 - 安装依赖后在本目录运行 `py -3.14 CommandMap.pyw`（用 `pythonw` 启动可无黑框）；另外两款把入口换成 `FileMap.pyw` / `SSHMap.pyw`。全部功能本机完成，无需联网。
-- 公共底座在 `app/lib/common/`：原子写 JSON、日志轮转、JSON 逐字段容错、QSS 主题、图标绘制、链接打开。
+- 公共底座在 `app/lib/common/`：原子写 JSON、日志轮转、JSON 逐字段容错、QSS 主题常量、文档渲染（`docgen`）、链接打开；均为纯标准库实现，不加载 Qt。
 - 三款产品的界面资源在各自 `app/lib/<product>/ui/`（本地 HTML/CSS/JS，经 pywebview 的 `js_api` 与 Python 桥接），无内嵌网页服务器。
 - SSHMap 桥接层：`api.py`（宿主注入 + 前端方法）+ `api_store.py`（配置 CRUD）+ `api_sessions.py`（会话/高危/回执/批量）+ `api_nav.py`（导航/筛选/统计）+ `terminal.py`（SSH 会话）+ `risk.py`（高危/回执解析）+ `signals.py`（信号兼容层）。
 

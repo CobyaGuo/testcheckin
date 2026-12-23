@@ -36,7 +36,7 @@ if %errorlevel% neq 0 (
 )
 
 echo [3/4] 校验依赖 ...
-%PY% -c "import webview, paramiko, PySide6, clr; print('  pywebview', webview.__version__); print('  paramiko', paramiko.__version__); print('  PySide6  OK'); print('  pythonnet OK')"
+%PY% -c "import webview, paramiko, clr; print('  pywebview', webview.__version__); print('  paramiko', paramiko.__version__); print('  pythonnet OK')"
 if %errorlevel% neq 0 (
     echo [错误] 依赖校验失败
     exit /b 1

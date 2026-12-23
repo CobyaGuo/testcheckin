@@ -342,6 +342,9 @@ class Api:
         self._front_emit = None
         # 原生对话框注入点：由宿主设置 callable(kind, **kw) -> 结果。
         self._dialog = None
+        # WinForms UI 线程调度器：原生 CF_HDROP 拖出必须在前台窗口所属 STA
+        # 线程调用 DoDragDrop 才能捕获鼠标；由 main.py 在 before_show 注入。
+        self._ui_invoker = None
         # 目录自动刷新：纯 Python 轮询当前可见目录的直接子项签名，
         # 变化后防抖推 directoryChanged（替代 QFileSystemWatcher + QTimer）。
         self._watch_lock = threading.Lock()
@@ -360,6 +363,10 @@ class Api:
     def set_dialog(self, fn):
         """宿主注入：fn(kind, **kw)，kind 目前支持 folder。"""
         self._dialog = fn
+
+    def set_ui_invoker(self, fn):
+        """宿主注入：fn(callable) 在 WinForms STA UI 线程执行给定函数。"""
+        self._ui_invoker = fn
 
     def _emit_to_front(self, name, args):
         if self._front_emit:
@@ -933,17 +940,21 @@ class Api:
         """
         try:
             arr = json.loads(paths_json) if isinstance(paths_json, str) else paths_json
-            ok = nativedrag.begin_native_drag(arr or [], on_done=self._on_native_drag_done)
+            ok = nativedrag.begin_native_drag(
+                arr or [], on_done=self._on_native_drag_done, ui_invoke=self._ui_invoker)
             return _j({"ok": bool(ok)})
         except Exception as exc:
             return _j({"ok": False, "error": str(exc)})
 
     def _on_native_drag_done(self, effect):
-        try:
-            if self._front_emit:
-                self._front_emit("nativeDragEnd", [effect])
-        except Exception:
-            pass
+        # DoDragDrop 运行在 WinForms STA UI 线程，结束时绝不能在该线程同步
+        # evaluate_js（会阻塞 UI 消息泵，WebView2 的脚本回调无法回来而死锁）。
+        if not self._front_emit:
+            return
+        threading.Thread(
+            target=lambda: self._front_emit("nativeDragEnd", [effect]),
+            daemon=True,
+        ).start()
 
     @Slot(str, result=str)
     def browseFolder(self, start_path):
@@ -1230,9 +1241,21 @@ class Api:
         """返回带 name/isDir 等展示字段的条目（层级标签按前缀聚合）。
         与真实目录列表一致带出大小/修改时间，聚合视图的这两列不再空白。"""
         hits = _call(store.tagged_paths, self.cfg, name) or []
+        link_map = {str(l.get("id", "")).lower(): l
+                    for l in (self.cfg.get("links") or [])}
         entries = []
         for h in hits:
             p = h.get("path", "")
+            # 虚拟链接文件：从 links 表取名称/时间，不当作磁盘路径 stat
+            if p.lower().startswith("filemap://link/"):
+                l = link_map.get(p.rsplit("/", 1)[-1].lower(), {})
+                entries.append({
+                    "path": p, "name": l.get("name") or l.get("url") or p,
+                    "isDir": False, "isLink": True, "link": l,
+                    "exists": bool(h.get("exists", True)),
+                    "size": 0, "sizeText": "", "mtimeText": l.get("created") or "",
+                })
+                continue
             is_dir = os.path.isdir(p)
             size_text, mtime_text = "", ""
             try:

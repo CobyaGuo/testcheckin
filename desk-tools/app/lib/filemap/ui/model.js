@@ -9,6 +9,18 @@
 
   const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
   function fileName(p) { return p.replace(/\\/g, '/').split('/').filter(Boolean).pop() || p; }
+  // 虚拟链接路径 filemap://link/<id> 对应的 link 对象；普通路径返回 null
+  function linkFromPath(p, links) {
+    const m = /^filemap:\/\/link\/([^/]+)$/i.exec(String(p || ''));
+    if (!m) return null;
+    const id = m[1].toLowerCase();
+    return (links || []).find(l => String(l.id || '').toLowerCase() === id) || null;
+  }
+  // 收藏/标签/收藏集里展示的名称：虚拟链接用链接名，普通路径用文件名
+  function displayName(p, links) {
+    const l = linkFromPath(p, links);
+    return l ? (l.name || l.url || p) : fileName(p);
+  }
   function parentOf(p) {
     const parts = p.replace(/\\/g, '/').split('/');
     parts.pop();
@@ -130,7 +142,7 @@
   }
 
   window.FMModel = {
-    norm, fileName, parentOf, pathRoot, pathParts, joinPath, dirKey,
+    norm, fileName, linkFromPath, displayName, parentOf, pathRoot, pathParts, joinPath, dirKey,
     TYPE_LABEL, typeLabel, treeFileIconName, humanSize,
     hexRgba, placeGlyph, menuLabelHtml, emptyHint, treeMatch, parseBoolMap,
     entryPath, entryVirtual, snapVirtual, mkEntry, entryKey, sameEntry,

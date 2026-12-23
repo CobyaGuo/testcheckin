@@ -382,27 +382,66 @@
 }
 #panes[data-layout="single"] + .info-pane { display: block; }
 @media (max-width: 1060px) { .info-pane { flex-basis: 268px; width: 268px; } }
+.ip-head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+/* 信息栏头部折角文档图标：无外框，与列表图标共用语义分色，明暗主题由变量驱动 */
 .ip-hero {
-  height: 132px; border-radius: var(--radius-lg); display: grid; place-items: center;
-  background: var(--panel); border: 1px solid var(--line); margin-bottom: 12px;
+  width: 54px; height: 54px; flex: none; display: block;
+  --ip-paper: #ffffff; --ip-fold: #ececf2; --ip-rule: #e5e5ea;
 }
-.ip-hero-ic {
-  width: 62px; height: 62px; border-radius: var(--radius-lg); display: grid; place-items: center;
-  background: var(--panel-2); border: 1px solid var(--line); color: var(--accent);
-  font-size: 16px; font-weight: 800;
+html[data-theme="dark"] .ip-hero {
+  --ip-paper: #2b3038; --ip-fold: #383e48; --ip-rule: #434a56;
 }
-.ip-hero-ic svg { width: 26px; height: 26px; }
-.ip-name { text-align: center; font-weight: 650; font-size: 13px; word-break: break-all; color: var(--text); }
-.ip-path { text-align: center; color: var(--text-3); font-size: 10.5px; word-break: break-all; margin: 3px 0 13px; }
+.ip-doc-ic { width: 54px; height: 54px; display: block; --ip-kind: #6b6b70; }
+.ip-doc-ic.k-green  { --ip-kind: #2e8b47; }
+.ip-doc-ic.k-orange { --ip-kind: #a85d00; }
+.ip-doc-ic.k-blue   { --ip-kind: #0062cc; }
+.ip-doc-ic.k-red    { --ip-kind: #b32d24; }
+.ip-doc-ic.k-purple { --ip-kind: #7d28a8; }
+.ip-doc-ic.k-gray   { --ip-kind: #6b6b70; }
+.ip-ic-paper { fill: var(--ip-paper); stroke: var(--ip-rule); stroke-width: 1; }
+.ip-ic-fold { fill: var(--ip-fold); }
+.ip-ic-foldline { fill: none; stroke: var(--ip-rule); stroke-width: 1; stroke-linejoin: round; }
+.ip-ic-rule { stroke: var(--ip-rule); stroke-width: 1.6; stroke-linecap: round; }
+.ip-ic-rule-accent { stroke: var(--ip-kind); stroke-width: 1.8; stroke-linecap: round; opacity: .85; }
+.ip-ic-pill { fill: var(--ip-kind); stroke: var(--ip-paper); stroke-width: 1.4; }
+.ip-ic-pill-txt { fill: #fff; font: 800 7.6px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: -.02em; }
+.ip-ic-halo { fill: var(--ip-kind); opacity: .13; }
+.ip-ic-ring { fill: var(--ip-paper); stroke: var(--ip-kind); stroke-width: 2; }
+.ip-ic-link { fill: none; stroke: var(--ip-kind); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.ip-head-txt { flex: 1; min-width: 0; }
+.ip-name { text-align: left; font-weight: 650; font-size: 13.5px; word-break: break-all; color: var(--text); }
+.ip-path { text-align: left; color: var(--text-3); font-size: 10.5px; word-break: break-all; margin: 3px 0 0; }
+.ip-fav-badge {
+  display: inline-flex; align-items: center; gap: 4px; margin-top: 5px;
+  color: var(--accent); font-size: 10.5px; font-weight: 600;
+}
+.ip-fav-badge svg { width: 12px; height: 12px; }
 .ip-card {
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg);
   padding: 12px 14px; margin-bottom: 10px;
 }
 .ip-card h5 { margin: 0 0 8px; font-size: 11.5px; font-weight: 650; color: var(--text-3); }
-.ip-kv { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; font-size: 12px; }
+.ip-sec-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 9px; }
+.ip-sec-hd h5 { margin: 0; }
+.ip-add {
+  border: 0; background: transparent; color: var(--accent); font-size: 11px; font-weight: 600;
+  cursor: pointer; padding: 2px 5px; border-radius: 6px;
+}
+.ip-add:hover { background: var(--accent-soft); }
+.ip-kv { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 7px 10px; font-size: 12px; align-items: start; }
 .ip-kv dt { color: var(--text-3); }
 .ip-kv dd { margin: 0; text-align: right; font-weight: 600; word-break: break-all; color: var(--text); }
-.ip-desc { font-size: 12px; line-height: 1.5; color: var(--text); padding-left: 8px; border-left: 2px solid var(--accent); }
+.ip-sets { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+.ip-set {
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+  border-radius: 999px; padding: 2px 8px; font-size: 10.5px; cursor: pointer;
+}
+.ip-set:hover { border-color: var(--accent); color: var(--accent); }
+.ip-fav-body .ip-none { display: block; }
+.ip-desc {
+  font-size: 12px; line-height: 1.5; color: var(--text);
+  padding-left: 8px; border-left: 2px solid var(--accent); margin-top: 8px;
+}
 .ip-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .ip-tag {
   display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
@@ -1030,13 +1069,6 @@
   font-family: ui-monospace, Consolas, "Microsoft YaHei UI", "Microsoft YaHei", monospace;
 }
 .dialog.viewer-dialog .viewer-img { flex: 1 1 auto; min-height: 0; max-height: 62vh; object-fit: contain; }
-/* 原生拖出启动瞬间的浮动标签（OLE 接管后立即移除） */
-.native-drag-ghost {
-  position: fixed; z-index: 9999; pointer-events: none;
-  padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius);
-  background: var(--panel-2); color: var(--text); font-size: 11.5px;
-  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
 /* 目录速览：目录信息条 + 直接子项列表（F3 与空格 Quick Look 共用） */
 .dir-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .dir-view .dv-meta {

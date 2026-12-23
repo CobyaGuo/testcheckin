@@ -27,7 +27,12 @@ def clean_name(name):
 
 
 def norm_path(path):
-    return os.path.normcase(os.path.abspath(os.path.expanduser(str(path))))
+    """规范路径键。虚拟链接（filemap://link/<id>）不是文件系统路径，
+    不能走 abspath（否则会被拼上当前工作目录），统一小写斜杠形式。"""
+    s = str(path or "")
+    if s.lower().startswith("filemap://"):
+        return s.replace("\\", "/").lower().rstrip("/")
+    return os.path.normcase(os.path.abspath(os.path.expanduser(s)))
 
 
 def prefix_match(tag, name):
@@ -213,8 +218,15 @@ def toggle_tag(cfg, paths, name):
 
 
 def tagged_paths(cfg, name, exists=None):
-    """标签聚合视图：跨目录，只查内存表；失效项标记。"""
-    exists = exists or (lambda p: os.path.exists(p))
+    """标签聚合视图：跨目录，只查内存表；失效项标记。
+    虚拟链接按 links 表判定存在性，不查文件系统。"""
+    if exists is None:
+        link_ids = {str(l.get("id", "")).lower() for l in cfg.get("links", [])}
+        def exists(p):
+            s = str(p or "")
+            if s.lower().startswith("filemap://link/"):
+                return s.rsplit("/", 1)[-1].lower() in link_ids
+            return os.path.exists(s)
     out = []
     for path, marks in cfg.get("fileTags", {}).items():
         if any(prefix_match(name, m.get("t", "")) for m in marks):

@@ -3,7 +3,5 @@
 # Windows 强制 WebView2 Runtime，不回退 MSHTML；启动前检测，不主动安装
 pywebview>=5.0,<7
 pythonnet>=3.0,<4
-# 公共底座 app/lib/common/icons.py 的图标绘制仍依赖 PySide6（三模块共用）
-PySide6>=6.6,<7
-# SSHMap：SSH 连接与 known_hosts 管理（界面为 xterm.js + WebView2，已去 Qt）
+# SSHMap：SSH 连接与 known_hosts 管理（界面为 xterm.js + WebView2）
 paramiko>=3.4,<4

@@ -7,7 +7,7 @@
   const FMUI = window.FMUI;
   // 纯数据/路径/格式化助手与菜单定义已拆到 model.js / menu-defs.js
   const {
-    norm, fileName, parentOf, pathRoot, pathParts, joinPath, dirKey,
+    norm, fileName, linkFromPath, displayName, parentOf, pathRoot, pathParts, joinPath, dirKey,
     typeLabel, treeFileIconName, humanSize, hexRgba, placeGlyph, menuLabelHtml,
     emptyHint, treeMatch, parseBoolMap, entryPath, entryVirtual, snapVirtual,
     mkEntry, entryKey, sameEntry, pushHistory, pushAggregate,
@@ -262,7 +262,9 @@
     // 标签/收藏/链接等数据中心变化：聚合 tab 必须重建条目，不能只重拉数据。
     _signalHandlers.storeChanged = () => scheduleChange('*', true);
     _signalHandlers.undoStateChanged = syncUndoState;
-    _signalHandlers.nativeDragEnd = () => clearNativeDrag();
+    // OLE 拖放结束后 WebView2 的 drop 事件可能稍后才到，延后清理 state.dragPaths，
+    // 避免拖回本窗内部移动/复制时路径被提前清掉。
+    _signalHandlers.nativeDragEnd = () => setTimeout(clearNativeDrag, 300);
   }
 
   /* ---------- 变更刷新的可见性调度 ----------
@@ -372,6 +374,10 @@
     const uiCfg = boot.ui || {};
     // 苹果风格默认开启；仅当用户显式保存过 'standard' 才回退经典风格
     applySkin(uiCfg.appleSkin !== 'standard', false);
+    // Emoji 图标风格：仅外观偏好；后端有记录时以后端为准，否则沿用首屏 localStorage 值
+    if (window.FMEmoji && uiCfg.emojiIcons !== undefined) {
+      window.FMEmoji.set(uiCfg.emojiIcons === '1');
+    }
     applyFontScale(uiCfg.fontScale || 100);
     state.sidebarView = uiCfg.sidebarView === 'dir' ? 'dir' : 'fav';
     state.treeExpanded = parseBoolMap(uiCfg.treeExpanded);
@@ -488,8 +494,7 @@
     } else if (v.kind === 'tag') {
       v.entries = (await call('taggedPaths', v.id || v.name)) || [];
     } else if (v.kind === 'favset') {
-      v.entries = (state.data.favSets[v.id || v.name] || []).map((p) => ({
-        path: p, name: fileName(p), isDir: true, sizeText: '', mtimeText: '', exists: true }));
+      v.entries = favSetEntries(state.data.favSets[v.id || v.name] || []);
       await enrichStatTexts(v.entries);
     } else if (v.kind === 'links' || v.kind === 'linkgrp') {
       const pool = v.kind === 'linkgrp' ? linksInGroup(v.group) : (state.data.links || []);
@@ -567,7 +572,7 @@
     return String((pl && pl.path) || '').replace(/[:\\/].*$/, '').toUpperCase() || '?';
   }
   function normPlacePath(p) {
-    return String(p || '').replace(/[\\/]+$/, '').toLowerCase();
+    return String(p || '').replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
   }
   // 系统内置位置按固定名称判定：桌面/下载/文档/图片/音乐/视频/主目录。
   // 收藏入口与收藏集子项里出现这些名称时一律只读：不改名/取消收藏/移除/拖动。
@@ -584,10 +589,11 @@
     return isBuiltinName(fileName(path));
   }
   // 已在「快捷入口」出现的系统位置不再在「收藏集」分区重复列出；
-  // 数据本身保留（收藏选择器等其他入口仍可用），仅做展示去重。
+  // 路径斜杠/大小写写法可能不一致，因此同时按内置名称过滤；数据本身保留，仅做展示去重。
   function visibleFavorites() {
     const placePaths = new Set((state.places || []).map(p => normPlacePath(p.path)));
-    return (state.data.favorites || []).filter(f => !placePaths.has(normPlacePath(f.path)));
+    return (state.data.favorites || []).filter(f =>
+      !placePaths.has(normPlacePath(f.path)) && !isBuiltinFavorite(f));
   }
 
   function renderPlaces(places) {
@@ -1179,7 +1185,7 @@
       const n = mkTreeNode({ label: f.name, color: meta.color, icon: 'star', path: f.path, depth: 0,
         onEdit: builtin ? null : () => openItemEditor('fav', f.path, { path: f.path, name: f.name }, meta),
         editSlot: builtin,
-        onClick: () => navigate(state.active, f.path) });
+        onClick: () => activateStoredPath(f.path, true) });
       if (builtin) n.classList.add('builtin-place');
       bindTreeTip(n, 'favset', { name: f.name, path: f.path, count: 1 }, meta);
       if (builtin) {
@@ -1214,7 +1220,7 @@
     const subtreeMatches = (nd) => {
       if (!q) return true;
       if (treeMatch(q, nd._seg, getMeta('favset', nd._full).desc)) return true;
-      if ((nd._paths || []).some(p => treeMatch(q, fileName(p), p))) return true;
+      if ((nd._paths || []).some(p => treeMatch(q, displayName(p, state.data.links), p))) return true;
       return Object.keys(nd._children).some(k => subtreeMatches(nd._children[k]));
     };
     // afterCount：同一兄弟层之后还有几个同级项，决定末子竖线是否收口。
@@ -1225,7 +1231,7 @@
         const nd = map[seg], full = nd._full;
         const meta = getMeta('favset', full);
         const allPaths = nd._paths || [];
-        const paths = q ? allPaths.filter(p => treeMatch(q, fileName(p), p)) : allPaths;
+        const paths = q ? allPaths.filter(p => treeMatch(q, displayName(p, state.data.links), p)) : allPaths;
         const key = 'set:' + full;
         const flags = (lastFlags || []).concat([si === segs.length - 1 && !afterCount]);
         const hasKids = Object.keys(nd._children).length > 0;
@@ -1253,14 +1259,15 @@
           const pathCount = hasPaths ? paths.length : 0;
           if (hasKids) drawSets(nd._children, depth + 1, flags, key, pathCount);
           if (hasPaths) paths.forEach((p, pi) => {
+            const vLink = linkFromPath(p, state.data.links);
             const kind = state.pathKinds[norm(p)];
             const missing = kind && kind.exists === false;
-            const icon = missing ? 'link' : (kind && kind.isDir ? 'folder' : treeFileIconName(fileName(p)));
-            const child = mkTreeNode({ label: fileName(p), icon, path: p, depth: depth + 1,
+            const icon = vLink || missing ? 'link' : (kind && kind.isDir ? 'folder' : treeFileIconName(fileName(p)));
+            const child = mkTreeNode({ label: displayName(p, state.data.links), icon, path: p, depth: depth + 1,
               ghost: !!missing,
               chevronSlot: true, tkey: key + '/' + p, tparent: key,
               guides: guideGeom(depth + 1, flags.concat([pi === pathCount - 1])),
-              onClick: () => newTabAt(state.active, p) });
+              onClick: () => activateStoredPath(p, false) });
             bindTreeMenu(child, (x, y) => showSetItemMenu(x, y, full, p));
             host.appendChild(child);
             visiblePaths.push(p);
@@ -1620,6 +1627,61 @@
     const e = (v.entries || []).find((x) => x.path === path);
     return e && e.link ? e.link : null;
   }
+  // 把持久化的虚拟链接路径还原成聚合条目（收藏集/标签视图共用）
+  function linkEntryFromPath(p) {
+    const l = linkFromPath(p, state.data.links);
+    if (!l) return null;
+    return { path: 'filemap://link/' + l.id, name: l.name || l.url,
+      isLink: true, sizeText: '', mtimeText: l.created || '',
+      url: l.url, link: l, exists: true };
+  }
+  function favSetEntries(paths) {
+    return (paths || []).map((p) => linkEntryFromPath(p) || (
+      /^filemap:\/\//i.test(p)
+        ? { path: p, name: displayName(p, state.data.links), isDir: false, isLink: true,
+            sizeText: '', mtimeText: '', exists: false }
+        : { path: p, name: fileName(p), isDir: true, sizeText: '', mtimeText: '', exists: true }
+    ));
+  }
+  // 从收藏/收藏集/标签等持久化路径打开：虚拟链接打开网址，普通路径导航
+  async function activateStoredPath(p, sameTab) {
+    const l = linkFromPath(p, state.data.links);
+    if (l) { if (l.url) call('openPath', l.url); return; }
+    if (sameTab) await navigate(state.active, p);
+    else await newTabAt(state.active, p);
+  }
+  // fileTags 键与后端 store.norm_path 对齐：
+  // 虚拟链接保留小写斜杠协议路径；Windows 文件系统的 normcase 产出小写反斜杠路径。
+  function tagKey(p) {
+    const s = String(p || '');
+    if (/^filemap:\/\//i.test(s)) return s.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+    let flat = s.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (/^[A-Za-z]:$/.test(flat)) flat += '/';
+    flat = flat.toLowerCase();
+    const win = /^win/i.test(navigator.platform || navigator.userAgent || '') || /^[a-z]:/.test(flat);
+    return win ? flat.replace(/\//g, '\\') : flat;
+  }
+  // 读取标签：优先精确键，兼容历史遗留的正/反斜杠键
+  function fileTagsFor(p) {
+    const ft = state.data.fileTags || {};
+    const key = tagKey(p);
+    return ft[key] || ft[key.replace(/\\/g, '/')] || ft[key.replace(/\//g, '\\')] || [];
+  }
+  // 汇总某个路径的收藏信息：收藏夹条目、所属收藏集、收藏备注
+  function favoriteInfoFor(p) {
+    const k = norm(p);
+    const fav = (state.data.favorites || []).find(f => norm(f.path) === k) || null;
+    const sets = Object.keys(state.data.favSets || {}).filter((n) =>
+      (state.data.favSets[n] || []).some(x => norm(x) === k));
+    return { fav, sets, desc: fav ? String(getMeta('fav', fav.path).desc || '').trim() : '' };
+  }
+  // 打标签后立刻刷新当前列表（含聚合视图），让标签圆点即时出现
+  function renderCurrentList() {
+    const t = cur(state.active);
+    if (!t) return;
+    if (t.virtual) renderVirtual(state.active);
+    else renderList(state.active, t.entries || []);
+  }
 
   // 向聚合视图写入统一拦截：粘贴/新建/压缩/解压缩等都会落到 cur().path
   // （进入聚合前的真实目录），必须显式禁止，否则用户以为写进聚合、实则写到别处。
@@ -1768,7 +1830,7 @@
 
   // demo 在名称列右缘显示文件标签圆点；数据来自后端 fileTags，没有标签则不渲染。
   function fileTagDots(e) {
-    const marks = (state.data.fileTags || {})[String(e.path || '').toLowerCase()] || [];
+    const marks = fileTagsFor(e.path);
     if (!marks.length) return '';
     const dots = marks.map((m) => {
       const name = typeof m === 'string' ? m : (m && m.t) || '';
@@ -2298,9 +2360,7 @@
   // 收藏集：把集合内的路径作为聚合结果打开为虚拟 tab
   async function openFavSetView(name, paths, opts) {
     const meta = getMeta('favset', name);
-    const entries = (paths || state.data.favSets[name] || []).map((p) => ({
-      path: p, name: fileName(p), isDir: true, sizeText: '', mtimeText: '', exists: true,
-    }));
+    const entries = favSetEntries(paths || state.data.favSets[name] || []);
     await enrichStatTexts(entries);
     const view = { kind: 'favset', name, id: name, color: meta.color || '',
                    parent: meta.parent || '', entries };
@@ -2544,8 +2604,11 @@
       }
       const lockIc = t.lock === 'fixed' ? ico('lock') : (t.lock === 'child' ? ico('download') : '');
       const vIc = t.virtual ? virtualIcon(t.virtual) : (t.aggLabel ? virtualIcon(t.aggLabel) : '');
+      // 标签 / 收藏 / 智能文件夹等虚拟视图不再叠加前置文件夹图标，只保留自身的语义图标
+      const folderIc = vIc ? '' :
+        `<span class="tab-fav"${t.color ? ` style="--fav-color:${esc(t.color)}"` : ''}>${ico('folder')}</span>`;
       el.innerHTML =
-        `<span class="tab-fav"${t.color ? ` style="--fav-color:${esc(t.color)}"` : ''}>${ico('folder')}</span>` +
+        folderIc +
         (t.color ? `<span class="tab-dot" style="background:${esc(t.color)}"></span>` : '') +
         (vIc ? `<span class="tab-virtual" title="聚合标签">${vIc}</span>` : '') +
         (lockIc ? `<span class="tab-lock">${lockIc}</span>` : '') +
@@ -2924,7 +2987,39 @@
     syncSelection(idx);
     if (paths.length) toast('已全选 ' + paths.length + ' 项');
   }
-  // 单栏右侧信息栏：读取当前激活栏首个选中项，展示种类/大小/修改日期/备注/标签与常用操作。
+  // 右侧信息栏头部图标：折角文档 + 类型胶囊（无外框），与列表图标共用同一套语义分色。
+  // 文件夹 / 虚拟链接用专属图形；后缀最多 4 字母，胶囊宽度随字符收敛不溢出。
+  function infoHeroIcon(e) {
+    if (e.isDir) {
+      const c = getDirColor(e.path) || 'var(--accent)';
+      return `<svg class="ip-doc-ic k-blue" viewBox="0 0 54 54" aria-hidden="true">` +
+        `<path d="M7 16.5a3 3 0 0 1 3-3h10.6a2.5 2.5 0 0 1 1.9.9l2.1 2.5H44a3 3 0 0 1 3 3v21a3 3 0 0 1-3 3H10a3 3 0 0 1-3-3Z" fill="${esc(c)}" opacity=".92"/>` +
+        `<path d="M7 23.5a2 2 0 0 1 2-2h36a2 2 0 0 1 2 2v18a3 3 0 0 1-3 3H10a3 3 0 0 1-3-3Z" fill="${esc(c)}"/>` +
+        `<path d="M7 25.5a2 2 0 0 1 2-2h36a2 2 0 0 1 2 2v1H7Z" fill="#fff" opacity=".26"/>` +
+        `</svg>`;
+    }
+    if (e.isLink) {
+      return `<svg class="ip-doc-ic k-blue" viewBox="0 0 54 54" aria-hidden="true">` +
+        `<circle cx="27" cy="27" r="17" class="ip-ic-halo"/>` +
+        `<circle cx="27" cy="27" r="13" class="ip-ic-ring"/>` +
+        `<path d="M24.5 29.5 29.5 24.5M26 22.5l1.8-1.8a3.6 3.6 0 0 1 5.1 5.1l-1.8 1.8M28 31.5l-1.8 1.8a3.6 3.6 0 0 1-5.1-5.1l1.8-1.8" class="ip-ic-link"/>` +
+        `</svg>`;
+    }
+    const label = typeLabel(e.name || '');
+    const pillW = Math.max(16, label.length * 5.2 + 7);
+    const pillX = 45 - pillW;
+    return `<svg class="ip-doc-ic ${fileKindClass(e.name || '')}" viewBox="0 0 54 54" aria-hidden="true">` +
+      `<path d="M14 8a2.5 2.5 0 0 1 2.5-2.5h12.2a2.5 2.5 0 0 1 1.77.73l7.3 7.3a2.5 2.5 0 0 1 .73 1.77V43.5A2.5 2.5 0 0 1 36 46H16.5A2.5 2.5 0 0 1 14 43.5Z" class="ip-ic-paper"/>` +
+      `<path d="M29 5.2V12a2.2 2.2 0 0 0 2.2 2.2h7.1Z" class="ip-ic-fold"/>` +
+      `<path d="M29 5.2V12a2.2 2.2 0 0 0 2.2 2.2h7.1" class="ip-ic-foldline"/>` +
+      `<line x1="19" y1="22" x2="33" y2="22" class="ip-ic-rule-accent"/>` +
+      `<line x1="19" y1="27" x2="30" y2="27" class="ip-ic-rule"/>` +
+      `<line x1="19" y1="32" x2="26" y2="32" class="ip-ic-rule"/>` +
+      `<rect x="${pillX.toFixed(1)}" y="34" width="${pillW.toFixed(1)}" height="11" rx="5.5" class="ip-ic-pill"/>` +
+      `<text x="${(pillX + pillW / 2).toFixed(1)}" y="41.4" text-anchor="middle" class="ip-ic-pill-txt">${esc(label)}</text>` +
+      `</svg>`;
+  }
+  // 单栏右侧信息栏：读取当前激活栏首个选中项，展示种类/大小/修改日期/标签/收藏与常用操作。
   // 双栏由 CSS 隐藏不占位，切回单栏自动出现；按钮全部复用 runAction 的真实文件操作。
   function infoEntry(idx) {
     const p = cur(idx);
@@ -2951,28 +3046,50 @@
       return;
     }
     const p = cur(idx);
-    const marks = (state.data.fileTags || {})[String(path).toLowerCase()] || [];
+    const marks = fileTagsFor(path);
     const tagNames = marks.map(m => typeof m === 'string' ? m : (m && m.t) || '').filter(Boolean);
-    const desc = (getMeta('fav', path).desc || getMeta('dir', norm(path)).desc || '').trim();
+    const favInfo = favoriteInfoFor(path);
+    const dirDesc = String(getMeta('dir', norm(path)).desc || '').trim();
+    const desc = favInfo.desc || dirDesc;
     const kind = e.isDir ? '文件夹' : (e.isLink ? '链接' : (e.ext ? typeLabel(e.name) : '文件'));
-    const hero = e.isDir ? ico('folder') : esc(kind.slice(0, 3).toUpperCase());
     const selCount = p && p.selected ? p.selected.size : 0;
+    const tagHtml = tagNames.length
+      ? tagNames.map((n) => {
+          const color = (state.data.tagDefs[n] || {}).color || 'var(--accent)';
+          return `<span class="ip-tag"><i class="ip-tag-dot" style="background:${esc(color)}"></i>${esc(n)}</span>`;
+        }).join('')
+      : '<span class="ip-none">无标签</span>';
+    const favName = favInfo.fav ? (favInfo.fav.name || displayName(path, state.data.links)) : '';
+    const favRows = (favInfo.fav ? `<dt>收藏名称</dt><dd>${esc(favName)}</dd>` : '') +
+      (favInfo.sets.length
+        ? `<dt>所属收藏集</dt><dd class="ip-sets">${favInfo.sets.map((n) =>
+            `<button type="button" class="ip-set" data-ipset="${esc(n)}" title="打开收藏集：${esc(n)}">${esc(n)}</button>`
+          ).join('')}</dd>`
+        : '');
+    const favBody = favRows ? `<dl class="ip-kv">${favRows}</dl>` : '<span class="ip-none">未收藏</span>';
     host.innerHTML =
-      `<div class="ip-hero"><div class="ip-hero-ic">${hero}</div></div>` +
-      `<div class="ip-name" title="${esc(e.name)}">${esc(e.name)}</div>` +
-      `<div class="ip-path" title="${esc(path)}">${esc(path)}</div>` +
+      `<div class="ip-head">` +
+        `<div class="ip-hero">${infoHeroIcon(e)}</div>` +
+        `<div class="ip-head-txt">` +
+          `<div class="ip-name" title="${esc(e.name)}">${esc(e.name)}</div>` +
+          `<div class="ip-path" title="${esc(path)}">${esc(path)}</div>` +
+          (favInfo.fav ? `<div class="ip-fav-badge">${ico('star')}已收藏</div>` : '') +
+        `</div>` +
+      `</div>` +
       `<div class="ip-card"><h5>信息</h5><dl class="ip-kv">` +
         `<dt>种类</dt><dd>${esc(kind)}</dd>` +
         `<dt>大小</dt><dd>${esc(e.isDir ? '—' : (e.sizeText || humanSize(Number(e.size) || 0)))}</dd>` +
         `<dt>修改日期</dt><dd>${esc(e.mtimeText || '—')}</dd>` +
       `</dl></div>` +
-      (desc ? `<div class="ip-card"><h5>备注</h5><div class="ip-desc">${esc(desc)}</div></div>` : '') +
-      `<div class="ip-card"><h5>标签</h5><div class="ip-tags">` +
-        (tagNames.length ? tagNames.map((n) => {
-          const color = (state.data.tagDefs[n] || {}).color || 'var(--accent)';
-          return `<span class="ip-tag"><i class="ip-tag-dot" style="background:${esc(color)}"></i>${esc(n)}</span>`;
-        }).join('') : '<span class="ip-none">无标签</span>') +
-      `</div></div>` +
+      `<div class="ip-card"><div class="ip-sec-hd"><h5>标签</h5>` +
+        `<button class="ip-add" type="button" data-ipact="tag">＋ 打标签</button></div>` +
+        `<div class="ip-tags">${tagHtml}</div></div>` +
+      `<div class="ip-card"><div class="ip-sec-hd"><h5>收藏</h5>` +
+        `<button class="ip-add" type="button" data-ipact="fav">＋ 收藏</button></div>` +
+        `<div class="ip-fav-body">${favBody}</div>` +
+        (favInfo.desc ? `<div class="ip-desc">${esc(favInfo.desc)}</div>` : '') +
+      `</div>` +
+      (!favInfo.desc && dirDesc ? `<div class="ip-card"><h5>备注</h5><div class="ip-desc">${esc(dirDesc)}</div></div>` : '') +
       (selCount > 1 ? `<div class="ip-multi">已选中 ${selCount} 项，以下操作仅作用于第一项</div>` : '') +
       `<div class="ip-actions">` +
         `<button class="ip-btn primary" type="button" data-ipact="open">打开</button>` +
@@ -2980,7 +3097,14 @@
         `<button class="ip-btn" type="button" data-ipact="rename">重命名</button>` +
         `<button class="ip-btn danger" type="button" data-ipact="trash">移到废纸篓</button>` +
       `</div>`;
-    $$('.ip-btn', host).forEach((btn) => btn.addEventListener('click', () => runAction(btn.dataset.ipact, path)));
+    $$('[data-ipact], [data-ipset]', host).forEach((btn) => btn.addEventListener('click', () => {
+      const act = btn.dataset.ipact;
+      if (act === 'tag') { showTagMenu(btn, 0, [path]); return; }
+      if (act === 'fav') { showFavTargetMenu(btn, [path]); return; }
+      const setName = btn.dataset.ipset;
+      if (setName) { openFavSetView(setName, state.data.favSets[setName] || []); return; }
+      runAction(act, path);
+    }));
   }
 
   // 人类可读体积
@@ -3437,7 +3561,7 @@
         if (r && r.ok) {
           closePicker(); // 先立即收起，再刷新数据（点击反馈更利落）
           applyData(await call('storeSnapshot'));
-          renderSidebarTrees(); toast(msg);
+          renderSidebarTrees(); renderInfoPane(); toast(msg);
         } else toast((r && r.error) || '加入收藏失败', 'error');
       };
       pickerGroup(list, '收藏夹');
@@ -3455,7 +3579,7 @@
         title: '新建收藏夹或收藏集，并选所属收藏集',
         onClick: () => { closePicker(); openDialog({
           title: '新建收藏', desc: '选择类型与所属收藏集，填写名称后即把所选项目加入：',
-          value: targets.length === 1 ? fileName(targets[0]) : '',
+          value: targets.length === 1 ? displayName(targets[0], state.data.links) : '',
           select: [
             { label: '类型', value: 'set', options: [
               { v: 'set', t: '收藏集' }, { v: 'fav', t: '收藏夹' }] },
@@ -3469,11 +3593,11 @@
             if (kind === 'fav') {
               const results = await Promise.all(targets.map(p => call('addFavorite', nm, p)));
               const ok = results.filter(x => x && x.ok).length;
-              applyData(await call('storeSnapshot')); renderSidebarTrees();
+              applyData(await call('storeSnapshot')); renderSidebarTrees(); renderInfoPane();
               toast(ok ? `已加入收藏夹「${nm}」 ${ok} 项` : ((results[0] && results[0].error) || '加入失败'), ok ? '' : 'error');
             } else {
               await Promise.all(targets.map(p => call('addToSet', full, p)));
-              applyData(await call('storeSnapshot')); renderSidebarTrees();
+              applyData(await call('storeSnapshot')); renderSidebarTrees(); renderInfoPane();
               toast(`已加入收藏集「${full}」`);
             }
           } }); } });
@@ -3509,6 +3633,9 @@
       { ico: 'globe', label: '打开链接', act: 'linkopen', key: 'Enter' },
       { ico: 'edit', label: '编辑（改名 / 网址 / 分组）…', act: 'linkedit', key: 'F2' },
       { ico: 'folder', label: '移动到链接组…', act: 'linkmove' },
+      { sep: true },
+      { ico: 'tag', label: '打标签…', act: 'tagmenu', key: 'Ctrl+T' },
+      { ico: 'star', label: '添加到收藏…', sub: 'favmenu' },
       { sep: true },
       { ico: 'copy', label: '复制网址', act: 'linkcopyurl' },
       { sep: true },
@@ -3649,8 +3776,7 @@
         const color = (state.data.tagDefs[t.name] || {}).color || '#8e8e93';
         let allHave = true;
         for (const p of paths) {
-          const marks = state.data.fileTags[Object.keys(state.data.fileTags)
-            .find(k => k.toLowerCase() === p.toLowerCase())] || [];
+          const marks = fileTagsFor(p);
           if (!marks.some((m) => m.t === t.name)) { allHave = false; break; }
         }
         const depth = Math.max(0, t.name.split('/').length - 1);
@@ -3662,6 +3788,8 @@
             if (r && r.ok) {
               applyData(await call('storeSnapshot'));
               renderSidebarTrees();
+              renderCurrentList();
+              renderInfoPane();
               // 就地点选状态反馈，不关闭选择器，便于连续多打
               const has = !!r.action && r.action === 'added';
               el.classList.toggle('on', has);
@@ -3691,6 +3819,8 @@
         if (r && r.ok) {
           applyData(await call('storeSnapshot'));
           renderSidebarTrees();
+          renderCurrentList();
+          renderInfoPane();
           toast('已新建并打标签：' + full);
         } else toast((r && r.error) || '失败', 'error');
       } });
@@ -4326,30 +4456,29 @@
     if (!paths.length) return;
     nativeDrag = { startX: e.clientX, startY: e.clientY, paths, fromPane: idx, fired: false, ghost: null };
   }
-  function onNativeDragMove(e) {
+  function fireNativeDrag(e) {
     if (!nativeDrag || nativeDrag.fired) return;
-    if (Math.abs(e.clientX - nativeDrag.startX) < 5 && Math.abs(e.clientY - nativeDrag.startY) < 5) return;
     nativeDrag.fired = true;
     state.dragPaths = nativeDrag.paths;
     state.dragFromPane = nativeDrag.fromPane;
-    const ghost = document.createElement('div');
-    ghost.className = 'native-drag-ghost';
-    ghost.textContent = nativeDrag.paths.length > 1
-      ? nativeDrag.paths.length + ' 个项目' : fileName(nativeDrag.paths[0]);
-    document.body.appendChild(ghost);
-    nativeDrag.ghost = ghost;
-    ghost.style.left = (e.clientX + 12) + 'px';
-    ghost.style.top = (e.clientY + 10) + 'px';
-    // 原生 OLE 接管鼠标后这条浮动标签就不需要了
-    const g = ghost;
-    setTimeout(() => { if (nativeDrag && nativeDrag.ghost === g) g.remove(); }, 160);
+    // 拖拽影像由 Windows OLE 的 IDragSourceHelper 提供（真实文件图标 + 名称），
+    // 不再显示前端静止小方框，避免与原生影像重叠。
     if (api && typeof api.beginNativeDrag === 'function') {
       api.beginNativeDrag(JSON.stringify(nativeDrag.paths)).then((r) => {
         if (r && r.ok === false) toast('原生文件拖放不可用，可用右键「复制文件本体」', 'warn');
       }).catch(() => {});
     }
   }
+  function onNativeDragMove(e) {
+    if (!nativeDrag || nativeDrag.fired) return;
+    if (Math.abs(e.clientX - nativeDrag.startX) < 3 && Math.abs(e.clientY - nativeDrag.startY) < 3) return;
+    fireNativeDrag(e);
+  }
   document.addEventListener('mousemove', onNativeDragMove);
+  // 快速把鼠标拖出窗口时可能来不及收到 mousemove，离开文档时兜底启动
+  document.addEventListener('mouseleave', (e) => {
+    if (nativeDrag && !nativeDrag.fired) fireNativeDrag(e);
+  });
   document.addEventListener('mouseup', () => { if (nativeDrag && !nativeDrag.fired) nativeDrag = null; });
   // 原生拖放回本窗口时，阻止 WebView2 把落放文件当导航打开
   document.addEventListener('dragover', (e) => {
@@ -4807,6 +4936,7 @@
       const root = document.documentElement;
       const checked = it.check === 'appleSkin'
         ? (root.getAttribute('data-skin') === 'apple')
+        : it.check === 'emojiIcons' ? (root.getAttribute('data-emoji') === '1')
         : it.check === 'themeDark' ? (root.getAttribute('data-theme') === 'dark')
         : it.check === 'themeLight' ? (root.getAttribute('data-theme') === 'light')
         : it.check === 'showHidden' ? !!state.showHidden
@@ -4828,10 +4958,10 @@
   }
 
   function simpleMenuAction(act) {
-    if (act && act.indexOf('nav:') === 0) { navigate(state.active, act.slice(4)); return; }
+    if (act && act.indexOf('nav:') === 0) { activateStoredPath(act.slice(4), true); return; }
     if (act && act.indexOf('navset:') === 0) {
       const name = act.slice(7); const paths = (state.data.favSets || {})[name] || [];
-      if (paths.length) navigate(state.active, paths[0]);
+      if (paths.length) activateStoredPath(paths[0], true);
       else toast('收藏集「' + name + '」为空', 'warn');
       return;
     }
@@ -4843,6 +4973,12 @@
       case 'refresh': refreshPane(state.active); return;
       case 'hidden': toggleHidden(); return;
       case 'appleskin': toggleSkin(); return;
+      case 'emoji': {
+        const on = window.FMEmoji ? window.FMEmoji.toggle() : false;
+        fire('setUiPref', 'emojiIcons', on ? '1' : '0');
+        toast(on ? 'Emoji 图标风格已开启' : '已恢复线性图标风格');
+        return;
+      }
       case 'theme-dark': setTheme('dark'); return;
       case 'theme-light': setTheme('light'); return;
       case 'preview': quickPreview(); return;
@@ -5277,7 +5413,7 @@
     const cmd = act.split(':')[0];
     const v = parseAct(act);
     switch (cmd) {
-      case 'treenav': navigate(state.active, v); break;
+      case 'treenav': activateStoredPath(v, true); break;
       case 'locate':
         call('locatePath', v).then((r) => {
           if (r && r.ok) navigate(state.active, r.dir).then(() => selectOnly(state.active, v));
@@ -5286,11 +5422,11 @@
         break;
       case 'treenavtag': openTagView(v); break;
       case 'favedit': {
-        const f = (state.data.favorites || []).find(x => norm(x.path) === norm(v)) || { path: v, name: fileName(v) };
+        const f = (state.data.favorites || []).find(x => norm(x.path) === norm(v)) || { path: v, name: displayName(v, state.data.links) };
         openItemEditor('fav', f.path, f, getMeta('fav', f.path)); break;
       }
       case 'favrename': {
-        const f = (state.data.favorites || []).find(x => norm(x.path) === norm(v)) || { path: v, name: fileName(v) };
+        const f = (state.data.favorites || []).find(x => norm(x.path) === norm(v)) || { path: v, name: displayName(v, state.data.links) };
         openItemEditor('fav', f.path, f, getMeta('fav', f.path)); break;
       }
       case 'favdel': call('removeFavorite', v).then(() => toast('已取消收藏')); break;

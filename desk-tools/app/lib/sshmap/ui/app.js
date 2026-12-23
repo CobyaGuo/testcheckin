@@ -32,11 +32,45 @@
     document.documentElement.setAttribute('data-skin', apple ? 'apple' : 'standard');
     try { localStorage.setItem('desktools-skin-sshmap', apple ? 'apple' : 'standard'); } catch (e) {}
     S.ui.skin = apple ? 'apple' : 'standard';
+    positionScopePill(true);
     refreshTermThemes();
     if (persist) persistUi();
   }
   function isAppleSkin() {
     return document.documentElement.getAttribute('data-skin') !== 'standard';
+  }
+  function appleMotionEnabled() {
+    return document.documentElement.getAttribute('data-skin') === 'apple' &&
+           !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+  // 搜索范围胶囊：单个 Apple 蓝滑块跨项平滑滑动，分隔条/字体/窗口变化时即时跟随
+  function positionScopePill(instant) {
+    const host = $('scopeChips');
+    if (!host) return;
+    const apple = document.documentElement.getAttribute('data-skin') === 'apple';
+    let pill = host.querySelector('.chip-pill');
+    if (apple && !pill) {
+      pill = document.createElement('span');
+      pill.className = 'chip-pill';
+      pill.setAttribute('aria-hidden', 'true');
+      host.insertBefore(pill, host.firstChild);
+    }
+    if (!apple && pill) { pill.remove(); pill = null; }
+    const active = host.querySelector('.chip.active');
+    host.classList.toggle('has-pill', !!(apple && pill));
+    if (!apple || !pill || !active) return;
+    const h = host.getBoundingClientRect(), r = active.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    pill.style.transition = (instant || !appleMotionEnabled()) ? 'none' : '';
+    pill.style.left = (r.left - h.left) + 'px';
+    pill.style.top = (r.top - h.top) + 'px';
+    pill.style.width = r.width + 'px';
+    pill.style.height = r.height + 'px';
+    pill.classList.add('ready');
+    if (instant) {
+      void pill.offsetWidth;                 // 强制回流后再恢复过渡，避免启动/切皮肤时误滑
+      pill.style.transition = '';
+    }
   }
 
   async function boot() {
@@ -127,6 +161,7 @@
   function applyFontScale(scale) {
     const base = 14;
     document.documentElement.style.fontSize = (base + (scale || 0)) + 'px';
+    positionScopePill(true);
   }
 
   const layoutCols = () => [$('sidebar'), $('hostcol'), $('termcol'), $('detailcol')];
@@ -158,6 +193,7 @@
   function applySavedLayout() {
     const ratio = S.ui.splitterRatio;
     applyFlexWeights(Array.isArray(ratio) && ratio.length === 4 ? ratio : DEFAULT_RATIO);
+    positionScopePill(true);
   }
   function layoutFromWidths() {
     const cols = layoutCols();
@@ -366,19 +402,32 @@
   ];
   function buildScopeChips() {
     const host = $('scopeChips');
+    if (host._chipsBound) { positionScopePill(true); return; }
+    // 只建一次 DOM 并绑定一次：刷新数据时保留滑块，避免重建导致闪断
     host.innerHTML = '';
+    if (document.documentElement.getAttribute('data-skin') === 'apple') {
+      const pill = document.createElement('span');
+      pill.className = 'chip-pill';
+      pill.setAttribute('aria-hidden', 'true');
+      host.appendChild(pill);
+    }
     SCOPES.forEach(([key, label]) => {
       const b = document.createElement('button');
+      b.type = 'button';
       b.className = 'chip' + (key === 'all' ? ' active' : '');
       b.textContent = label;
       b.dataset.scope = key;
-        b.onclick = () => {
-          S.navScope = { kind: key === 'all' ? 'all' : key, key: '' };
-          host.querySelectorAll('.chip').forEach((x) => x.classList.toggle('active', x === b));
-          pushScope();
-        };
+      b.onclick = () => {
+        if (S.navScope && S.navScope.kind === (key === 'all' ? 'all' : key)) return;
+        S.navScope = { kind: key === 'all' ? 'all' : key, key: '' };
+        host.querySelectorAll('.chip').forEach((x) => x.classList.toggle('active', x === b));
+        positionScopePill();
+        pushScope();
+      };
       host.appendChild(b);
     });
+    host._chipsBound = true;
+    positionScopePill(true);
   }
 
   // ---------------- 导航树（后端数据 + 与 CommandMap 同款渲染） ----------------
@@ -931,16 +980,22 @@
 
   function termTheme() {
     const light = document.documentElement.getAttribute('data-theme') === 'light';
-    // 苹果皮肤下终端也走克制石墨灰配色，与界面令牌一致；经典皮肤保持原配色。
+    // 苹果皮肤下终端与 FileMap / CommandMap 同源 Apple 系统色，经典皮肤保持原配色。
     if (isAppleSkin()) {
       return light ? {
-        background: '#ffffff', foreground: '#1d1d1f', cursor: '#1d1d1f',
-        black: '#4a4f57', red: '#a8493f', green: '#4a7a5c', yellow: '#8a6638',
-        blue: '#4a4f57', magenta: '#6f5f80', cyan: '#4a7a5c', white: '#86868b',
+        background: '#ffffff', foreground: '#1d1d1f', cursor: '#007aff',
+        black: '#4a4f57', red: '#d70015', green: '#248a3d', yellow: '#a85c00',
+        blue: '#007aff', magenta: '#8944ab', cyan: '#2b8a9e', white: '#6e6e73',
+        brightBlack: '#6e6e73', brightRed: '#ff3b30', brightGreen: '#248a3d',
+        brightYellow: '#a85c00', brightBlue: '#007aff', brightMagenta: '#8944ab',
+        brightCyan: '#2b8a9e', brightWhite: '#1d1d1f',
       } : {
-        background: '#151517', foreground: '#f5f5f7', cursor: '#f5f5f7',
-        black: '#4a4a4e', red: '#b56a61', green: '#6f9c7d', yellow: '#b0925f',
-        blue: '#9aa2ad', magenta: '#9486a6', cyan: '#6f9c7d', white: '#b8b8bd',
+        background: '#1c1c1e', foreground: '#f5f5f7', cursor: '#0a84ff',
+        black: '#6e6e73', red: '#ff6961', green: '#30d158', yellow: '#ffb340',
+        blue: '#0a84ff', magenta: '#bf5af2', cyan: '#40c8e0', white: '#b8b8bd',
+        brightBlack: '#98989d', brightRed: '#ff6961', brightGreen: '#30d158',
+        brightYellow: '#ffd60a', brightBlue: '#409cff', brightMagenta: '#bf5af2',
+        brightCyan: '#40c8e0', brightWhite: '#ffffff',
       };
     }
     return light ? {
@@ -1563,12 +1618,14 @@
           const d = Math.max(MIN_L - lw, Math.min(rw - MIN_R, ev.clientX - startX));
           left.style.flex = '0 0 ' + (lw + d) + 'px';
           right.style.flex = '0 0 ' + (rw - d) + 'px';
+          if (idx === 0) positionScopePill(true);
         };
         const up = () => {
           sp.classList.remove('active');
           window.removeEventListener('mousemove', move);
           window.removeEventListener('mouseup', up);
           layoutFromWidths();   // 回到可回弹的权重布局
+          positionScopePill(true);
           persistUi();
         };
         window.addEventListener('mousemove', move);
@@ -1610,6 +1667,7 @@
     // 窗口尺寸变化：fit 当前终端，避免 xterm 画布与容器脱节
     let resizeTimer = null;
     window.addEventListener('resize', () => {
+      positionScopePill(true);
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         const t = S.terms[S.activeSid];

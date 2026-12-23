@@ -1,113 +1,187 @@
-/* SSHMap · Apple 风格皮肤（可选层）
-   设计参考：Apple HIG / WWDC《Designing Fluid Interfaces》+ CommandMap / FileMap 苹果皮肤口径
+/* SSHMap · Apple 风格皮肤（极致苹果降噪版）
+   设计参考：Apple HIG / WWDC《Designing Fluid Interfaces》+ FileMap / CommandMap 苹果皮肤同源口径
    原则：只改视觉，不改 DOM 结构 / 布局尺寸 / 交互逻辑。
    启用条件：<html data-skin="apple">；与 data-theme="light|dark" 正交，两套配色都支持。
    加载顺序：theme.css -> vendor/xterm.min.css -> style.css -> apple.css（本文件最后覆盖令牌与材质）。
-   配色沿用另外两套的克制石墨灰：不用高饱和蓝，明暗两套对比达标。 */
 
-/* ---------- 1. 令牌：Apple 克制石墨灰配色（浅色 / 深色） ---------- */
+   降噪与避坑口径（2026-12）：
+   - 令牌全文件唯一真源，与 FileMap / CommandMap 完全一致；Apple 系统蓝 #007aff / #0a84ff；
+   - 材质层级：侧栏一块材质，主机栏 + 终端 + 详情一片内容白，卡片不靠白底 + 投影浮起；
+   - 蓝焦点收敛：Apple 蓝只留选中态 / 主操作按钮 / 浮层交互，其余退中性；
+   - 选中态必须保留蓝实底反白，所有子元素（图标、计数、徽章、更多按钮）逐项反白，
+     避免「蓝底蓝图标 / 深绿压蓝看不见」；不加蓝光晕与圆角；
+   - 纯色填充：Big Sur 后无渐变、无内高光、无按压光晕、无空转 backdrop-filter；
+   - 列表语法：主机列表整行通铺，卡片语言只留给浮层与详情；
+   - 字阶：正文 13px / 辅助 11px，取消 10px；圆角阶梯 6 / 10 / 999；
+   - 浮层纯淡入 + 微缩放，无过冲；尊重 prefers-reduced-motion。 */
+
+/* ============================================================
+   1. 令牌：Apple 配色（浅色 / 深色）—— 全文件唯一真源
+   ============================================================ */
 html[data-skin="apple"][data-theme="light"] {
   color-scheme: light;
-  --bg: #e9e9ee;         --bg-2: #f5f5f7;
+  --bg: #ffffff;         --bg-2: #f5f5f7;      --win: #ffffff;
   --panel: #ffffff;      --panel-2: #f5f5f7;   --panel-3: #ececf1;
-  --line: rgba(60,60,67,.12);  --line-soft: rgba(60,60,67,.07);  --line-strong: rgba(60,60,67,.2);
-  --text: #1d1d1f;       --text-2: #5b5b61;    --text-3: #86868b;
-  --accent: #4a4f57;     --accent-hover: #33383f; --accent-soft: rgba(74,79,87,.10);
-  --accent-line: rgba(74,79,87,.32); --accent-text: #fff;
-  --green: #4a7a5c;      --amber: #8a6638;     --red: #a8493f;   --purple: #6f5f80;
-  --green-soft: rgba(74,122,92,.12);  --amber-soft: rgba(138,102,56,.13);
-  --red-soft: rgba(168,73,63,.11);    --purple-soft: rgba(111,95,128,.12);
-  --panel-card: #ffffff; --panel-card-hover: #f5f5f7; --panel-card-sel: #ececf1;
-  --mid-bg: #f0f0f4;     --nav-tree-bg: #f7f7f9;  --code-bg: #f5f5f7;
-  --selected-line: rgba(74,79,87,.32); --muted: #86868b;
-  --shadow-sm: 0 1px 3px rgba(0,0,0,.08);
-  --shadow-pop: 0 18px 55px rgba(0,0,0,.16), 0 2px 8px rgba(0,0,0,.06);
-  --overlay: rgba(0,0,0,.26);
-  --radius: 9px;         --radius-lg: 13px;
+  --line: rgba(60,60,67,.11);  --line-soft: rgba(60,60,67,.06); --line-strong: rgba(60,60,67,.2);
+  --line-bright: rgba(255,255,255,.65);
+  --text: #1d1d1f;       --text-2: #5b5b61;    --text-3: #6e6e73;
+  --accent: #007aff;     --accent-hover: #0067d8; --accent-soft: rgba(0,122,255,.11);
+  --accent-line: rgba(0,122,255,.32); --accent-text: #fff;
+  --blue: #007aff;       --blue-2: #0a84ff;
+  --green: #248a3d;      --amber: #a85c00;     --red: #d70015;   --purple: #8944ab;
+  --pink: #c9346b;       --teal: #2b8a9e;
+  --green-soft: rgba(36,138,61,.11);  --amber-soft: rgba(168,92,0,.11);
+  --red-soft: rgba(215,0,21,.09);     --purple-soft: rgba(137,68,171,.11);
+  --glass-side: #f5f5f7; --glass-bar: #f5f5f7; --glass-sub: #f5f5f7; --search-bg: #e8e8ed;
+  --panel-card: transparent; --panel-card-hover: #f5f5f7; --panel-card-sel: #ececf1;
+  --mid-bg: #ffffff;     --nav-tree-bg: transparent; --code-bg: #f5f5f7;
+  --selected-line: transparent; --muted: var(--text-3);
+  --radius: 6px;         --radius-lg: 10px;
+  --spring: cubic-bezier(.2,.9,.25,1); --spring-bounce: cubic-bezier(.2,.9,.25,1);
+  --shadow-pop: 0 8px 24px rgba(0,0,0,.12), 0 2px 6px rgba(0,0,0,.06);
+  --shadow-sm: 0 2px 8px rgba(0,0,0,.08);
+  --overlay: rgba(0,0,0,.3);
 }
 html[data-skin="apple"][data-theme="dark"] {
   color-scheme: dark;
-  --bg: #151517;         --bg-2: #1e1e20;
-  --panel: #232325;      --panel-2: #2a2a2d;   --panel-3: #333337;
+  --bg: #1c1c1e;         --bg-2: #252528;      --win: #1c1c1e;
+  --panel: #1c1c1e;      --panel-2: #252528;   --panel-3: #303033;
   --line: rgba(255,255,255,.11); --line-soft: rgba(255,255,255,.06); --line-strong: rgba(255,255,255,.18);
-  --text: #f5f5f7;       --text-2: #b8b8bd;    --text-3: #8e8e93;
-  --accent: #9aa2ad;     --accent-hover: #b6bdc6; --accent-soft: rgba(154,162,173,.18);
-  --accent-line: rgba(154,162,173,.46); --accent-text: #1b1e23;
-  --green: #6f9c7d;      --amber: #b0925f;     --red: #b56a61;   --purple: #9486a6;
-  --green-soft: rgba(111,156,125,.18);  --amber-soft: rgba(176,146,95,.18);
-  --red-soft: rgba(181,106,97,.18);    --purple-soft: rgba(148,134,166,.18);
-  --panel-card: #232325; --panel-card-hover: #2a2a2d; --panel-card-sel: #333337;
-  --mid-bg: #1a1a1c;     --nav-tree-bg: #1e1e20;  --code-bg: #1b1b1d;
-  --selected-line: rgba(154,162,173,.46); --muted: #8e8e93;
-  --shadow-sm: 0 1px 3px rgba(0,0,0,.3);
-  --shadow-pop: 0 18px 55px rgba(0,0,0,.45), 0 2px 8px rgba(0,0,0,.3);
+  --line-bright: rgba(255,255,255,.12);
+  --text: #f5f5f7;       --text-2: #b8b8bd;    --text-3: #98989d;
+  --accent: #0a84ff;     --accent-hover: #409cff; --accent-soft: rgba(10,132,255,.2);
+  --accent-line: rgba(10,132,255,.46); --accent-text: #fff;
+  --blue: #007aff;       --blue-2: #0a84ff;
+  --green: #30d158;      --amber: #ffb340;     --red: #ff6961;   --purple: #bf5af2;
+  --pink: #ff375f;       --teal: #40c8e0;
+  --green-soft: rgba(48,209,88,.16);  --amber-soft: rgba(255,179,64,.16);
+  --red-soft: rgba(255,105,97,.16);   --purple-soft: rgba(191,90,242,.16);
+  --glass-side: #252528; --glass-bar: #252527; --glass-sub: #2a2a2d; --search-bg: #1c1c1e;
+  --panel-card: transparent; --panel-card-hover: #262628; --panel-card-sel: #303033;
+  --mid-bg: #1c1c1e;     --nav-tree-bg: transparent; --code-bg: #252528;
+  --selected-line: transparent; --muted: var(--text-3);
+  --radius: 6px;         --radius-lg: 10px;
+  --spring: cubic-bezier(.2,.9,.25,1); --spring-bounce: cubic-bezier(.2,.9,.25,1);
+  --shadow-pop: 0 8px 24px rgba(0,0,0,.4), 0 2px 6px rgba(0,0,0,.25);
+  --shadow-sm: 0 2px 8px rgba(0,0,0,.28);
   --overlay: rgba(0,0,0,.5);
-  --radius: 9px;         --radius-lg: 13px;
 }
 
-/* ---------- 2. 字体：系统字体栈，光学尺寸自动 ---------- */
+/* ============================================================
+   2. 字体与字阶：正文 13 / 辅助 11，取消 10px
+   ============================================================ */
 html[data-skin="apple"] body,
 html[data-skin="apple"] button,
 html[data-skin="apple"] input,
 html[data-skin="apple"] textarea,
 html[data-skin="apple"] select {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
-               "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+               "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   font-optical-sizing: auto;
 }
+html[data-skin="apple"] body {
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+html[data-skin="apple"] .chip,
+html[data-skin="apple"] .tag-pill,
+html[data-skin="apple"] .cap,
+html[data-skin="apple"] .nav-hint,
+html[data-skin="apple"] .side-label,
+html[data-skin="apple"] .app-summary,
+html[data-skin="apple"] .muted,
+html[data-skin="apple"] .hc-target,
+html[data-skin="apple"] .meta-grid,
+html[data-skin="apple"] .mini-btn,
+html[data-skin="apple"] .statusbar,
+html[data-skin="apple"] .menu-item .shortcut,
+html[data-skin="apple"] .field > span,
+html[data-skin="apple"] .risk-hint,
+html[data-skin="apple"] .target-chip,
+html[data-skin="apple"] .check-row,
+html[data-skin="apple"] .quick-label,
+html[data-skin="apple"] .tn-count { font-size: 11px; }
+html[data-skin="apple"] .col-title,
+html[data-skin="apple"] .menu-item,
+html[data-skin="apple"] .btn,
+html[data-skin="apple"] .host-card .hc-name,
+html[data-skin="apple"] .session-card .sc-name,
+html[data-skin="apple"] .search-box input,
+html[data-skin="apple"] .input-row textarea,
+html[data-skin="apple"] .note,
+html[data-skin="apple"] .safety-text,
+html[data-skin="apple"] .field input,
+html[data-skin="apple"] .field textarea,
+html[data-skin="apple"] .field select,
+html[data-skin="apple"] .check-row,
+html[data-skin="apple"] .pill,
+html[data-skin="apple"] .link,
+html[data-skin="apple"] .sess-pick-text { font-size: 13px; }
+html[data-skin="apple"] .side-label,
+html[data-skin="apple"] .cap,
+html[data-skin="apple"] .col-title { font-weight: 600; letter-spacing: 0; }
+html[data-skin="apple"] .alias { font-size: 15px; font-weight: 700; letter-spacing: -.02em; }
+html[data-skin="apple"] .stat-num {
+  font-size: 22px; font-weight: 700; letter-spacing: -.025em;
+  font-variant-numeric: tabular-nums;
+}
+html[data-skin="apple"] .statusbar,
+html[data-skin="apple"] .stat-num,
+html[data-skin="apple"] .meta-status { font-variant-numeric: tabular-nums; }
 
-/* ---------- 3. 材质：毛玻璃栏位（菜单栏 / 侧栏 / 终端头 / 输入栏 / 状态栏） ---------- */
+/* ============================================================
+   3. 材质：侧栏一块材质，中栏 + 右栏一片内容白
+   ============================================================ */
+html[data-skin="apple"] .app,
+html[data-skin="apple"] .workspace,
+html[data-skin="apple"] .hostcol,
+html[data-skin="apple"] .termcol,
+html[data-skin="apple"] .detailcol,
+html[data-skin="apple"] .host-list,
+html[data-skin="apple"] .term-stack,
+html[data-skin="apple"] .page { background: var(--bg); }
 html[data-skin="apple"] .menubar,
-html[data-skin="apple"] .sidebar,
+html[data-skin="apple"] .statusbar,
 html[data-skin="apple"] .term-head,
+html[data-skin="apple"] .session-bar,
 html[data-skin="apple"] .drawer,
 html[data-skin="apple"] .input-bar,
-html[data-skin="apple"] .statusbar {
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  backdrop-filter: blur(24px) saturate(180%);
+html[data-skin="apple"] .drawer-panel { background: var(--glass-bar); }
+html[data-skin="apple"] .sidebar { background: var(--glass-side); }
+html[data-skin="apple"] .card,
+html[data-skin="apple"] .stat {
+  background: var(--panel-card); border-color: var(--line-soft); box-shadow: none;
 }
-html[data-skin="apple"][data-theme="light"] .menubar { background: rgba(246,246,248,.72); }
-html[data-skin="apple"][data-theme="dark"]  .menubar { background: rgba(44,44,46,.62); }
-html[data-skin="apple"][data-theme="light"] .sidebar,
-html[data-skin="apple"][data-theme="light"] .term-head,
-html[data-skin="apple"][data-theme="light"] .drawer,
-html[data-skin="apple"][data-theme="light"] .input-bar { background: rgba(245,245,247,.78); }
-html[data-skin="apple"][data-theme="dark"]  .sidebar,
-html[data-skin="apple"][data-theme="dark"]  .term-head,
-html[data-skin="apple"][data-theme="dark"]  .drawer,
-html[data-skin="apple"][data-theme="dark"]  .input-bar { background: rgba(38,38,41,.78); }
-html[data-skin="apple"][data-theme="light"] .statusbar { background: rgba(246,246,248,.72); }
-html[data-skin="apple"][data-theme="dark"]  .statusbar { background: rgba(44,44,46,.62); }
 
-/* 浮层：下拉 / 右键 / 选择器 / 模态 / toast —— blur + scale 实体化 */
+/* 浮层：实色 + 投影，纯淡入 + 微缩放，无回弹 */
 html[data-skin="apple"] .dropdown,
 html[data-skin="apple"] .context-menu,
 html[data-skin="apple"] .submenu,
 html[data-skin="apple"] .modal,
 html[data-skin="apple"] .toast {
-  -webkit-backdrop-filter: blur(30px) saturate(180%);
-  backdrop-filter: blur(30px) saturate(180%);
   box-shadow: var(--shadow-pop);
   border-radius: var(--radius-lg);
-  animation: sm-apple-material .2s cubic-bezier(.2,.9,.25,1);
+  animation: sm-apple-material .18s var(--spring);
 }
 html[data-skin="apple"][data-theme="light"] .dropdown,
 html[data-skin="apple"][data-theme="light"] .context-menu,
 html[data-skin="apple"][data-theme="light"] .submenu,
 html[data-skin="apple"][data-theme="light"] .modal,
-html[data-skin="apple"][data-theme="light"] .toast { background: rgba(250,250,252,.88); }
+html[data-skin="apple"][data-theme="light"] .toast { background: #fafafc; border-color: var(--line); }
 html[data-skin="apple"][data-theme="dark"]  .dropdown,
 html[data-skin="apple"][data-theme="dark"]  .context-menu,
 html[data-skin="apple"][data-theme="dark"]  .submenu,
 html[data-skin="apple"][data-theme="dark"]  .modal,
-html[data-skin="apple"][data-theme="dark"]  .toast { background: rgba(38,38,40,.92); }
+html[data-skin="apple"][data-theme="dark"]  .toast { background: #2c2c2f; border-color: var(--line); }
 @keyframes sm-apple-material {
-  from { opacity: 0; transform: scale(.96) translateY(5px); -webkit-backdrop-filter: blur(0); backdrop-filter: blur(0); }
+  from { opacity: 0; transform: scale(.98); }
   to   { opacity: 1; transform: none; }
 }
-html[data-skin="apple"] .menu-item:active { transform: scale(.985); }
+html[data-skin="apple"] .menu-item:active { transform: scale(.99); }
 
-/* ---------- 4. 反馈：pointer-down 即时响应 + 轻微弹性（可打断） ---------- */
+/* ============================================================
+   4. 弹簧反馈：pointer-down 即时响应（可打断，无过冲）
+   ============================================================ */
 html[data-skin="apple"] .icon-btn,
 html[data-skin="apple"] .menu-top,
 html[data-skin="apple"] .btn,
@@ -115,172 +189,298 @@ html[data-skin="apple"] .mini-btn,
 html[data-skin="apple"] .chip,
 html[data-skin="apple"] .pill,
 html[data-skin="apple"] .link,
+html[data-skin="apple"] .tree-node,
+html[data-skin="apple"] .host-card,
+html[data-skin="apple"] .session-card,
 html[data-skin="apple"] .session-tab {
-  transition: background 140ms cubic-bezier(.2,.9,.25,1), color 140ms cubic-bezier(.2,.9,.25,1),
-              transform 140ms cubic-bezier(.2,.9,.25,1), border-color 140ms cubic-bezier(.2,.9,.25,1);
+  transition: background 150ms var(--spring), color 150ms var(--spring),
+              transform 150ms var(--spring), border-color 150ms var(--spring);
 }
 html[data-skin="apple"] .icon-btn:active,
 html[data-skin="apple"] .btn:active,
 html[data-skin="apple"] .mini-btn:active,
 html[data-skin="apple"] .chip:active,
-html[data-skin="apple"] .pill:active { transform: scale(.95); }
+html[data-skin="apple"] .pill:active { transform: scale(.96); }
 
 /* ============================================================
-   5. 菜单栏：Finder 式标题 + 品牌 app icon + 胶囊菜单项
+   5. 菜单栏：纯色品牌符号（无渐变 / 内高光 / 投影）
    ============================================================ */
+html[data-skin="apple"] .menubar { height: 30px; }
 html[data-skin="apple"] .brand { font-weight: 600; letter-spacing: -.01em; }
 html[data-skin="apple"] .brand-mark {
   width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 6px; border: 1px solid rgba(255,255,255,.16);
-  background: linear-gradient(160deg, var(--accent-hover), var(--accent));
-  color: var(--accent-text);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 1px 2px rgba(0,0,0,.18);
+  border-radius: var(--radius); border: 0;
+  background: var(--accent); color: var(--accent-text);
+  box-shadow: none;
 }
-html[data-skin="apple"] .brand-mark svg { width: 15px; height: 15px; stroke-width: 2; filter: drop-shadow(0 1px 1px rgba(0,0,0,.16)); }
-html[data-skin="apple"] .menu-top { border-radius: 6px; font-weight: 500; letter-spacing: .005em; }
+html[data-skin="apple"] .brand-mark svg { width: 15px; height: 15px; stroke-width: 2; }
+html[data-skin="apple"] .menu-top { border-radius: var(--radius); font-weight: 500; letter-spacing: 0; }
 html[data-skin="apple"] .menu-top:hover { background: var(--panel-3); color: var(--text); }
 html[data-skin="apple"] .menu-top.open,
 html[data-skin="apple"] .menu-top.open:hover { background: var(--accent); color: var(--accent-text); }
-html[data-skin="apple"] .menubar .icon-btn { border-radius: 7px; color: var(--text-2); }
-html[data-skin="apple"] .menubar .icon-btn:hover { background: var(--panel-3); color: var(--accent); }
-/* 新建按钮为强调色实底，图标必须反色，不能被 .menubar .icon-btn 的次级灰覆盖 */
-html[data-skin="apple"] .menubar .icon-btn.tool-plus,
-html[data-skin="apple"] .menubar .icon-btn.tool-plus:hover {
-  color: var(--accent-text); border-radius: 7px; box-shadow: var(--shadow-sm);
+html[data-skin="apple"] .menubar .icon-btn { border-radius: var(--radius); color: var(--text-2); }
+html[data-skin="apple"] .menubar .icon-btn:hover { background: var(--panel-3); color: var(--text); }
+/* 新建按钮退中性：蓝焦点只留选中态与主操作，与 FileMap / CommandMap 一致 */
+html[data-skin="apple"] .icon-btn.tool-plus {
+  border-radius: var(--radius); background: transparent;
+  border-color: transparent; color: var(--text-2); box-shadow: none;
 }
+html[data-skin="apple"] .icon-btn.tool-plus:hover { background: var(--panel-3); color: var(--text); }
 html[data-skin="apple"] .app-summary { color: var(--text-3); }
 
 /* ============================================================
-   6. 左栏：搜索框 / 范围胶囊 / 导航树 / 活动会话卡
+   6. 左栏：深一档无边框搜索 / 范围滑动胶囊 / 通铺树 / 活动会话
    ============================================================ */
+html[data-skin="apple"] .sidebar { padding: 12px 10px; gap: 5px; }
 html[data-skin="apple"] .search-box {
-  border-radius: 9px; background: var(--bg-2);
-  transition: border-color 140ms cubic-bezier(.2,.9,.25,1), box-shadow 140ms cubic-bezier(.2,.9,.25,1);
+  border-radius: var(--radius-lg); background: var(--search-bg); border-color: transparent;
+  transition: box-shadow 150ms var(--spring);
 }
 html[data-skin="apple"] .search-box:focus-within {
-  border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: transparent; box-shadow: 0 0 0 3px rgba(120,120,128,.16);
 }
-html[data-skin="apple"] .search-ic { color: var(--accent); }
-html[data-skin="apple"] .side-label { font-weight: 700; letter-spacing: .01em; }
-html[data-skin="apple"] .chip { border-radius: 999px; }
-html[data-skin="apple"] .chip.active { box-shadow: var(--shadow-sm); }
-html[data-skin="apple"] .tree-scroll { border-radius: 9px; background: var(--nav-tree-bg); }
-html[data-skin="apple"] .tree-node { border-radius: 6px; }
+html[data-skin="apple"] .search-ic { color: var(--text-2); }
+html[data-skin="apple"] .search-clear { color: var(--text-3); }
+html[data-skin="apple"] .check-row input { accent-color: var(--accent); }
+html[data-skin="apple"] .side-label { font-weight: 600; margin: 6px 2px 2px; }
+html[data-skin="apple"] .nav-hint { line-height: 1.45; padding: 2px 2px 4px; }
+/* 范围胶囊：选中态 Apple 蓝实底反色；JS 就位后由单个蓝色滑块承载，跨项平滑滑动 */
+html[data-skin="apple"] .scope-chips {
+  position: relative; gap: 4px; padding: 4px; margin: 0 0 2px;
+  background: var(--search-bg); border-radius: var(--radius-lg);
+}
+html[data-skin="apple"] .chip {
+  position: relative; border-radius: 999px; border-color: transparent;
+  background: transparent; color: var(--text-2); padding: 3px 9px; line-height: 1.35;
+}
+html[data-skin="apple"] .chip:hover { background: var(--panel-3); color: var(--text); }
+html[data-skin="apple"] .chip.active {
+  background: var(--accent); border-color: var(--accent); color: var(--accent-text);
+  font-weight: 600; box-shadow: none;
+}
+html[data-skin="apple"] .scope-chips.has-pill .chip { z-index: 1; }
+html[data-skin="apple"] .scope-chips.has-pill .chip.active {
+  background: transparent; border-color: transparent;
+}
+html[data-skin="apple"] .scope-chips.has-pill .chip.active:hover { color: var(--accent-text); }
+html[data-skin="apple"] .chip-pill {
+  position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 0;
+  border-radius: 999px; background: var(--accent); opacity: 0; pointer-events: none;
+  transition: left 240ms var(--spring-bounce), top 240ms var(--spring-bounce),
+              width 240ms var(--spring-bounce), height 240ms var(--spring-bounce),
+              opacity 120ms linear;
+}
+html[data-skin="apple"] .scope-chips.has-pill .chip-pill.ready { opacity: 1; }
+/* 树直接铺在侧栏上：去边框、去圆角盒子、去内边距 */
+html[data-skin="apple"] .tree-scroll {
+  background: transparent; border: 0; border-radius: 0; padding: 2px 0; margin-top: 2px;
+}
+html[data-skin="apple"] .tree-node { border-radius: var(--radius); }
 html[data-skin="apple"] .tree-node.active {
-  background: var(--accent); color: var(--accent-text); font-weight: 600;
-  box-shadow: var(--shadow-sm);
+  background: var(--accent); color: var(--accent-text); font-weight: 600; box-shadow: none;
 }
-html[data-skin="apple"] .tree-node.active .tn-ic { color: var(--accent-text); }
+html[data-skin="apple"] .tree-node.active .tn-ic,
+html[data-skin="apple"] .tree-node.active .tn-label,
+html[data-skin="apple"] .tree-node.active .tn-ic .ic,
+html[data-skin="apple"] .tree-node.active .tn-ic svg,
+html[data-skin="apple"] .tree-node.active[data-kind] .tn-ic,
+html[data-skin="apple"] .tree-node.active .tw { color: var(--accent-text); }
+html[data-skin="apple"] .tree-node.active .tn-count {
+  background: rgba(255, 255, 255, .22); color: var(--accent-text);
+  border-radius: 999px; padding: 0 5px; font-weight: 600;
+}
+html[data-skin="apple"] .tree-node.active .tn-edit { color: var(--accent-text); }
+html[data-skin="apple"] .tree-node.active .tn-edit:hover { background: rgba(255,255,255,.22); color: var(--accent-text); }
 html[data-skin="apple"] .tree-node:hover:not(.active) { background: var(--panel-3); }
-html[data-skin="apple"] .session-card { border-radius: 8px; background: var(--panel-2); }
+html[data-skin="apple"] .tree-node[data-kind="tag"] .tn-ic,
+html[data-skin="apple"] .tree-node[data-kind="setgroup"] .tn-ic { color: var(--amber); }
+html[data-skin="apple"] .tree-node[data-kind="set"] .tn-ic { color: var(--accent); }
+html[data-skin="apple"] .tree-node[data-kind="smart"] .tn-ic { color: var(--green); }
+/* 活动会话卡：选中＝Apple 蓝实底反白，按钮与状态点同步反白 */
+html[data-skin="apple"] .session-card {
+  border-radius: var(--radius); border: 1px solid var(--line-soft); background: var(--panel-2);
+}
+html[data-skin="apple"] .session-card:hover { border-color: var(--line); }
 html[data-skin="apple"] .session-card.active {
-  border-color: var(--accent); background: var(--accent-soft);
-  box-shadow: inset 2px 0 0 var(--accent);
+  border-color: var(--accent); background: var(--accent); color: var(--accent-text); box-shadow: none;
+}
+html[data-skin="apple"] .session-card.active .sc-name,
+html[data-skin="apple"] .session-card.active .sc-x,
+html[data-skin="apple"] .session-card.active .mini-btn { color: var(--accent-text); }
+html[data-skin="apple"] .session-card.active .mini-btn:hover {
+  background: rgba(255,255,255,.22); border-color: transparent; color: var(--accent-text);
+}
+html[data-skin="apple"] .session-card.active .state-dot {
+  background: var(--accent-text); box-shadow: none;
 }
 
 /* ============================================================
-   7. 中栏：主机卡片 / 状态点 / 终端会话 / 快捷命令抽屉
+   7. 中栏：主机列表整行通铺，选中＝Apple 蓝平色带反白
    ============================================================ */
-html[data-skin="apple"] .host-card { border-radius: 10px; }
-html[data-skin="apple"] .host-card:hover { background: var(--panel-card-hover); border-color: var(--line); }
+html[data-skin="apple"] .col-head { padding: 10px 12px 8px; }
+html[data-skin="apple"] .hostcol > .col-head,
+html[data-skin="apple"] .hostcol > .search-box { background: var(--glass-bar); }
+html[data-skin="apple"] .host-list { padding: 4px 0; }
+html[data-skin="apple"] .host-card {
+  border-radius: 0; border: 0; border-bottom: 1px solid var(--line-soft);
+  background: transparent; padding: 8px 10px; margin-bottom: 0;
+}
+html[data-skin="apple"] .host-card:hover {
+  background: var(--panel-card-hover); border-color: var(--line-soft);
+}
 html[data-skin="apple"] .host-card.selected {
-  background: var(--accent); border-color: var(--accent); color: var(--accent-text);
-  box-shadow: var(--shadow-sm);
+  background: var(--accent); border-color: var(--accent);
+  color: var(--accent-text); box-shadow: none;
 }
 html[data-skin="apple"] .host-card.selected .hc-name,
-html[data-skin="apple"] .host-card.selected .hc-target { color: var(--accent-text); }
-html[data-skin="apple"] .host-card .c-more { border-radius: 6px; }
+html[data-skin="apple"] .host-card.selected .hc-target,
+html[data-skin="apple"] .host-card.selected .muted { color: var(--accent-text); }
+html[data-skin="apple"] .host-card.selected .hc-target { opacity: .82; }
+html[data-skin="apple"] .host-card.selected .hc-name { font-weight: 700; }
+/* 蓝底上的标签图标砖与更多按钮全部反白，避免深图标压蓝看不见 */
+html[data-skin="apple"] .host-card.selected .hc-meta .pic,
+html[data-skin="apple"] .host-card.selected .hc-meta .ic,
+html[data-skin="apple"] .host-card.selected .hc-meta svg { color: var(--accent-text); }
+html[data-skin="apple"] .host-card.selected .state-dot { background: var(--accent-text); box-shadow: none; }
+html[data-skin="apple"] .host-card .c-more { border-radius: var(--radius); }
 html[data-skin="apple"] .host-card:hover .c-more,
 html[data-skin="apple"] .host-card.selected .c-more { color: var(--accent-text); }
+html[data-skin="apple"] .host-card.selected .c-more:hover { background: rgba(255,255,255,.22); }
+html[data-skin="apple"] .host-empty { padding: 18px 12px; text-align: center; line-height: 1.7; }
 html[data-skin="apple"] .state-dot { box-shadow: inset 0 0 0 1px var(--line-strong); }
 html[data-skin="apple"] .state-dot.connected { background: var(--green); }
 html[data-skin="apple"] .state-dot.connecting { background: var(--amber); }
 html[data-skin="apple"] .state-dot.failed { background: var(--red); }
-html[data-skin="apple"] .session-tab { border-radius: 7px 7px 0 0; }
-html[data-skin="apple"] .session-tab.active { box-shadow: inset 0 -2px 0 var(--accent); }
-html[data-skin="apple"] .term-stack { background: var(--code-bg); }
+/* 终端会话 tab：底部 Apple 蓝指示线，与 FileMap tab 语言一致 */
+html[data-skin="apple"] .session-tab { border-radius: 0; }
+html[data-skin="apple"] .session-tab.active {
+  background: var(--bg); color: var(--text); border-color: var(--line);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+html[data-skin="apple"] .session-tab .st-x { color: var(--text-3); }
+html[data-skin="apple"] .term-head { min-height: 34px; }
+html[data-skin="apple"] .term-name { font-size: 13px; }
 html[data-skin="apple"] .pill { border-radius: 999px; }
-html[data-skin="apple"] .pill:hover { background: var(--accent-soft); border-color: var(--accent-line); }
+html[data-skin="apple"] .pill:hover { background: var(--panel-3); border-color: var(--line); }
 html[data-skin="apple"] .pill.risk { border-color: var(--red); color: var(--red); background: var(--red-soft); }
-html[data-skin="apple"] .input-row textarea { border-radius: 9px; background: var(--panel-2); }
+html[data-skin="apple"] .input-row textarea {
+  border-radius: var(--radius); background: var(--panel-2); border-color: var(--line);
+}
 html[data-skin="apple"] .input-row textarea:focus {
-  border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: transparent; box-shadow: 0 0 0 3px var(--accent-soft);
 }
 html[data-skin="apple"] .prompt { color: var(--green); }
 html[data-skin="apple"] .risk-hint { color: var(--amber); }
 html[data-skin="apple"] .target-chip {
   border-radius: 999px; background: var(--panel-3); padding: 2px 8px; color: var(--text-2);
 }
-html[data-skin="apple"] .safety-bar { border-radius: 8px; background: var(--red-soft); }
+html[data-skin="apple"] .safety-bar {
+  border-radius: 0; background: var(--red-soft); border-top-color: var(--red);
+}
+html[data-skin="apple"] .empty-state { color: var(--text-3); }
 
 /* ============================================================
-   8. 右栏：详情卡片 / 统计 / 代码预览
+   8. 右栏：详情 / 统计 / 代码预览 排布舒展
    ============================================================ */
-html[data-skin="apple"] .card,
-html[data-skin="apple"] .stat { border-radius: var(--radius-lg); background: var(--panel-card); }
-html[data-skin="apple"] .stat-num { color: var(--accent); letter-spacing: -.02em; }
-html[data-skin="apple"] .code-preview { border-radius: 9px; background: var(--code-bg); }
-html[data-skin="apple"] .meta-status { border-radius: 999px; background: var(--panel-3); padding: 2px 8px; }
+html[data-skin="apple"] .detailcol .col-head { padding: 10px 12px 8px; }
+html[data-skin="apple"] .detailcol .col-head .mini-btn { border-color: transparent; background: transparent; }
+html[data-skin="apple"] .page { padding: 18px 20px; gap: 14px; }
+html[data-skin="apple"] .detail-card { padding: 18px 20px; }
+html[data-skin="apple"] .detail-header { gap: 10px; }
+html[data-skin="apple"] .card { padding: 16px 18px; }
+html[data-skin="apple"] .stat { border-radius: var(--radius); padding: 12px 10px; }
+html[data-skin="apple"] .stat-num { color: var(--accent); }
+html[data-skin="apple"] .code-preview {
+  border-radius: var(--radius-lg); border-color: var(--line-soft);
+  background: var(--code-bg);
+  font-family: "SF Mono", "Cascadia Mono", Consolas, monospace;
+  font-size: 12px; line-height: 1.6;
+}
+html[data-skin="apple"] .meta-grid { font-size: 11px; line-height: 1.7; }
+html[data-skin="apple"] .meta-status {
+  border-radius: 999px; background: var(--green-soft); border-color: transparent;
+  color: var(--green); padding: 2px 8px;
+}
 
 /* ============================================================
-   9. 菜单 / 选择器：macOS 原生菜单质感
+   9. 菜单 / 选择器：macOS 原生菜单（无描边 + 投影 + 渐隐分隔线）
    ============================================================ */
 html[data-skin="apple"] .dropdown,
-html[data-skin="apple"] .context-menu { padding: 5px; transform-origin: top left; }
-html[data-skin="apple"][data-theme="light"] .dropdown,
-html[data-skin="apple"][data-theme="light"] .context-menu { border-color: rgba(0,0,0,.08); }
-html[data-skin="apple"][data-theme="dark"]  .dropdown,
-html[data-skin="apple"][data-theme="dark"]  .context-menu { border-color: rgba(255,255,255,.13); }
-html[data-skin="apple"] .menu-item { height: 28px; padding: 0 10px; border-radius: 6px; font-weight: 500; }
+html[data-skin="apple"] .context-menu {
+  padding: 5px; border-radius: var(--radius-lg); border: 0; transform-origin: top left;
+}
+html[data-skin="apple"] .menu-item {
+  height: 28px; padding: 0 10px; border-radius: var(--radius); gap: 9px; font-weight: 500;
+}
 html[data-skin="apple"] .menu-item:hover {
   background: var(--accent); color: var(--accent-text);
 }
 html[data-skin="apple"] .menu-item:hover .mi-ic,
-html[data-skin="apple"] .menu-item:hover .shortcut,
-html[data-skin="apple"] .menu-item:hover .mi-check { color: var(--accent-text); }
+html[data-skin="apple"] .menu-item:hover .shortcut { color: var(--accent-text); opacity: .82; }
 html[data-skin="apple"] .menu-item .mi-ic { width: 17px; color: var(--text-2); }
 html[data-skin="apple"] .menu-item .shortcut { color: var(--text-3); font-weight: 400; }
 html[data-skin="apple"] .menu-item .mi-check { color: var(--accent); font-weight: 700; }
+html[data-skin="apple"] .menu-item:hover .mi-check { color: var(--accent-text); }
 html[data-skin="apple"] .menu-sep {
   height: 1px; margin: 5px 8px;
   background: linear-gradient(90deg, transparent, var(--line-strong) 12%, var(--line-strong) 88%, transparent);
 }
+html[data-skin="apple"] .sess-pick { border-radius: var(--radius); }
+html[data-skin="apple"] .sess-pick:hover { border-color: var(--accent-line); background: var(--accent-soft); }
 
 /* ============================================================
-   10. 图标：SF Symbols 观感（仅视觉，SVG path/DOM 不变）
+   10. 图标：SF Symbols 观感（仅视觉，SVG path / DOM 不变）
    ============================================================ */
 html[data-skin="apple"] .ic svg {
   stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round;
 }
-html[data-skin="apple"] .brand-mark svg { stroke-width: 2; }
 
 /* ============================================================
-   11. 控件细部 / 对话框 / toast / 滚动条
+   11. 控件：纯色主按钮 / 实线 ghost / 输入聚焦 / toast
    ============================================================ */
 html[data-skin="apple"] .btn,
-html[data-skin="apple"] .mini-btn,
+html[data-skin="apple"] .mini-btn { border-radius: var(--radius); }
+html[data-skin="apple"] .btn.primary {
+  background: var(--accent); border-color: transparent; color: var(--accent-text);
+  box-shadow: none;
+}
+html[data-skin="apple"] .btn.primary:hover { background: var(--accent-hover); }
+html[data-skin="apple"] .btn.danger,
+html[data-skin="apple"] .link.danger { color: var(--red); }
+html[data-skin="apple"] .link { border-radius: var(--radius); }
 html[data-skin="apple"] .field input,
 html[data-skin="apple"] .field textarea,
-html[data-skin="apple"] .field select { border-radius: 8px; }
-html[data-skin="apple"] .btn.primary { box-shadow: var(--shadow-sm); }
-html[data-skin="apple"] .link { border-radius: 6px; }
+html[data-skin="apple"] .field select { border-radius: var(--radius); }
 html[data-skin="apple"] .field input:focus,
-html[data-skin="apple"] .field textarea:focus {
-  border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft);
+html[data-skin="apple"] .field textarea:focus,
+html[data-skin="apple"] .field select:focus {
+  border-color: transparent; box-shadow: 0 0 0 3px var(--accent-soft);
 }
-html[data-skin="apple"] .modal { border-radius: 14px; }
-html[data-skin="apple"] .modal-actions .btn { border-radius: 8px; }
-html[data-skin="apple"] .toast { border-radius: 11px; font-weight: 500; }
+html[data-skin="apple"] .modal { border-radius: var(--radius-lg); border-color: transparent; padding: 20px 22px; }
+html[data-skin="apple"] .modal h3 { font-size: 16px; font-weight: 700; }
+html[data-skin="apple"] .modal-actions .btn { border-radius: var(--radius); }
+html[data-skin="apple"] .toast {
+  border-radius: var(--radius-lg); font-weight: 500; border-color: transparent;
+  border-left: 3px solid var(--accent);
+}
+html[data-skin="apple"] .toast.warn { border-left-color: var(--amber); }
+html[data-skin="apple"] .toast.error { border-left-color: var(--red); }
 
 /* Apple 细滚动条 */
-html[data-skin="apple"] ::-webkit-scrollbar { width: 9px; height: 9px; }
+html[data-skin="apple"] ::-webkit-scrollbar { width: 8px; height: 8px; }
 html[data-skin="apple"] ::-webkit-scrollbar-thumb {
   background: var(--line-strong); border-radius: 999px;
   border: 2px solid transparent; background-clip: padding-box;
 }
+html[data-skin="apple"] ::-webkit-scrollbar-track { background: transparent; }
+
+/* 键盘可达：仅键盘触发的聚焦环 */
+html[data-skin="apple"] button:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
 
 /* ============================================================
-   12. 可访问性：减弱动效 / 减弱透明
+   12. 可访问性：减弱动效（栏位已实色，无需透明降级块）
    ============================================================ */
 @media (prefers-reduced-motion: reduce) {
   html[data-skin="apple"] * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
@@ -288,18 +488,6 @@ html[data-skin="apple"] ::-webkit-scrollbar-thumb {
   html[data-skin="apple"] .btn:active,
   html[data-skin="apple"] .mini-btn:active,
   html[data-skin="apple"] .chip:active,
-  html[data-skin="apple"] .pill:active { transform: none; }
-}
-@media (prefers-reduced-transparency: reduce) {
-  html[data-skin="apple"] .menubar,
-  html[data-skin="apple"] .sidebar,
-  html[data-skin="apple"] .term-head,
-  html[data-skin="apple"] .drawer,
-  html[data-skin="apple"] .input-bar,
-  html[data-skin="apple"] .statusbar,
-  html[data-skin="apple"] .dropdown,
-  html[data-skin="apple"] .context-menu,
-  html[data-skin="apple"] .submenu,
-  html[data-skin="apple"] .modal,
-  html[data-skin="apple"] .toast { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--panel); }
+  html[data-skin="apple"] .pill:active,
+  html[data-skin="apple"] .menu-item:active { transform: none; }
 }

@@ -194,6 +194,29 @@ def main():
     )
     window.events.closing += on_closing
 
+    def _bind_native_drag_invoker():
+        """WinForms STA UI 线程就绪后注入 UI 线程调度器，供原生 CF_HDROP 拖出使用。
+
+        OLE DoDragDrop 必须运行在拥有前台窗口的 STA 线程上才能 SetCapture 接管
+        用户按住的鼠标；后台线程调用会立刻结束拖放，表现为「拖不动」。
+        before_show 在 winforms.create_window 的 STA 线程内触发，此处拿到的
+        BrowserForm 正是前台窗口，BeginInvoke 可把 DoDragDrop 排到该线程。
+        """
+        try:
+            import clr  # noqa: F401
+            clr.AddReference("System.Windows.Forms")
+            from System import Action
+            from webview.platforms import winforms
+            form = winforms.BrowserView.instances.get(window.uid)
+            if form is None:
+                return
+            _ = form.Handle  # 确保原生句柄已创建，BeginInvoke 可用
+            api.set_ui_invoker(lambda fn: form.BeginInvoke(Action(fn)))
+        except Exception:
+            pass
+
+    window.events.before_show += _bind_native_drag_invoker
+
     # 桥接注入不依赖 loaded/shown 事件（edgechromium 下 loaded 不保证触发）：
     # create_window 已返回 window 对象，此处同步装配回调；前端 app.js 在
     # pywebviewready 后才调用 api，注入必然早于第一次业务调用。

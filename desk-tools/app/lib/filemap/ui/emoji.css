@@ -1,0 +1,69 @@
+/* FileMap Emoji 图标风格（纯视觉覆盖层）
+   启用条件：html[data-emoji="1"]；与 data-skin / data-theme 正交。
+   只切换图标与去掉文件夹图标外框，不改 DOM 结构、布局与交互。 */
+
+.emoji-glyph {
+  display: none;
+  font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+  line-height: 1; font-style: normal; vertical-align: middle;
+  white-space: nowrap; -webkit-font-smoothing: antialiased;
+}
+html[data-emoji="1"] .emoji-glyph { display: inline-block; }
+/* 文本字形（非彩色 emoji）继承前景色，保证在强调色实底上反白可读 */
+html[data-emoji="1"] .emoji-glyph.e-text { color: inherit; }
+html[data-emoji="1"] .file-list .row { color: var(--text); }
+
+/* 隐藏线性 SVG，显示对应 emoji（右侧信息栏 #infoPane 除外，保持原样） */
+html[data-emoji="1"] .ic svg,
+html[data-emoji="1"] .nb-ic > svg,
+html[data-emoji="1"] .filter-adv > svg,
+html[data-emoji="1"] .sb-sort-ic > svg { display: none !important; }
+html[data-emoji="1"] #infoPane .ic svg { display: block !important; }
+
+/* 通用工具栏 / 菜单 / 侧栏图标字号 */
+html[data-emoji="1"] .ic .e-ic { font-size: 14px; }
+html[data-emoji="1"] .menubar .brand-mark .ic .e-ic { font-size: 16px; }
+html[data-emoji="1"] .sidebar-label .tw .e-ic { font-size: 9px; }
+html[data-emoji="1"] .sidebar-label .lb-ic .e-ic { font-size: 14px; }
+html[data-emoji="1"] .sidebar-label .sec-add .e-ic { font-size: 11px; }
+html[data-emoji="1"] .sidebar-search .ss-ic .e-ic { font-size: 12px; }
+html[data-emoji="1"] .ss-clear .e-ic { font-size: 10px; }
+html[data-emoji="1"] .place .pic .e-ic { font-size: 14px; }
+html[data-emoji="1"] .nb-ic .e-ic { font-size: 15px; }
+html[data-emoji="1"] .view-seg .e-ic { font-size: 14px; }
+html[data-emoji="1"] .filter-ic .e-ic { font-size: 12px; }
+html[data-emoji="1"] .clear-filter .e-ic { font-size: 10px; }
+html[data-emoji="1"] .filter-scope .e-ic { font-size: 12px; }
+html[data-emoji="1"] .tab .tab-x .e-ic,
+html[data-emoji="1"] .tab .tab-lock .e-ic { font-size: 10px; }
+html[data-emoji="1"] .tab-add .e-ic { font-size: 12px; }
+html[data-emoji="1"] .addr-btn .e-ic { font-size: 13px; }
+html[data-emoji="1"] .crumb-caret .e-ic,
+html[data-emoji="1"] .crumb-sep .e-ic { font-size: 9px; }
+html[data-emoji="1"] .hidden-toggle .e-ic { font-size: 12px; }
+html[data-emoji="1"] .context-menu .mi-ic .e-ic { font-size: 13px; width: 16px; text-align: center; }
+
+/* 文件行：去掉彩色类型砖与文件夹外框，直接显示裸 emoji */
+html[data-emoji="1"] .fico .ic,
+html[data-emoji="1"] .fico .type-badge { display: none !important; }
+html[data-emoji="1"] .fico {
+  background: none !important; border: 0 !important;
+  box-shadow: none !important; color: inherit !important; opacity: 1 !important;
+}
+html[data-emoji="1"] .fico .emoji-file { font-size: 17px; }
+html[data-emoji="1"] .file-list.grid-view .fico .emoji-file { font-size: 26px; }
+html[data-emoji="1"] .file-list.gallery-view .fico .emoji-file { font-size: 32px; }
+
+/* Tab 文件夹图标：去掉彩色圆角外框，只保留裸 emoji */
+html[data-emoji="1"] .tab .tab-fav {
+  width: auto; height: auto; flex: 0 0 auto; padding: 0;
+  border: 0 !important; border-radius: 0; background: none !important;
+  box-shadow: none !important; color: inherit !important;
+}
+html[data-emoji="1"] .tab .tab-fav .emoji-glyph { font-size: 15px; }
+html[data-emoji="1"] .tab .tab-virtual .emoji-glyph { font-size: 13px; }
+
+/* 快速查看 / 空状态（右侧信息栏 #infoPane 图标不参与 emoji 替换） */
+html[data-emoji="1"] .quicklook-host .ql-ico .e-ic { font-size: 34px; }
+html[data-emoji="1"] .empty-state .big .e-ic { font-size: 32px; }
+html[data-emoji="1"] #infoPane .emoji-glyph { display: none !important; }

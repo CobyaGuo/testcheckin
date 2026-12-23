@@ -1418,14 +1418,19 @@ html[data-skin="apple"] .info-pane {
   background: var(--glass-sub); border-left: 1px solid var(--line);
   padding: 16px; scrollbar-width: thin;
 }
+/* 折角文档图标：无外框，分色与列表后缀徽章完全同源 */
 html[data-skin="apple"] .ip-hero {
-  background: var(--code-bg);
-  border: 1px solid var(--line-soft);
+  --ip-paper: #ffffff; --ip-fold: #ececf2; --ip-rule: #e5e5ea;
 }
-html[data-skin="apple"] .ip-hero-ic {
-  background: var(--panel-3);
-  color: var(--accent); border: 1px solid var(--line-soft);
+html[data-skin="apple"][data-theme="dark"] .ip-hero {
+  --ip-paper: #35353a; --ip-fold: #44444a; --ip-rule: #4a4a52;
 }
+html[data-skin="apple"] .ip-doc-ic.k-green  { --ip-kind: var(--badge-green); }
+html[data-skin="apple"] .ip-doc-ic.k-orange { --ip-kind: var(--badge-orange); }
+html[data-skin="apple"] .ip-doc-ic.k-blue   { --ip-kind: var(--badge-blue); }
+html[data-skin="apple"] .ip-doc-ic.k-red    { --ip-kind: var(--badge-red); }
+html[data-skin="apple"] .ip-doc-ic.k-purple { --ip-kind: var(--badge-purple); }
+html[data-skin="apple"] .ip-doc-ic.k-gray   { --ip-kind: var(--badge-gray); }
 html[data-skin="apple"] .ip-name { font-size: 13.5px; letter-spacing: -.01em; }
 html[data-skin="apple"] .ip-card {
   background: var(--panel); border: 1px solid var(--line-soft);
@@ -1434,7 +1439,12 @@ html[data-skin="apple"] .ip-card {
 html[data-skin="apple"] .ip-card h5 { font-weight: 600; }
 html[data-skin="apple"] .ip-kv dd { font-weight: 600; }
 html[data-skin="apple"] .ip-tag { background: var(--accent-soft); color: var(--text); }
+html[data-skin="apple"] .ip-fav-badge { color: var(--accent); }
+html[data-skin="apple"] .ip-add { font-weight: 600; }
+html[data-skin="apple"] .ip-set { background: var(--panel-2); border-radius: 999px; }
+html[data-skin="apple"] .ip-set:hover { background: var(--accent-soft); }
 html[data-skin="apple"] .ip-btn {
+  height: 30px; border-radius: 7px;
   transition: background .14s ease, transform .14s ease;
 }
 html[data-skin="apple"] .ip-btn:hover { background: var(--panel-3); }
@@ -1464,12 +1474,7 @@ html[data-skin="apple"] .info-pane { border-left: 1px solid var(--line); }
 html[data-skin="apple"] .ip-card {
   background: transparent; border: 1px solid var(--line-soft); box-shadow: none;
 }
-html[data-skin="apple"] .ip-hero {
-  background: var(--code-bg); border: 1px solid var(--line-soft); box-shadow: none;
-}
-html[data-skin="apple"] .ip-hero-ic {
-  background: var(--panel-3); border: 1px solid var(--line-soft); color: var(--accent);
-}
+/* 折角文档图标无外框，详见第 23 节 */
 html[data-skin="apple"] .grouphead { background: var(--glass-sub); }
 html[data-skin="apple"] .file-list.grid-view .grouphead { background: transparent; }
 

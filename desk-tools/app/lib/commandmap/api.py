@@ -11,7 +11,7 @@
   connect 供本地测试订阅，emit 同时触发本地订阅 + 注入的前端回调。
 
 数据层使用纯 Python 模块：config / runner / common / exportdoc；
-模块内不 import 任何 PySide6 / shiboken 符号。
+全工程不依赖 Qt，模块内不 import 任何 GUI 框架符号。
 """
 import base64
 import json
@@ -33,9 +33,8 @@ from .common import (
 )
 from .config import fmt_elapsed
 
-# 注意：exportdoc / common.targets / common.fields 内部会触发 common/__init__.py
-# 的 Qt 图标模块导入；这些能力只在对应方法用到时才惰性加载，避免 api 模块
-# 在无 PySide6 的离线测试环境里被无关依赖拖垮（与 filemap 的惰性导入一致）。
+# 注意：exportdoc / common.targets / common.fields 按需惰性加载，
+# 保持 api 模块导入轻量（与 filemap 的惰性导入一致）。
 
 
 def _open_target(target):
@@ -274,8 +273,7 @@ class Api:
 
     @Slot(int, result=str)
     def setFontScale(self, value):
-        # 档位范围与 lib.common.access.clamp_font_scale 一致（-4 ~ +8），
-        # 但这里内联实现，避免为一次夹紧而触发 common/__init__ 的 Qt 图标导入。
+        # 档位范围 -4 ~ +8（与 sshmap.api.clamp_font_scale 一致）。
         try:
             scale = int(value)
         except (TypeError, ValueError):

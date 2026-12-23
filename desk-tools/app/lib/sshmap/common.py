@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 # 本模块是纯数据/算法底座，不依赖任何 GUI 框架，
-# 可在无 PySide6 的离线测试环境直接导入。
+# 可在离线测试环境直接导入。
 
 try:
     from ..common.logfile import DEFAULT_LOG_MAX_BYTES, RotatingLogFile
