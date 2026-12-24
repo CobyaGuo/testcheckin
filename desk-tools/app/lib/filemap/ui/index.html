@@ -26,6 +26,7 @@
 })();
 </script>
 <link rel="stylesheet" href="../../ui-common/theme.css">
+<link rel="stylesheet" href="../../ui-common/vendor/xterm.min.css">
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="apple.css">
 <link rel="stylesheet" href="emoji.css">
@@ -222,6 +223,43 @@
     <aside class="info-pane" id="infoPane" aria-label="文件信息栏"></aside>
   </div>
 
+  <!-- 底部多 Tab 面板：命令 Console / 搜索结果 / 任务 / 操作记录（默认收起，按需展开） -->
+  <section class="bottom-panel" id="bottomPanel" aria-label="底部面板" hidden>
+    <div class="bp-resizer" id="bpResizer" title="拖动调整高度"></div>
+    <div class="bp-tabbar" id="bpTabbar">
+      <button class="bp-tab on" data-tab="search">搜索结果 <span class="bp-badge" id="bpSearchBadge" hidden></span></button>
+      <button class="bp-tab" data-tab="jobs">任务 <span class="bp-badge" id="bpJobsBadge" hidden></span></button>
+      <button class="bp-tab" data-tab="history">操作记录 <span class="bp-badge" id="bpHistoryBadge" hidden></span></button>
+      <button class="bp-tab" data-tab="console">命令 Console <span class="bp-dot" id="bpCmdDot" hidden></span></button>
+      <div class="bp-acts" id="bpActs"></div>
+    </div>
+    <div class="bp-body" data-body="search">
+      <div class="bp-searchbar" id="bpSearchBar"></div>
+      <div class="bp-list" id="searchResults"></div>
+    </div>
+    <div class="bp-body" data-body="jobs"><div class="bp-list" id="jobList"></div></div>
+    <div class="bp-body" data-body="history"><div class="bp-list" id="opLogList"></div></div>
+    <div class="bp-body" data-body="console">
+      <div class="bp-console-bar" id="termBar">
+        <span class="term-shell" id="termShellLabel">终端未启动</span>
+        <button class="bp-btn" data-bp="syncCwd" title="将终端切换到当前栏目录">同步目录</button>
+        <select class="bp-select" id="termShellSelect" title="切换交互终端 Shell" aria-label="交互终端 Shell">
+          <option value="gitbash">Git Bash</option>
+          <option value="cmd">CMD</option>
+          <option value="powershell">PowerShell</option>
+        </select>
+        <button class="bp-btn" data-bp="interruptTerm" id="termIntBtn" title="发送 Ctrl+C 中断当前命令">中断</button>
+        <button class="bp-btn" data-bp="copyTerm" title="复制终端全部输出">复制</button>
+        <button class="bp-btn danger" data-bp="closeTerm" id="termCloseBtn" title="关闭终端并释放内存">关闭终端</button>
+      </div>
+      <div class="bp-console bp-term" id="consoleOutput"></div>
+    </div>
+    <div class="bp-foot">
+      <span id="bpFootInfo"></span><span class="bp-spacer"></span>
+      <span>拖动顶边调整高度 · Ctrl+` 开关 · Esc 收起</span>
+    </div>
+  </section>
+
   <!-- 底部单行状态栏：命令输入 + 临时状态 + 当前路径/磁盘/隐藏开关 -->
   <footer class="statusbar" id="statusbar">
     <div class="status-left">
@@ -230,8 +268,16 @@
       <input type="text" id="cmdInput" placeholder="输入 cd 路径 或系统命令（↑↓ 历史，Enter 执行）" aria-label="命令行" autocomplete="off">
     </div>
     <div class="status-right">
+      <span class="run-pill" id="runPill" hidden>
+        <span class="rp-spin"></span>
+        <span class="rp-name" id="rpName"></span>
+        <span class="rp-time" id="rpTime">0.0s</span>
+        <button class="rp-btn" id="rpStop">取消</button>
+        <button class="rp-btn" id="rpShow">输出</button>
+      </span>
       <span id="pathBadge" class="st-path" title="当前栏路径"></span>
       <span id="diskBadge" class="st-disk"></span>
+      <button class="hidden-toggle icon-only bp-toggle" id="bpToggle" title="打开底部面板 (Ctrl+`)" aria-label="打开底部面板" aria-pressed="false"><span data-ico="panelBottom"></span></button>
       <button class="hidden-toggle icon-only" id="hiddenToggle" title="显示隐藏文件 (Ctrl+.)" aria-label="显示隐藏文件"><span data-ico="eye"></span></button>
     </div>
   </footer>
@@ -259,6 +305,8 @@
 <div class="toast-host" id="toastHost"></div>
 
 <script src="../../ui-common/ui.js"></script>
+<script src="../../ui-common/vendor/xterm.min.js"></script>
+<script src="../../ui-common/vendor/xterm-addon-fit.min.js"></script>
 <script src="model.js"></script>
 <script src="menu-defs.js"></script>
 <script src="app.js"></script>

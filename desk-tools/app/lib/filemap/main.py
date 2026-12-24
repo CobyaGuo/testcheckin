@@ -122,9 +122,18 @@ def _set_window_icon(window, title, late=False):
         pass
 
 
-def _make_front_emit(window):
-    """构造后端 → 前端推送函数：调用前端 __fmEmit(signalName, argsJson)。"""
+def _make_front_emit(window, api):
+    """构造后端 → 前端推送函数：调用前端 __fmEmit(signalName, argsJson)。
+
+    termData 走非阻塞队列 + 前端 terminalPull 按帧拉取：evaluate_js 在 WebView2
+    后端是同步等待 JS 完成的，若在 ConPTY 读线程逐块调用会拖慢读线程、造成输出与
+    光标卡顿；其余低频信号保持原有推送方式。
+    """
     def emit(name, args):
+        if api.closing:
+            return False
+        if name == "termData":
+            return api.push_term_data(args)
         try:
             script = _JS_EMIT % (json.dumps(name), json.dumps(list(args), ensure_ascii=False))
             res = window.evaluate_js(script)
@@ -170,6 +179,11 @@ def main():
         pos_x = pos_y = None
 
     def on_closing():
+        # 最先置位：closing 运行在 WinForms STA UI 线程，后续 api.close() 会
+        # 关闭 PTY/取消在途命令并发出 termClosed/cmdStatus；若这些信号走
+        # window.evaluate_js（同步等 JS 回调回到同一 UI 线程）会永久死锁，
+        # 导致「点关闭无响应」。置位后所有前端推送跳过，只做本地资源清理。
+        api.mark_closing()
         # 关闭时由原生窗口读取真实几何（含最大化/还原态尺寸/位置）落盘，
         # 下次启动用同一份状态恢复；失败时保留上次存档。
         try:
@@ -220,7 +234,7 @@ def main():
     # 桥接注入不依赖 loaded/shown 事件（edgechromium 下 loaded 不保证触发）：
     # create_window 已返回 window 对象，此处同步装配回调；前端 app.js 在
     # pywebviewready 后才调用 api，注入必然早于第一次业务调用。
-    api.set_front_emit(_make_front_emit(window))
+    api.set_front_emit(_make_front_emit(window, api))
     api.set_dialog(_make_dialog(window))
 
     # 窗口图标：WinForms 句柄要等 start() 建好 Form 才有；shown 事件 + 多个
@@ -230,8 +244,10 @@ def main():
     except Exception:
         pass
     for delay in (0.4, 1.2, 3.0):
-        threading.Timer(delay, lambda: _set_window_icon(window, WINDOW_TITLE,
-                                                        late=True)).start()
+        t = threading.Timer(delay, lambda: _set_window_icon(window, WINDOW_TITLE,
+                                                            late=True))
+        t.daemon = True   # 关闭窗口时不让补刷图标的定时器拖住进程退出
+        t.start()
 
     # 强制 WebView2：gui='edgechromium' 不回退 MSHTML/IE 内核
     webview.start(gui="edgechromium", debug=False)

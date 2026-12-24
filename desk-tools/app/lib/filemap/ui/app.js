@@ -258,6 +258,12 @@
     _signalHandlers.jobProgress = onJobProgress;
     _signalHandlers.jobFinished = onJobFinished;
     _signalHandlers.jobResult = onJobResult;
+    _signalHandlers.cmdStatus = onCmdStatus;
+    _signalHandlers.cmdOutput = onCmdOutput;
+    _signalHandlers.cmdFinished = onCmdFinished;
+    _signalHandlers.termState = onTermState;
+    _signalHandlers.termData = onTermData;
+    _signalHandlers.termClosed = onTermClosed;
     _signalHandlers.toast = (m, l) => toast(m, l);
     // 标签/收藏/链接等数据中心变化：聚合 tab 必须重建条目，不能只重拉数据。
     _signalHandlers.storeChanged = () => scheduleChange('*', true);
@@ -379,11 +385,21 @@
       window.FMEmoji.set(uiCfg.emojiIcons === '1');
     }
     applyFontScale(uiCfg.fontScale || 100);
+    const bpHeight = Number(uiCfg.bpHeight);
+    if (bpHeight >= 140 && bpHeight <= 460) {
+      document.documentElement.style.setProperty('--bp-height', bpHeight + 'px');
+    }
     state.sidebarView = uiCfg.sidebarView === 'dir' ? 'dir' : 'fav';
     state.treeExpanded = parseBoolMap(uiCfg.treeExpanded);
     state.dirExpanded = parseBoolMap(uiCfg.dirExpanded);
     state.sectionCollapsed = parseBoolMap(uiCfg.sectionCollapsed);
     state.sidebarFilter = String(uiCfg.sidebarFilter || '');
+    state.osName = boot.osName || 'nt';
+    bp.termShellPref = ['gitbash', 'cmd', 'powershell'].includes(uiCfg.consoleShell)
+      ? uiCfg.consoleShell : 'gitbash';
+    bp.termShells = boot.consoleShells || {};
+    bp.termCloseOnHide = !!uiCfg.consoleCloseOnHide;
+    updateTermBar();
     state.splitRatio = Number((boot.window || {}).splitRatio) || .5;
     state.layout = uiCfg.layout === 'single' ? 'single' : 'dual';
     state.singleSide = uiCfg.singleSide === 1 || uiCfg.singleSide === '1' ? 1 : 0;
@@ -435,6 +451,7 @@
     renderAllTabBars();
     syncWatch();
     if (api.undoState) call('undoState').then(syncUndoState);
+    if (api.operationHistory) call('operationHistory').then(refreshOpLog);
     maybeOnboarding();
   }
 
@@ -1062,6 +1079,9 @@
       panes.dataset.layout = state.layout;
       panes.dataset.singleSide = String(state.singleSide);
     }
+    const ws = $('#workspace');
+    if (ws) ws.classList.toggle('single-layout', state.layout === 'single');
+    updateDisk();   // 单栏磁盘条为单行仪表，双栏恢复两行显示
     $$('.layout-seg-btn').forEach((b) => {
       const on = b.dataset.layout === state.layout;
       b.classList.toggle('active', on);
@@ -1583,8 +1603,12 @@
     const r = await call('diskCapacity', cur(state.active).path || boot.home);
     if (!r || !r.ok) return;
     const pct = Math.round(r.used * 100 / r.total);
-    $('#diskInfo').innerHTML =
-      `可用 ${esc(r.freeText)} / ${esc(r.totalText)}<div class="disk-bar"><i style="width:${pct}%"></i></div>`;
+    const single = state.layout === 'single';
+    $('#diskInfo').innerHTML = single
+      ? `<span class="dk-free">${esc(r.freeText)} / ${esc(r.totalText)}</span>` +
+        `<div class="disk-bar"><i style="width:${pct}%"></i></div>` +
+        `<span class="disk-pct">${pct}%</span>`
+      : `可用 ${esc(r.freeText)} / ${esc(r.totalText)}<div class="disk-bar"><i style="width:${pct}%"></i></div>`;
     $('#diskBadge').textContent = '已用 ' + pct + '%';
   }
 
@@ -1703,10 +1727,11 @@
       const d = await call('storeSnapshot'); applyData(d);
       return;
     }
-    // 作废旧筛选作业：否则上一次 listDir 发起的递归查询结果晚到会覆盖新列表
+    // 作废旧筛选作业：否则上一次递归查询结果晚到会覆盖新列表
     if (state.filterJobs) {
       Object.keys(state.filterJobs).forEach((j) => {
-        if (state.filterJobs[j] === idx) delete state.filterJobs[j];
+        const m = state.filterJobs[j];
+        if ((m && typeof m === 'object' ? m.idx : m) === idx) delete state.filterJobs[j];
       });
     }
     const p = cur(idx);
@@ -1725,20 +1750,20 @@
     p.entries = data.entries || [];
     p.filterResults = null;
     const q = (p.filter || '').trim().toLowerCase();
-    if (q && !(/[:()]|\bOR\b|\|\||[*?]/.test(q)) && !p.filterRec) {
-      renderList(idx, p.entries.filter(e => e.name.toLowerCase().includes(q)));
-    } else if (q) {
-      renderList(idx, []); applyFilter(idx);
-    } else {
-      renderList(idx, p.entries);
-    }
+    const advanced = /[:()]|\bOR\b|\|\||[*?]/.test(q);
+    // 递归/高级筛选命中可能来自子目录，不能冒充当前目录内容；结果统一进底部「搜索结果」Tab。
+    renderList(idx, q && !advanced && !p.filterRec
+      ? p.entries.filter(e => e.name.toLowerCase().includes(q)) : p.entries);
+    if (q && (advanced || p.filterRec)) applyFilter(idx);
     renderPathbar(idx, data.path);
     p.path = data.path;
     updateStatusDetail(idx);
     // 过滤时补一句筛选提示（updateStatusDetail 已写基础信息）
     if (q) {
       const st = $('[data-role="status"]', paneEl);
-      if (st) st.insertAdjacentHTML('beforeend', `<span class="ps-sub">· 筛选自 ${p.entries.length} 项</span>`);
+      if (st) st.insertAdjacentHTML('beforeend', advanced || p.filterRec
+        ? '<span class="ps-sub">· 递归/高级筛选结果见底部「搜索结果」</span>'
+        : `<span class="ps-sub">· 筛选自 ${p.entries.length} 项</span>`);
     }
     updateNavButtons(idx);
   }
@@ -1757,11 +1782,11 @@
     }
     const options = JSON.stringify({ recursive: !!p.filterRec, dirs: true, hidden: !!state.showHidden, max: 5000 });
     const r = await call('runQueryEx', q, JSON.stringify([p.path]), JSON.stringify(collectTags()), options);
-    if (r && r.empty) { renderList(idx, []); return; }
+    if (r && r.empty) { renderSearchResults([], q, p.path, false); return; }
     if (!r || !r.jobId) return;
-    // 结果回填到本栏（记录 job -> idx），返回真实目录时自动作废
+    // 结果回填到底部「搜索结果」Tab（记录 job -> 来源栏/条件），刷新或导航时自动作废
     state.filterJobs = state.filterJobs || {};
-    state.filterJobs[r.jobId] = idx;
+    state.filterJobs[r.jobId] = { idx, q, scope: p.path };
   }
 
   // 大目录窗口化：首屏只渲染 LIST_PAGE 行，滚动到底部再追加一页，避免万级
@@ -2430,19 +2455,25 @@
     playListFlip(flip);
   }
   function onJobResult(jobId, resultJson) {
-    // 统一过滤器结果回填
-    if (state.filterJobs && state.filterJobs[jobId] != null) {
-      const fi = state.filterJobs[jobId]; delete state.filterJobs[jobId];
+    // 底部「搜索结果」Tab（含高级搜索窗提交的结果）
+    if (bp.searchJobId === jobId) {
+      bp.searchJobId = null;
       let res; try { res = JSON.parse(resultJson); } catch (_) { return; }
+      renderSearchResults(res && res.entries ? res.entries : [], bp.searchQuery, bp.searchScope, !!(res && res.truncated));
+      return;
+    }
+    // 统一过滤器结果回填：进底部「搜索结果」，不覆盖目录列表，并保留相对路径区分同名文件
+    if (state.filterJobs && state.filterJobs[jobId] != null) {
+      const meta = state.filterJobs[jobId]; delete state.filterJobs[jobId];
+      let res; try { res = JSON.parse(resultJson); } catch (_) { return; }
+      const fi = meta && typeof meta === 'object' ? meta.idx : meta;
       const ftp = cur(fi);
       if (ftp && ftp.filter) {
         ftp.filterResults = (res && res.entries) || [];
-        if (fi === state.active) {
-          renderList(fi, ftp.filterResults);
-          updateStatusDetail(fi);
-          const st = $('[data-role="status"]', $(`.pane[data-side="${fi}"]`));
-          if (st) st.insertAdjacentHTML('beforeend', `<span class="ps-sub">· 筛选结果 ${ftp.filterResults.length} 项${ftp.filterRec ? '（含子目录）' : ''}</span>`);
-        }
+        renderSearchResults(ftp.filterResults,
+          (meta && typeof meta === 'object' && meta.q) || ftp.filter,
+          (meta && typeof meta === 'object' && meta.scope) || ftp.path,
+          !!(res && res.truncated));
       }
       return;
     }
@@ -3035,14 +3066,50 @@
     }
     return { name: fileName(paths[0]), path: paths[0], sizeText: '', mtimeText: '', ext: '' };
   }
+  function renderInfoFoot(e, sizeLabel) {
+    const host = $('#infoPane');
+    const foot = host && host.querySelector('.ip-foot');
+    if (!foot) return;
+    if (!e) {
+      foot.innerHTML = `<span>选中文件以查看详情</span>` +
+        `<span class="ipf-acts"><span class="ipf-sub">单栏信息</span></span>`;
+      return;
+    }
+    const name = e.name || fileName(e.path || '');
+    foot.innerHTML =
+      `<span class="ipf-name" title="${esc(name)}">${esc(name)}</span>` +
+      `<span class="ipf-sub">${esc(sizeLabel || '文件')}</span>` +
+      `<span class="ipf-acts">` +
+        `<button class="ipf-btn primary" type="button" data-ipact="open">打开</button>` +
+        `<button class="ipf-btn" type="button" data-ipact="view">速览</button>` +
+        `<button class="ipf-btn" type="button" data-ipact="rename">重命名</button>` +
+      `</span>`;
+  }
+  function infoScrollHost() {
+    const host = $('#infoPane');
+    if (!host) return null;
+    let scroll = host.querySelector('.ip-scroll');
+    if (!scroll) {
+      scroll = document.createElement('div');
+      scroll.className = 'ip-scroll';
+      host.appendChild(scroll);
+      const foot = document.createElement('div');
+      foot.className = 'ip-foot';
+      host.appendChild(foot);
+      host.dataset.foot = '1';
+    }
+    return scroll;
+  }
   function renderInfoPane() {
     const host = $('#infoPane');
     if (!host || state.layout !== 'single') return;
+    const scroll = infoScrollHost();
     const idx = state.active;
     const e = infoEntry(idx);
     const path = e && e.path;
     if (!e || !path) {
-      host.innerHTML = `<div class="ip-empty">${ico('eye')}<div>选中文件后显示信息</div></div>`;
+      scroll.innerHTML = `<div class="ip-empty">${ico('eye')}<div>选中文件后显示信息</div></div>`;
+      renderInfoFoot(null, '');
       return;
     }
     const p = cur(idx);
@@ -3067,7 +3134,7 @@
           ).join('')}</dd>`
         : '');
     const favBody = favRows ? `<dl class="ip-kv">${favRows}</dl>` : '<span class="ip-none">未收藏</span>';
-    host.innerHTML =
+    scroll.innerHTML =
       `<div class="ip-head">` +
         `<div class="ip-hero">${infoHeroIcon(e)}</div>` +
         `<div class="ip-head-txt">` +
@@ -3097,6 +3164,7 @@
         `<button class="ip-btn" type="button" data-ipact="rename">重命名</button>` +
         `<button class="ip-btn danger" type="button" data-ipact="trash">移到废纸篓</button>` +
       `</div>`;
+    renderInfoFoot(e, e.isDir ? '文件夹' : (e.sizeText || humanSize(Number(e.size) || 0)));
     $$('[data-ipact], [data-ipset]', host).forEach((btn) => btn.addEventListener('click', () => {
       const act = btn.dataset.ipact;
       if (act === 'tag') { showTagMenu(btn, 0, [path]); return; }
@@ -3294,27 +3362,45 @@
     } else toast('无法计算 MD5', 'error');
   }
 
-  /* ---------- 进度 ---------- */
+  /* ---------- 进度：统一汇入底部「任务」Tab ---------- */
   const jobs = new Map();
+  function syncJobBadge() {
+    const b = $('#bpJobsBadge');
+    if (b) { b.textContent = String(jobs.size); b.hidden = jobs.size === 0; }
+    updateBpFoot();
+  }
   function onJobProgress(jobId, done, total, current) {
-    let card = jobs.get(jobId);
-    if (!card) {
-      card = document.createElement('div');
-      card.className = 'progress-card';
-      card.innerHTML = `<div class="progress-top"><span class="pt">处理中</span><span class="pc">0%</span></div>` +
-        `<div class="progress-track"><div class="progress-fill" style="width:0%"></div></div>` +
-        `<div class="progress-name" style="font-size:11px;color:var(--text-3);margin-top:6px"></div>`;
-      $('#progressHost').appendChild(card);
-      jobs.set(jobId, card);
+    let row = jobs.get(jobId);
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'bp-item';
+      row.dataset.job = jobId;
+      row.innerHTML = '<span>◌</span><span class="bp-name"></span>' +
+        '<span class="bp-track"><i></i></span><span class="bp-meta"></span>' +
+        '<button class="bp-btn stop" data-cancel="1">取消</button>';
+      const list = $('#jobList');
+      if (list) list.prepend(row);
+      jobs.set(jobId, row);
+      syncJobBadge();
     }
     const pct = total ? Math.round(done * 100 / total) : 0;
-    $('.pc', card).textContent = pct + '%';
-    $('.progress-fill', card).style.width = pct + '%';
-    $('.progress-name', card).textContent = current || '';
+    $('.bp-name', row).textContent = current || '处理中';
+    $('.bp-track i', row).style.width = pct + '%';
+    $('.bp-meta', row).textContent = pct + '%';
   }
   function onJobFinished(jobId, ok, message) {
-    const card = jobs.get(jobId);
-    if (card) { card.remove(); jobs.delete(jobId); }
+    const row = jobs.get(jobId);
+    if (row) { row.remove(); jobs.delete(jobId); }
+    const rec = document.createElement('div');
+    rec.className = 'bp-item done';
+    rec.innerHTML = '<span>' + (ok ? '✓' : '✕') + '</span><span class="bp-name"></span><span class="bp-meta"></span>';
+    $('.bp-name', rec).textContent = message || (ok ? '任务完成' : '任务失败');
+    const list = $('#jobList');
+    if (list) {
+      list.appendChild(rec);
+      while (list.children.length > 30) list.firstElementChild.remove();
+    }
+    syncJobBadge();
     if (message) toast(message, ok ? '' : 'warn');
     if (ok) setStatus(message || '完成');
     state.busy = false;
@@ -4640,6 +4726,7 @@
     const t = name === 'light' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', t);
     try { localStorage.setItem('desktools-theme-filemap', t); } catch (e) {}
+    refreshTermTheme();
   }
   function setTheme(name) {
     applyTheme(name);
@@ -4659,6 +4746,7 @@
     if (!apple) $$('#contextMenu, #subMenu').forEach(m => { if (m) m.style.transformOrigin = ''; });
     try { localStorage.setItem('desktools-skin-filemap', apple ? 'apple' : 'standard'); } catch (e) {}
     if (persist) fire('setUiPref', 'appleSkin', apple ? 'apple' : 'standard');
+    refreshTermTheme();
   }
   function toggleSkin() {
     const on = document.documentElement.getAttribute('data-skin') !== 'apple';
@@ -4666,12 +4754,19 @@
     toast(on ? '苹果风格已开启' : '已恢复经典风格');
   }
   function syncHiddenLabel() {
-    // 隐藏文件入口已移到右下角状态栏，只保留眼睛图标与激活态，不再显示文字。
+    // 隐藏文件入口已移到右下角状态栏：开/关用不同眼睛图标 + 激活底，避免看不出状态。
     const b = $('#hiddenToggle');
     if (b) {
+      const name = state.showHidden ? 'eyeOff' : 'eye';
       b.classList.toggle('on', state.showHidden);
       b.title = (state.showHidden ? '隐藏隐藏文件' : '显示隐藏文件') + ' (Ctrl+.)';
       b.setAttribute('aria-label', state.showHidden ? '隐藏隐藏文件' : '显示隐藏文件');
+      b.setAttribute('aria-pressed', state.showHidden ? 'true' : 'false');
+      const holder = b.querySelector('[data-ico]');
+      if (holder) {
+        holder.setAttribute('data-ico', name);
+        holder.innerHTML = ico(name);
+      }
     }
   }
   async function toggleHidden() {
@@ -4685,40 +4780,652 @@
     await Promise.all([refreshPane(0), refreshPane(1)]);
   }
 
+  /* ---------- 底部多 Tab 面板：命令 Console / 搜索结果 / 任务 / 操作记录 ---------- */
+  const BP_ACTS = {
+    console: '',
+    search: '<button class="bp-btn" data-bp="locate">定位选中</button>',
+    jobs: '<button class="bp-btn stop" data-bp="cancelall">全部取消</button>',
+    history: '<button class="bp-btn" data-bp="undo">↶ 撤销</button><button class="bp-btn" data-bp="redo">↷ 重做</button>',
+  };
+  const bp = {
+    // 默认落在搜索结果，命令 Console 排在最右且需显式进入才启动终端（避免打开面板就占内存）
+    tab: 'search', open: false, cmdJob: null, cmdTimer: null, delayedOpen: null,
+    cmdHistory: [], lines: 0, autoFollow: true,
+    term: null, fit: null, termSid: '', termPid: 0, termShell: '',
+    termPending: [], termStarting: false, termResizeObs: null,
+    termGen: 0, termStartPromise: null, termSwitchChain: null, termSwitching: false,
+    termPullTimer: null, termResizeTimer: null, termLastCols: 0, termLastRows: 0,
+    termShellPref: 'gitbash', termShells: {}, termCloseOnHide: false,
+  };
+
+  function updateBpFoot() {
+    const el = $('#bpFootInfo'); if (!el) return;
+    const info = {
+      console: bp.termSid ? ('终端 · ' + (bp.termShell || 'shell') + ' · 滚动缓冲 2000 行')
+        : '终端未启动（完整历史见 logs/filemap_cmd.log）',
+      search: $('#searchResults').children.length + ' 条命中',
+      jobs: $('#jobList').children.length + ' 个任务',
+      history: $('#opLogList').children.length + ' 条可撤销操作',
+    };
+    el.textContent = info[bp.tab] || '';
+  }
+  function selectBottomTab(name) {
+    bp.tab = name;
+    $$('.bp-tab').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+    $$('.bp-body').forEach(b => b.classList.toggle('on', b.dataset.body === name));
+    const acts = $('#bpActs');
+    if (acts) acts.innerHTML = BP_ACTS[name] || '';
+    if (name === 'console' && bp.open) ensureTerminal();
+    updateBpFoot();
+  }
+  function syncBottomToggle() {
+    const b = $('#bpToggle'); if (!b) return;
+    b.classList.toggle('on', bp.open);
+    b.title = (bp.open ? '收起底部面板' : '打开底部面板') + ' (Ctrl+`)';
+    b.setAttribute('aria-label', bp.open ? '收起底部面板' : '打开底部面板');
+    b.setAttribute('aria-pressed', bp.open ? 'true' : 'false');
+  }
+  function openBottomPanel(tab) {
+    const el = $('#bottomPanel'); if (!el) return;
+    el.hidden = false; bp.open = true;
+    // 主动开关面板时绝不隐式启动终端：仅显式点 Console Tab / 输入命令 / 输出按钮才激活
+    const target = tab || (bp.tab === 'console' ? 'search' : bp.tab);
+    selectBottomTab(target || 'search');
+    syncBottomToggle();
+    updateBpFoot();
+  }
+  function closeBottomPanel() {
+    const el = $('#bottomPanel'); if (!el) return;
+    el.hidden = true; bp.open = false;
+    syncBottomToggle();
+    if (bp.termCloseOnHide && bp.termSid) closeTerminal();
+  }
+  function toggleBottomPanel() {
+    if (bp.open) closeBottomPanel(); else openBottomPanel();
+  }
+  function relSearchDir(dir, scope) {
+    const clean = (s) => String(s || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+    const d = clean(dir), sc = clean(scope);
+    if (!d) return '';
+    if (sc && d === sc) return '当前目录';
+    if (sc && d.startsWith(sc + '\\')) return d.slice(sc.length + 1);
+    return dir || '';
+  }
+  function renderSearchResults(entries, query, scope, truncated) {
+    const list = $('#searchResults'); if (!list) return;
+    list.innerHTML = '';
+    const rows = entries || [];
+    const badge = $('#bpSearchBadge');
+    if (badge) { badge.textContent = String(rows.length); badge.hidden = rows.length === 0; }
+    bp.searchQuery = query || ''; bp.searchScope = scope || '';
+    rows.forEach((en) => {
+      const row = document.createElement('div');
+      row.className = 'bp-item';
+      row.title = en.path || en.name;
+      row.innerHTML = '<span>' + (en.isDir ? '▸' : '·') + '</span><span class="bp-name"></span><span class="bp-meta"></span>';
+      $('.bp-name', row).textContent = en.name;
+      $('.bp-meta', row).textContent = relSearchDir(en.dir, scope);
+      row.addEventListener('click', () => {
+        call('locatePath', en.path).then((res) => {
+          if (res && res.ok) navigate(state.active, res.dir).then(() => selectOnly(state.active, en.path));
+        });
+      });
+      list.appendChild(row);
+    });
+    if (!rows.length) list.innerHTML = '<div class="bp-item"><span class="bp-meta" style="margin-left:0">未匹配</span></div>';
+    if (truncated) toast('结果过多，已截断', 'warn');
+    updateBpFoot();
+    const modal = $('#modalHost');
+    if (modal && modal.classList.contains('show')) { modal.classList.remove('show'); modal.innerHTML = ''; }
+    openBottomPanel('search');
+  }
+  function initSearchBar() {
+    const bar = $('#bpSearchBar'); if (!bar || bar.dataset.ready) return;
+    bar.dataset.ready = '1';
+    bar.innerHTML = '<input type="text" id="bpSearchQ" placeholder="关键词 / ext:py / size:&gt;10mb / tag:重要（Enter 搜索）" aria-label="搜索条件">' +
+      '<input type="text" id="bpSearchScope" placeholder="范围目录" aria-label="搜索范围" style="max-width:180px">' +
+      '<button class="bp-btn" data-bp="search">搜索</button>' +
+      '<button class="bp-btn" data-bp="saveSmart">存为智能文件夹</button>';
+  }
+  async function runBottomSearch(query, scope) {
+    const q = String(query || '').trim();
+    if (!q) return;
+    const sc = String(scope || '').trim() || cur(state.active).path;
+    const tags = {};
+    Object.keys(state.data.fileTags || {}).forEach((k) => {
+      const marks = state.data.fileTags[k];
+      if (marks && marks.length) tags[k.toLowerCase()] = marks.map((m) => m.t);
+    });
+    const options = JSON.stringify({ recursive: true, dirs: true, hidden: !!state.showHidden, max: 5000 });
+    const r = await call('runQueryEx', q, JSON.stringify([sc]), JSON.stringify(tags), options);
+    if (r && r.empty) { renderSearchResults([], q, sc, false); return; }
+    if (r && r.jobId) { bp.searchJobId = r.jobId; bp.searchQuery = q; bp.searchScope = sc; }
+  }
+  /* ---------- 交互终端（ConPTY / pty + xterm.js 5.3） ----------
+     按 Tab 懒启动：仅进入 Console Tab 才创建 xterm 与常驻 shell；
+     搜索/任务/操作记录 Tab 零内存增量。关闭终端即 dispose 并杀进程树。 */
+  function termTheme() {
+    const cs = getComputedStyle(document.documentElement);
+    const v = (k, d) => (cs.getPropertyValue(k) || '').trim() || d;
+    return {
+      background: v('--bg', '#ffffff'), foreground: v('--text', '#1d1d1f'),
+      cursor: v('--accent', '#007aff'), cursorAccent: v('--accent-text', '#ffffff'),
+      selectionBackground: v('--accent-soft', 'rgba(0,122,255,.18)'),
+      black: v('--text', '#1d1d1f'), red: v('--red', '#c23b3b'),
+      green: v('--green', '#14784a'), yellow: v('--amber', '#93560a'),
+      blue: v('--accent', '#007aff'), magenta: '#af52de', cyan: '#32ade6',
+      white: v('--text-3', '#6e6e73'), brightBlack: v('--text-3', '#8e8e93'),
+      brightRed: v('--red', '#ff453a'), brightGreen: v('--green', '#4f9c76'),
+      brightYellow: v('--amber', '#ffd60a'), brightBlue: v('--accent', '#0a84ff'),
+      brightMagenta: '#bf5af2', brightCyan: '#64d2ff', brightWhite: v('--text', '#ffffff'),
+    };
+  }
+  function refreshTermTheme() {
+    if (bp.term) bp.term.options.theme = termTheme();
+  }
+  function updateTermBar() {
+    const label = $('#termShellLabel');
+    if (label) label.textContent = bp.termSid
+      ? (bp.termShell + (bp.termPid ? ' · pid ' + bp.termPid : '') + ' · 运行中')
+      : '终端未启动';
+    ['#termCloseBtn', '#termIntBtn', '[data-bp="syncCwd"]'].forEach((sel) => {
+      const b = $(sel); if (b) b.disabled = !bp.termSid;
+    });
+    const sel = $('#termShellSelect');
+    if (sel) {
+      sel.hidden = state.osName !== 'nt';
+      sel.value = bp.termShellPref;
+      [...sel.options].forEach((opt) => {
+        const av = bp.termShells[opt.value];
+        opt.disabled = av === false;
+        opt.title = opt.disabled
+          ? (opt.value === 'gitbash' ? '未检测到 Git Bash 安装' : '当前系统未安装')
+          : '';
+      });
+    }
+    updateBpFoot();
+  }
+  function writeTermBytes(b64) {
+    try {
+      const bin = atob(b64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      if (bp.term) bp.term.write(arr);
+    } catch (e) {}
+  }
+  function disposeTerminal() {
+    // 代际号自增：作废所有在途 startTerminal，旧启动返回后不得写回新终端状态
+    bp.termGen++;
+    bp.termStartPromise = null;
+    bp.termStarting = false;
+    if (bp.termPullTimer) { clearTimeout(bp.termPullTimer); bp.termPullTimer = null; }
+    if (bp.termResizeTimer) { clearTimeout(bp.termResizeTimer); bp.termResizeTimer = null; }
+    if (bp.termResizeObs) { try { bp.termResizeObs.disconnect(); } catch (e) {} bp.termResizeObs = null; }
+    const oldFit = bp.fit, oldTerm = bp.term;
+    bp.fit = null; bp.term = null;
+    bp.termSid = ''; bp.termPid = 0; bp.termShell = ''; bp.termPending = [];
+    bp.termLastCols = 0; bp.termLastRows = 0;
+    const host = $('#consoleOutput');
+    if (host) host.innerHTML = '';
+    // xterm 5.3 的 _innerRefresh 由短定时器调度，dispose 后仍可能跑一次并访问
+    // 已释放的 renderService.dimensions；延后释放实例，等内部刷新排空再销毁。
+    if (oldFit || oldTerm) {
+      setTimeout(() => {
+        try { if (oldFit) oldFit.dispose(); } catch (e) {}
+        try { if (oldTerm) oldTerm.dispose(); } catch (e) {}
+      }, 40);
+    }
+  }
+  // 切换 Shell：复用 xterm 实例，仅清屏并作废旧会话，避免反复 dispose/create
+  // 带来的 xterm 异步刷新竞态与额外开销（完整历史仍保留在 filemap_cmd.log）。
+  function resetTerminalView() {
+    bp.termGen++;
+    bp.termStartPromise = null;
+    bp.termStarting = false;
+    if (bp.termPullTimer) { clearTimeout(bp.termPullTimer); bp.termPullTimer = null; }
+    if (bp.termResizeTimer) { clearTimeout(bp.termResizeTimer); bp.termResizeTimer = null; }
+    if (bp.term) { try { bp.term.reset(); } catch (e) {} }
+    bp.termSid = ''; bp.termPid = 0; bp.termShell = ''; bp.termPending = [];
+    bp.termLastCols = 0; bp.termLastRows = 0;
+    updateTermBar();
+  }
+  // 尺寸同步：ConPTY 用绝对光标定位（CSI H），若其行列与 xterm 不一致，光标会跳错行
+  function syncTermSize(force) {
+    if (!bp.term || !bp.fit) return;
+    try { bp.fit.fit(); } catch (e) {}
+    const c = bp.term.cols, r = bp.term.rows;
+    if (c && r && (force || c !== bp.termLastCols || r !== bp.termLastRows)) {
+      bp.termLastCols = c; bp.termLastRows = r;
+      if (bp.termSid) fire('resizeTerminal', c, r);
+    }
+  }
+  // 前端按帧拉取终端输出：后端读线程只入队、不阻塞推 JS，拉取时自然合批
+  function startTermPull() {
+    if (bp.termPullTimer) return;
+    const tick = async () => {
+      bp.termPullTimer = null;
+      if (!bp.term || !bp.termSid) return;
+      let idle = true;
+      try {
+        const r = await call('terminalPull');
+        if (r && r.data && bp.term) {
+          if (!bp.termSid || (r.sid && r.sid !== bp.termSid)) return;
+          writeTermBytes(r.data);
+          idle = false;
+        }
+      } catch (e) {}
+      if (bp.term && bp.termSid) bp.termPullTimer = setTimeout(tick, idle ? 30 : 8);
+    };
+    bp.termPullTimer = setTimeout(tick, 0);
+  }
+  // 单飞启动：多次触发（点 Tab / 输入命令 / 切 Shell）只会有一次 startTerminal；
+  // 代际号防止旧启动的迟到返回覆盖新会话；返回值直接兜底激活，不依赖可能丢失的 termState 信号。
+  function ensureTerminal(fromSwitch) {
+    if (!fromSwitch && bp.termSwitching && bp.termSwitchChain) {
+      return bp.termSwitchChain.then(() => bp.termSid ? bp.term : null);
+    }
+    if (bp.term && bp.termSid) return Promise.resolve(bp.term);
+    if (bp.termStartPromise) return bp.termStartPromise;
+    const host = $('#consoleOutput');
+    if (!host || !window.Terminal) { toast('终端组件未加载', 'error'); return Promise.resolve(null); }
+    const myGen = bp.termGen;
+    const wanted = bp.termShellPref;
+    bp.termStarting = true;
+    bp.termStartPromise = (async () => {
+      try {
+        let term = bp.term;
+        if (!term) {
+          term = new window.Terminal({
+            scrollback: 2000, allowTransparency: true,
+            cursorBlink: true, cursorStyle: 'bar',
+            fontFamily: 'ui-monospace, "SF Mono", Consolas, "Microsoft YaHei", monospace',
+            fontSize: 12, lineHeight: 1.35, theme: termTheme(),
+          });
+          bp.term = term;
+          bp.termPending = [];
+          term.open(host);
+          if (window.FitAddon && window.FitAddon.FitAddon) {
+            bp.fit = new window.FitAddon.FitAddon();
+            term.loadAddon(bp.fit);
+          }
+          term.onData((d) => fire('sendTerminal', d));
+          if (window.ResizeObserver) {
+            bp.termResizeObs = new ResizeObserver(() => {
+              if (!bp.term || !bp.open) return;
+              if (bp.termResizeTimer) clearTimeout(bp.termResizeTimer);
+              bp.termResizeTimer = setTimeout(() => { bp.termResizeTimer = null; syncTermSize(false); }, 80);
+            });
+            bp.termResizeObs.observe(host);
+          }
+        }
+        // 立即 fit 启动，不额外等待：避免后台标签页 timer 节流拖慢启动；
+        // 面板展开稳定后由下方 180ms 与 ResizeObserver 再对齐一次行列。
+        syncTermSize(true);
+        const active = cur(state.active);
+        const r = await call('startTerminal', active ? active.path : '',
+                             term.cols || 120, term.rows || 30, wanted);
+        if (myGen !== bp.termGen) {
+          // 期间已切换 Shell 或关闭终端：后端可能已经起了会话，补关一次避免残留
+          fire('closeTerminal');
+          return null;
+        }
+        if (!r || !r.ok) {
+          toast((r && r.error) || '终端启动失败', 'error');
+          disposeTerminal();
+          updateTermBar();
+          return null;
+        }
+        // 关键：startTerminal 已成功返回 sid，直接激活；termState 是同步 evaluate_js
+        // 一次性推送，偶发失败时若只依赖信号会导致终端「未激活、必须切走再切回」。
+        onTermState(r.sid, 'running', r.shell, r.cwd, r.pid);
+        setTimeout(() => { if (myGen === bp.termGen) syncTermSize(true); }, 180);
+        const pending = bp.termPending; bp.termPending = [];
+        pending.forEach(writeTermBytes);
+        startTermPull();
+        updateTermBar();
+        return term;
+      } catch (e) {
+        console.error('ensureTerminal', e);
+        if (myGen === bp.termGen) disposeTerminal();
+        return null;
+      } finally {
+        if (myGen === bp.termGen) {
+          bp.termStarting = false;
+          bp.termStartPromise = null;
+        }
+      }
+    })();
+    return bp.termStartPromise;
+  }
+  function onTermState(sid, st, shell, cwd, pid) {
+    if (st === 'running') {
+      // xterm 已被 dispose：忽略迟到信号，防止状态栏显示假「运行中」
+      if (!bp.term) { updateTermBar(); return; }
+      // 已有会话且 sid 不同：旧会话迟到的 running 不得覆盖新会话
+      if (bp.termSid && bp.termSid !== sid) { updateTermBar(); return; }
+      bp.termSid = sid; bp.termShell = shell || ''; bp.termPid = pid || 0;
+      const pending = bp.termPending; bp.termPending = [];
+      pending.forEach(writeTermBytes);
+      setTimeout(() => { if (bp.termSid === sid) syncTermSize(true); }, 60);
+      startTermPull();
+    }
+    updateTermBar();
+  }
+  function onTermData(sid, b64) {
+    // 严格按 sid 匹配：切换 Shell 时旧会话的迟到数据不能写进新 xterm
+    if (bp.termSid && (!sid || sid !== bp.termSid)) return;
+    if (!bp.term) { if (bp.termStarting && bp.termPending.length < 64) bp.termPending.push(b64); return; }
+    writeTermBytes(b64);
+  }
+  function onTermClosed(sid, reason) {
+    // 严格按 sid 匹配：切换 Shell 时旧会话的 termClosed 不能 dispose 刚建好的新 xterm
+    // （否则要等用户在命令行输入一次才重新激活，表现为「切到 PowerShell 终端没起来」）
+    if (!bp.termSid || !sid || sid !== bp.termSid) return;
+    disposeTerminal();
+    updateTermBar();
+  }
+  async function closeTerminal() {
+    if (!bp.termSid && !bp.term) return;
+    const myGen = bp.termGen;
+    await call('closeTerminal');
+    if (myGen !== bp.termGen) return;  // 期间已切换或重开
+    disposeTerminal();
+    updateTermBar();
+    toast('终端已关闭，内存已释放');
+  }
+  function syncTermCwd() {
+    if (!bp.termSid) { toast('终端未启动', 'warn'); return; }
+    const p = cur(state.active).path;
+    let line;
+    if (/git bash/i.test(bp.termShell)) {
+      const msys = p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => '/' + d.toLowerCase());
+      line = "cd '" + msys.replace(/'/g, "'\\''") + "'";
+    } else if (bp.termShell === 'cmd.exe') line = 'cd /d "' + p + '"';
+    else if (/powershell|pwsh/i.test(bp.termShell)) line = "Set-Location -LiteralPath '" + p.replace(/'/g, "''") + "'";
+    else line = "cd '" + p.replace(/'/g, "'\\''") + "'";
+    fire('sendTerminal', line + '\r');
+  }
+  const TERM_SHELL_NAMES = { gitbash: 'Git Bash', cmd: 'CMD', powershell: 'PowerShell' };
+  function switchTermShell(next) {
+    const wanted = String(next || '').toLowerCase();
+    if (!TERM_SHELL_NAMES[wanted] || wanted === bp.termShellPref) return Promise.resolve();
+    if (bp.termShells[wanted] === false) { toast(TERM_SHELL_NAMES[wanted] + ' 未安装', 'warn'); return Promise.resolve(); }
+    bp.termShellPref = wanted;
+    fire('setUiPref', 'consoleShell', wanted);
+    const sel = $('#termShellSelect');
+    if (sel) sel.value = wanted;  // 立即反馈选择，避免下拉框看起来「没切换成功」
+    // 串行化：连续快速切换时后一次目标覆盖前一次，绝不并发两次 startTerminal
+    const prev = bp.termSwitchChain || Promise.resolve();
+    bp.termSwitchChain = prev.catch(() => {}).then(async () => {
+      if (bp.termShellPref !== wanted) return;
+      bp.termSwitching = true;
+      try {
+        const hadSession = !!(bp.termSid || bp.term || bp.termStartPromise);
+        const willReopen = !!(bp.open && bp.tab === 'console');
+        // 先作废旧会话与在途启动，再关后端旧会话；即使 closeTerminal 慢/超时，
+        // 后端 start() 也会在 _op_lock 内原子关闭旧会话，不会漏掉两次切换卡死。
+        // 马上要在 Console Tab 重开时复用 xterm（reset），避免反复 dispose/create 的竞态；
+        // 不在 Console Tab 则彻底释放。
+        if (willReopen) resetTerminalView(); else disposeTerminal();
+        updateTermBar();
+        if (hadSession) {
+          await Promise.race([
+            call('closeTerminal'),
+            new Promise((r) => setTimeout(r, 2500)),
+          ]);
+        }
+        if (bp.termShellPref !== wanted) return;
+        toast('已切换为 ' + TERM_SHELL_NAMES[wanted] + '，正在重开终端');
+        if (bp.open && bp.tab === 'console') await ensureTerminal(true);
+      } finally {
+        bp.termSwitching = false;
+        const s = $('#termShellSelect');
+        if (s) s.value = bp.termShellPref;
+      }
+    });
+    return bp.termSwitchChain;
+  }
+  async function copyTermOutput() {
+    if (!bp.term) { toast('终端未启动', 'warn'); return; }
+    const buf = bp.term.buffer.active;
+    const lines = [];
+    for (let i = 0; i < buf.length; i++) lines.push(buf.getLine(i).translateToString(true));
+    try { await navigator.clipboard.writeText(lines.join('\n')); toast('已复制终端输出'); }
+    catch (e) { toast('复制失败', 'warn'); }
+  }
+  function appendConsole(text, cls) {
+    const out = $('#consoleOutput');
+    if (!out || !text) return;
+    const span = document.createElement('span');
+    if (cls) span.className = cls;
+    span.textContent = text;
+    out.appendChild(span);
+    bp.lines += text.split('\n').length - 1;
+    if (bp.autoFollow) out.scrollTop = out.scrollHeight;
+    updateBpFoot();
+  }
+  function showRunPill(line) {
+    const el = $('#runPill'); if (!el) return;
+    $('#rpName').textContent = line;
+    $('#rpTime').textContent = '0.0s';
+    el.hidden = false;
+    const dot = $('#bpCmdDot'); if (dot) dot.hidden = false;
+    const stop = $('#bpStopBtn'); if (stop) stop.disabled = false;
+    clearInterval(bp.cmdTimer);
+    bp.cmdTimer = setInterval(() => {
+      if (!bp.cmdJob) return;
+      const t = $('#rpTime');
+      if (t) t.textContent = ((Date.now() - bp.cmdJob.start) / 1000).toFixed(1) + 's';
+    }, 100);
+  }
+  function hideRunPill() {
+    clearInterval(bp.cmdTimer); bp.cmdTimer = null;
+    const el = $('#runPill'); if (el) el.hidden = true;
+    const dot = $('#bpCmdDot'); if (dot) dot.hidden = true;
+    const stop = $('#bpStopBtn'); if (stop) stop.disabled = true;
+  }
+  function onCmdStatus(jobId, state, elapsed, pid, line) {
+    if (!bp.cmdJob || bp.cmdJob.id !== jobId) return;
+    if (state === 'stopping') {
+      const t = $('#rpTime'); if (t) t.textContent = '终止中…';
+      const stop = $('#rpStop'); if (stop) stop.disabled = true;
+    } else if (state === 'running') {
+      const t = $('#rpTime'); if (t) t.textContent = Number(elapsed || 0).toFixed(1) + 's';
+    }
+  }
+  function onCmdOutput(jobId, text, isError) {
+    const j = bp.cmdJob || bp.pending;
+    if (!j || (j.id && j.id !== jobId) || !text) return;
+    // 后端输出泵可能早于 startCommand 的返回值到达，先缓存再按顺序回放
+    if (!bp.cmdJob) { j.outs.push([text, isError]); return; }
+    appendConsole(text, isError ? 'out-err' : '');
+    if (isError) j.seenErr += text.length; else j.seenOut += text.length;
+    if (Date.now() - j.start >= 350 && !bp.open) openBottomPanel('console');
+  }
+  function finishCmdJob(jobId, state, code, elapsed, stdout, stderr, truncated) {
+    const j = bp.cmdJob;
+    if (!j || j.id !== jobId) return;
+    clearInterval(bp.cmdTimer);
+    clearTimeout(bp.delayedOpen);
+    const so = stdout || '', se = stderr || '';
+    if (so.length > j.seenOut) appendConsole(so.slice(j.seenOut));
+    if (se.length > j.seenErr) appendConsole(se.slice(j.seenErr), 'out-err');
+    const slow = Date.now() - j.start >= 350;
+    const label = { ok: '已完成', fail: '失败', timeout: '已超时', cancelled: '已取消' }[state] || '结束';
+    let note = '\n[' + label + ' · ' + Number(elapsed || 0).toFixed(1) + 's';
+    if (code != null) note += ' · 退出码 ' + code;
+    if (state === 'timeout' || state === 'cancelled') note += ' · 进程树已终止';
+    if (truncated) note += ' · 输出已截断';
+    appendConsole(note + ']\n', state === 'ok' ? 'out-sys' : 'out-err');
+    bp.cmdJob = null;
+    hideRunPill();
+    const rpStop = $('#rpStop'); if (rpStop) rpStop.disabled = false;
+    // 快命令不弹面板不打断：输出留在 Console 中，状态栏「输出」可随时展开查看
+    if (slow || state !== 'ok') {
+      if (!bp.open) openBottomPanel('console');
+    } else {
+      setStatus('命令完成 ' + Number(elapsed || 0).toFixed(1) + 's');
+    }
+  }
+  function onCmdFinished(jobId, state, code, elapsed, stdout, stderr, truncated) {
+    const j = bp.cmdJob || bp.pending;
+    if (!j || (j.id && j.id !== jobId)) return;
+    if (!bp.cmdJob) {
+      j.finished = [jobId, state, code, elapsed, stdout, stderr, truncated];
+      return;
+    }
+    finishCmdJob(jobId, state, code, elapsed, stdout, stderr, truncated);
+  }
+  async function submitCommand(line) {
+    line = String(line || '').trim();
+    if (!line) return;
+    bp.cmdHistory.push(line);
+    if (bp.cmdHistory.length > 100) bp.cmdHistory.shift();
+    // cd 同步切当前栏，并同步到已启动的交互终端
+    if (/^cd\s+(.+)$/i.test(line)) {
+      fire('setCmdCwd', cur(state.active).path);
+      const r = await call('startCommand', line);
+      if (r && r.ok && r.kind === 'cd') {
+        await navigate(state.active, r.dir);
+        setStatus('已切换：' + r.dir);
+        if (bp.termSid) syncTermCwd();
+        return;
+      }
+      toast((r && r.error) || '目录不存在', 'error');
+      return;
+    }
+    // 其余命令统一交给交互终端（懒启动），不再走短命 cmdjob 主链路
+    openBottomPanel('console');
+    const term = await ensureTerminal();
+    if (term) fire('sendTerminal', line + '\r');
+  }
+  function cancelRunningCommand() {
+    if (!bp.cmdJob) return;
+    fire('cancelCommand', bp.cmdJob.id);
+    const stop = $('#rpStop'); if (stop) stop.disabled = true;
+  }
+  function bindBottomPanel() {
+    initSearchBar();
+    const toggle = $('#bpToggle');
+    if (toggle) toggle.addEventListener('click', toggleBottomPanel);
+    syncBottomToggle();
+    const tabbar = $('#bpTabbar');
+    if (tabbar) tabbar.addEventListener('click', (e) => {
+      const b = e.target.closest('.bp-tab');
+      if (b) openBottomPanel(b.dataset.tab);
+    });
+    const acts = $('#bpActs');
+    if (acts) acts.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-bp]'); if (!b) return;
+      const act = b.dataset.bp;
+      if (act === 'undo') doUndo();
+      else if (act === 'redo') doRedo();
+      else if (act === 'locate') {
+        const first = $('#searchResults .bp-item[title]');
+        if (first) first.click(); else toast('暂无搜索结果', 'warn');
+      } else if (act === 'cancelall') {
+        if (!jobs.size) { toast('暂无可取消的任务', 'warn'); return; }
+        jobs.forEach((_, id) => fire('cancelJob', id));
+      }
+    });
+    const tbar = $('#termBar');
+    if (tbar) tbar.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-bp]'); if (!b) return;
+      const act = b.dataset.bp;
+      if (act === 'syncCwd') syncTermCwd();
+      else if (act === 'switchShell') switchTermShell(b.dataset.shell);
+      else if (act === 'interruptTerm') fire('interruptTerminal');
+      else if (act === 'copyTerm') copyTermOutput();
+      else if (act === 'closeTerm') closeTerminal();
+    });
+    const sel = $('#termShellSelect');
+    if (sel) sel.addEventListener('change', (e) => switchTermShell(e.target.value));
+    const sbar = $('#bpSearchBar');
+    if (sbar) {
+      sbar.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-bp]'); if (!b) return;
+        const q = $('#bpSearchQ'), sc = $('#bpSearchScope');
+        if (b.dataset.bp === 'search') runBottomSearch(q ? q.value : '', sc ? sc.value : '');
+        else if (b.dataset.bp === 'saveSmart') {
+          const name = (q && q.value.trim()) || '智能文件夹';
+          openDialog({ title: '存为智能文件夹', desc: '名称：', value: name,
+            onOk: async (nm) => {
+              await call('saveSmart', nm, (sc && sc.value.trim()) || cur(state.active).path,
+                         (q && q.value.trim()) || bp.searchQuery || '', '', '');
+              await refreshData(); toast('已保存');
+            } });
+        }
+      });
+      const q = $('#bpSearchQ');
+      if (q) q.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const sc = $('#bpSearchScope');
+          runBottomSearch(q.value, sc ? sc.value : '');
+        }
+      });
+    }
+    const jlist = $('#jobList');
+    if (jlist) jlist.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-cancel]'); if (!b) return;
+      const row = b.closest('[data-job]');
+      if (row) fire('cancelJob', row.dataset.job);
+    });
+    const rpStop = $('#rpStop'); if (rpStop) rpStop.addEventListener('click', cancelRunningCommand);
+    const rpShow = $('#rpShow'); if (rpShow) rpShow.addEventListener('click', () => {
+      if (bp.open && bp.tab === 'console') closeBottomPanel();
+      else openBottomPanel('console');
+    });
+    const resizer = $('#bpResizer');
+    if (resizer) resizer.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      const panelEl = $('#bottomPanel');
+      const startY = e.clientY, startH = panelEl.getBoundingClientRect().height;
+      const move = (ev) => {
+        const h = Math.max(140, Math.min(460, Math.round(startH + startY - ev.clientY)));
+        document.documentElement.style.setProperty('--bp-height', h + 'px');
+      };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        const h = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--bp-height'), 10) || 260;
+        fire('setUiPref', 'bpHeight', h);
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey && e.key === '`') { e.preventDefault(); toggleBottomPanel(); }
+      else if (e.key === 'Escape' && bp.open
+               && !$('#modalHost').classList.contains('show')
+               && !$('#quickLookHost').classList.contains('show')
+               && !(bp.term && bp.term.buffer && bp.term.buffer.active
+                    && bp.term.buffer.active.type === 'alternate')
+               && (!e.target.closest || !e.target.closest('#modalHost, .quicklook-host'))) closeBottomPanel();
+    });
+    updateBpFoot();
+  }
+
   /* ---------- 命令行 ---------- */
   function bindCmdline() {
+    bindBottomPanel();
     const input = $('#cmdInput');
     if (!input) return;
-    const hist = []; let hpos = -1;
-    input.addEventListener('keydown', async (e) => {
+    let hpos = -1;
+    input.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        if (hpos < hist.length - 1) { hpos++; input.value = hist[hpos] || ''; }
+        if (hpos < bp.cmdHistory.length - 1) { hpos++; input.value = bp.cmdHistory[hpos] || ''; }
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        if (hpos > 0) { hpos--; input.value = hist[hpos] || ''; }
+        if (hpos > 0) { hpos--; input.value = bp.cmdHistory[hpos] || ''; }
         else { hpos = -1; input.value = ''; }
       } else if (e.key === 'Enter') {
         e.preventDefault();
         const line = input.value.trim();
         if (!line) return;
-        hist.push(line); hpos = -1; input.value = '';
-        // 同步命令行工作目录为当前面板
-        fire('setCmdCwd', cur(state.active).path);
-        const r = await call('runCommand', line);
-        if (r && r.ok && r.kind === 'cd') {
-          navigate(state.active, r.dir);
-          setStatus('已切换：' + r.dir);
-        } else if (r && r.kind === 'cmd') {
-          const out = (r.stdout ? r.stdout + '\n' : '') + (r.stderr || '');
-          if (out.trim()) openDialog({ title: '命令输出（' + (r.ok ? '完成' : '退出码 ' + r.code) + '）',
-            desc: '可复制下方文本；拖拽右下角可调整窗口大小，Esc / Enter 关闭',
-            value: out.trim().slice(-6000), readonly: true, multiline: true, rows: 20,
-            large: true, okText: '关闭' });
-          else toast(r.ok ? '命令执行完成' : ('命令失败（退出码 ' + r.code + '）'), r.ok ? '' : 'error');
-        } else {
-          toast((r && r.error) || '命令执行失败', 'error');
-        }
+        hpos = -1; input.value = '';
+        submitCommand(line);
       } else if (e.key === 'Escape') {
         input.value = ''; input.blur();
       }
@@ -4750,10 +5457,35 @@
     if (r && r.ok) toast('已重做：' + (r.message || ''), r.partial ? 'warn' : '');
     else toast((r && r.error) || '无法重做', 'warn');
   }
+  let opLogLoading = false;
+  async function refreshOpLog() {
+    if (opLogLoading) return;
+    opLogLoading = true;
+    const r = await call('operationHistory');
+    opLogLoading = false;
+    if (!Array.isArray(r)) return;
+    const list = $('#opLogList'); if (!list) return;
+    list.innerHTML = '';
+    r.forEach((row) => {
+      const el = document.createElement('div');
+      el.className = 'bp-item';
+      el.innerHTML = '<span class="bp-meta" style="margin-left:0"></span><span></span>' +
+        '<span class="bp-name"></span><span class="bp-meta"></span>';
+      el.children[0].textContent = row.time || '';
+      el.children[1].textContent = String(row.kind || '').slice(0, 4).toUpperCase();
+      el.children[2].textContent = row.label || '';
+      el.children[3].textContent = row.undone ? '已撤销' : '可撤销';
+      list.appendChild(el);
+    });
+    const badge = $('#bpHistoryBadge');
+    if (badge) { badge.textContent = String(r.length); badge.hidden = r.length === 0; }
+    updateBpFoot();
+  }
   function syncUndoState(s) {
     if (!s) return;
     state.undoState = s;
     // 更多菜单里的撤销/重做置灰由菜单构建时读取 state.undoState
+    refreshOpLog();
   }
 
   // 字母快速定位：连续输入字母按名称前缀跳转，重复同一字母在命中项间循环。
@@ -5136,7 +5868,8 @@
       host.classList.remove('show'); host.innerHTML = '';
     };
     // ESC 关闭搜索窗：捕获阶段优先于全局 onKey，避免被虚拟视图/上下文菜单分支抢先消费。
-    const onEsc = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+    // 结果已转入底部面板后窗口会隐藏，此时首个 Esc 只摘除捕获监听，不吞掉面板的 Esc。
+    const onEsc = (e) => { if (e.key === 'Escape') { if (!host.classList.contains('show')) { document.removeEventListener('keydown', onEsc, true); return; } e.preventDefault(); e.stopPropagation(); close(); } };
     document.addEventListener('keydown', onEsc, true);
     $('.close', dlg).addEventListener('click', close);
     scrim.addEventListener('click', close);
@@ -5151,14 +5884,17 @@
                                        hidden: !!state.showHidden, max: 5000 });
       const r = await call('runQueryEx', combinedQuery(), JSON.stringify([scopeEl.value]),
                            JSON.stringify(tags), options);
-      if (r && r.empty) { resultsEl.innerHTML = '<div style="padding:14px;color:var(--text-3)">未匹配</div>'; return; }
-      if (r && r.jobId) { lastJob = r.jobId; }
+      if (r && r.empty) { renderSearchResults([], combinedQuery(), scopeEl.value, false); return; }
+      if (r && r.jobId) {
+        lastJob = r.jobId;
+        bp.searchJobId = r.jobId;
+        bp.searchQuery = combinedQuery();
+        bp.searchScope = scopeEl.value;
+      }
     };
     $('.go', dlg).addEventListener('click', doSearch);
     $('.stop', dlg).addEventListener('click', () => { if (lastJob) fire('cancelJob', lastJob); });
     qEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
-    // 结果通过 jobResult 信号回填（临时订阅）
-    const origJobResult = onJobResult;
     $('.save-smart', dlg).addEventListener('click', () => {
       openDialog({ title: '存为智能文件夹', desc: '名称：', value: qEl.value || '智能文件夹',
         onOk: async (name) => {
@@ -5166,29 +5902,7 @@
           await refreshData(); toast('已保存');
         } });
     });
-    // 结果渲染：劫持 jobResult 直到窗口关闭
-    const resultHandler = (jobId, resultJson) => {
-      if (jobId !== lastJob) return;
-      let r; try { r = JSON.parse(resultJson); } catch (_) { return; }
-      resultsEl.innerHTML = '';
-      (r.entries || []).forEach((en) => {
-        const row = document.createElement('div'); row.className = 'search-res-row';
-        row.innerHTML = `<span class="rr-name">${esc(en.name)}</span><span class="rr-dir">${esc(en.dir)}</span>`;
-        row.addEventListener('click', () => {
-          close(); call('locatePath', en.path).then((res) => {
-            if (res && res.ok) navigate(state.active, res.dir).then(() => selectOnly(state.active, en.path));
-          });
-        });
-        resultsEl.appendChild(row);
-      });
-      if (!r.entries || !r.entries.length) resultsEl.innerHTML = '<div style="padding:14px;color:var(--text-3)">未匹配</div>';
-      if (r.truncated) toast('结果过多，已截断', 'warn');
-    };
-    // 信号回调需显式 disconnect，关闭时解绑避免重复推送
-    api.jobResult.connect(resultHandler);
-    const origClose = close;
-    scrim.addEventListener('click', () => { try { api.jobResult.disconnect(resultHandler); } catch (_) {} });
-    $('.close', dlg).addEventListener('click', () => { try { api.jobResult.disconnect(resultHandler); } catch (_) {} });
+    // 结果由全局 onJobResult 统一回填到底部「搜索结果」Tab，不再在模态窗内劫持信号
   }
 
   /* ---------- 目录速览：目录信息 + 直接子项列表（文件/文件夹各自大小与修改时间） ---------- */

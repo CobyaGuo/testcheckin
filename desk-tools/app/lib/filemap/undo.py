@@ -9,6 +9,7 @@
 """
 import os
 import shutil
+import time
 
 MAX_HISTORY = 100
 
@@ -37,6 +38,7 @@ class UndoManager:
         self.limit = max(1, int(limit))
         self._undo = []
         self._redo = []
+        self._log = []   # 操作流水：供底部「操作记录」Tab 展示，不修改 UndoEntry 结构
 
     def push(self, entry):
         if not isinstance(entry, UndoEntry):
@@ -45,6 +47,18 @@ class UndoManager:
         if len(self._undo) > self.limit:
             del self._undo[0]
         self._redo.clear()
+        self._log.append({"id": id(entry), "time": time.strftime("%H:%M:%S"),
+                          "kind": entry.kind, "label": entry.label, "undone": False})
+        if len(self._log) > self.limit:
+            del self._log[0:len(self._log) - self.limit]
+
+    def _mark(self, entry, undone):
+        if entry is None:
+            return
+        for row in reversed(self._log):
+            if row["id"] == id(entry):
+                row["undone"] = undone
+                break
 
     def can_undo(self):
         return bool(self._undo)
@@ -53,10 +67,14 @@ class UndoManager:
         return bool(self._redo)
 
     def undo_entry(self):
-        return self._undo.pop() if self._undo else None
+        entry = self._undo.pop() if self._undo else None
+        self._mark(entry, True)
+        return entry
 
     def redo_entry(self):
-        return self._redo.pop() if self._redo else None
+        entry = self._redo.pop() if self._redo else None
+        self._mark(entry, False)
+        return entry
 
     def push_undo_back(self, entry):
         self._undo.append(entry)
@@ -75,6 +93,11 @@ class UndoManager:
     def clear(self):
         self._undo.clear()
         self._redo.clear()
+        self._log.clear()
+
+    def history(self, limit=50):
+        """最近操作流水（新→旧），供底部面板展示。"""
+        return [dict(row) for row in reversed(self._log[-max(1, int(limit)):])]
 
     def state(self):
         return {"canUndo": self.can_undo(), "canRedo": self.can_redo(),

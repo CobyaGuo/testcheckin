@@ -11,6 +11,7 @@
   connect 供本地测试订阅，emit 同时触发本地订阅 + 注入的前端回调。
 """
 import base64
+import collections
 import ctypes
 import json
 import os
@@ -22,7 +23,7 @@ import traceback
 import uuid
 import zlib
 
-from . import config, core, store, log, undo, shellnew, nativedrag
+from . import config, core, store, log, undo, shellnew, nativedrag, cmdjob, ptyterm
 
 
 class Slot:
@@ -331,15 +332,37 @@ class Api:
     themeApplied = Signal()
     storeChanged = Signal()                              # 数据中心变更，前端重拉
     undoStateChanged = Signal()                          # 撤销/重做可用状态 JSON
+    cmdStatus = Signal()                                 # jobId, state, elapsed, pid, line
+    cmdOutput = Signal()                                 # jobId, text, isError
+    cmdFinished = Signal()                               # jobId, state, code, elapsed, stdout, stderr, truncated
+    termState = Signal()                                 # sid, state, shell, cwd, pid
+    termData = Signal()                                  # sid, b64_bytes
+    termClosed = Signal()                                # sid, reason
 
     def __init__(self, parent=None):
         self.cfg = config.load()
         self._jobs = {}          # jobId -> {"cancel": Event, "thread": Thread}
+        self.cmd_runner = cmdjob.CmdRunner(
+            lambda name, args: getattr(self, name).emit(*args),
+            timeout_sec=self.cfg.get("ui", {}).get("cmdTimeoutSec", cmdjob.DEFAULT_TIMEOUT))
+        # 本地交互终端（方案 C）：仅构造对象、不 spawn shell，按 Tab 懒启动
+        self.pty_term = ptyterm.PtySession(
+            lambda name, args: getattr(self, name).emit(*args),
+            shell_preference=self.cfg.get("ui", {}).get("consoleShell", "gitbash"))
+        # 终端输出非阻塞队列：ConPTY 读线程只入队，前端按帧 terminalPull 合并写入 xterm，
+        # 绝不在读线程同步 evaluate_js（WebView2 同步脚本会阻塞读线程造成卡点）。
+        self._term_out = collections.deque()
+        self._term_out_lock = threading.Lock()
         self._show_hidden = bool(self.cfg.get("showHidden", False))
         self.undo_mgr = undo.UndoManager()
         self.undo_exec = undo.UndoExecutor(self.cfg, store)
         # 前端推送注入点：由宿主 window 设置 callable(name, args)。
         self._front_emit = None
+        # 窗口关闭中标记：closing 事件运行在 WebView2 的 WinForms STA UI 线程，
+        # 此时任何 window.evaluate_js 都会自锁（EvaluateScriptAsync 的 continuation
+        # 需派发回同一 UI 线程，而 UI 线程被 semaphore.acquire 阻塞）。
+        # 置位后所有信号推送直接丢弃，close() 只做进程/资源清理。
+        self.closing = False
         # 原生对话框注入点：由宿主设置 callable(kind, **kw) -> 结果。
         self._dialog = None
         # WinForms UI 线程调度器：原生 CF_HDROP 拖出必须在前台窗口所属 STA
@@ -368,10 +391,26 @@ class Api:
         """宿主注入：fn(callable) 在 WinForms STA UI 线程执行给定函数。"""
         self._ui_invoker = fn
 
+    def mark_closing(self):
+        """窗口开始关闭：禁止一切 evaluate_js 推送，防止 STA UI 线程自锁。"""
+        self.closing = True
+
     def _emit_to_front(self, name, args):
+        if self.closing:
+            return False
         if self._front_emit:
             return self._front_emit(name, args) is not False
         return True  # 离线测试无前端桥接时视为已送达
+
+    def push_term_data(self, args):
+        """宿主 termData 入队（非阻塞）：由前端 terminalPull 按帧取走。"""
+        try:
+            sid, b64 = args[0], args[1]
+            with self._term_out_lock:
+                self._term_out.append((sid, b64))
+            return True
+        except Exception:
+            return False
 
     # ---- 目录轮询（替代 QFileSystemWatcher）----
     @staticmethod
@@ -438,10 +477,17 @@ class Api:
             return False
 
     def close(self):
-        """关闭时停止监控线程、取消在途任务。"""
+        """关闭时停止监控线程、取消在途任务与在途命令进程树，并释放交互终端。"""
         self._watch_stop.set()
         for state in list(self._jobs.values()):
             state["cancel"].set()
+        self.cmd_runner.cancel_all()
+        try:
+            self.pty_term.close("window")
+        except Exception:
+            pass
+        with self._term_out_lock:
+            self._term_out.clear()
 
     # ---- 目录 / 配置 ----
     @Slot(result=str)
@@ -455,6 +501,8 @@ class Api:
             "navWidth": self.cfg.get("navWidth", 220),
             "places": core.common_places(),
             "home": os.path.expanduser("~"),
+            "osName": os.name,
+            "consoleShells": ptyterm.available_shells(),
             "ui": self.cfg.get("ui", {}),
             "onboardingSeen": self.cfg.get("onboardingSeen", False),
         }
@@ -1574,6 +1622,11 @@ class Api:
         return _j(self.undo_mgr.state())
 
     @Slot(result=str)
+    def operationHistory(self):
+        """最近文件操作流水（供底部「操作记录」Tab）。"""
+        return _j(self.undo_mgr.history())
+
+    @Slot(result=str)
     def doUndo(self):
         entry = self.undo_mgr.undo_entry()
         if entry is None:
@@ -1785,23 +1838,94 @@ class Api:
         config.save(self.cfg)
 
     # ============ 底部命令行 ============
+    def _cd_command(self, line, cur):
+        """解析 cd 路径；返回结构化结果或 None（非 cd 命令）。"""
+        m = __import__("re").match(r"(?i)^cd\s+(.+)$", line)
+        if not m:
+            return None
+        arg = os.path.expandvars(os.path.expanduser(m.group(1).strip().strip('"')))
+        target = arg if os.path.isabs(arg) else os.path.join(cur, arg)
+        target = os.path.abspath(target)
+        if not os.path.isdir(target):
+            return {"ok": False, "error": "目录不存在：" + target}
+        self._cmd_cwd_val = target
+        return {"ok": True, "kind": "cd", "dir": target}
+
     @Slot(str, result=str)
-    def runCommand(self, line):
-        """cd 路径切目录；其他按系统命令执行（有风险需确认由前端提示）。返回结构化结果。"""
+    def startCommand(self, line):
+        """异步提交命令：cd 同步切目录；其他命令立即返回 jobId，输出/状态经信号流式推送。"""
         line = str(line or "").strip()
         if not line:
             return _j({"ok": False, "error": "空命令"})
         cur = os.path.abspath(self._cmd_cwd())
-        # cd 处理
-        m = __import__("re").match(r"(?i)^cd\s+(.+)$", line)
-        if m:
-            arg = os.path.expandvars(os.path.expanduser(m.group(1).strip().strip('"')))
-            target = arg if os.path.isabs(arg) else os.path.join(cur, arg)
-            target = os.path.abspath(target)
-            if not os.path.isdir(target):
-                return _j({"ok": False, "error": "目录不存在：" + target})
-            self._cmd_cwd_val = target
-            return _j({"ok": True, "kind": "cd", "dir": target})
+        cd = self._cd_command(line, cur)
+        if cd is not None:
+            return _j(cd)
+        return _j(self.cmd_runner.start(line, cur))
+
+    @Slot(str, result=str)
+    def cancelCommand(self, jobId):
+        """终止在途命令及其进程树。"""
+        return _j(self.cmd_runner.cancel(jobId))
+
+    # ============ 底部 Console：本地交互终端（方案 C） ============
+    @Slot(str, int, int, str, result=str)
+    def startTerminal(self, cwd, cols, rows, shell):
+        """按 Tab 懒启动：仅进入 Console Tab 时调用，启动常驻 shell 并立即返回。"""
+        pref = shell or self.cfg.get("ui", {}).get("consoleShell", "gitbash")
+        self.pty_term.shell_preference = pref
+        return _j(self.pty_term.start(cwd, max(20, int(cols or 120)),
+                                      max(5, int(rows or 30)), shell=pref))
+
+    @Slot(str, result=str)
+    def sendTerminal(self, data):
+        return _j(self.pty_term.send(data))
+
+    @Slot(int, int, result=str)
+    def resizeTerminal(self, cols, rows):
+        return _j(self.pty_term.resize(max(20, int(cols)), max(5, int(rows))))
+
+    @Slot(result=str)
+    def interruptTerminal(self):
+        return _j(self.pty_term.interrupt())
+
+    @Slot(result=str)
+    def closeTerminal(self):
+        """主动关闭终端并释放 shell 进程与会话内存。"""
+        return _j(self.pty_term.close("closed"))
+
+    @Slot(result=str)
+    def terminalState(self):
+        return _j(self.pty_term.state_info())
+
+    @Slot(result=str)
+    def terminalPull(self):
+        """前端按帧拉取终端输出并合并；返回 JSON {"sid":..., "data": b64} 或 {}。"""
+        with self._term_out_lock:
+            items = list(self._term_out)
+            self._term_out.clear()
+        if not items:
+            return _j({})
+        sid = items[-1][0]
+        raw = bytearray()
+        for s, b64 in items:
+            if s == sid:
+                try:
+                    raw.extend(base64.b64decode(b64))
+                except Exception:
+                    pass
+        return _j({"sid": sid, "data": base64.b64encode(bytes(raw)).decode("ascii")})
+
+    @Slot(str, result=str)
+    def runCommand(self, line):
+        """同步命令兼容入口（离线/脚本调用）；前端底部 Console 使用 startCommand。"""
+        line = str(line or "").strip()
+        if not line:
+            return _j({"ok": False, "error": "空命令"})
+        cur = os.path.abspath(self._cmd_cwd())
+        cd = self._cd_command(line, cur)
+        if cd is not None:
+            return _j(cd)
         # 其他命令：subprocess 在命令行目录执行。
         # Windows 控制台默认按 GBK(cp936) 输出，不能强制 utf-8 解码，否则中文全变 replacement
         # 字符（弹窗里看到的一串菱形）。按原始字节捕获，依次尝试 utf-8 / gbk / 本地编码。

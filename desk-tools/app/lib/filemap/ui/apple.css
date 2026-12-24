@@ -367,6 +367,9 @@ html[data-skin="apple"] .tree-node .tn-edit-space {
 }
 html[data-skin="apple"] .sidebar-label .sec-add { border-radius: 6px; color: var(--text-3); }
 html[data-skin="apple"] .tree-node.active .tn-count {
+  background: transparent; color: var(--accent-text);
+}
+html[data-skin="apple"] .tree-node.active .tn-edit:hover {
   background: rgba(255, 255, 255, .22); color: var(--accent-text);
 }
 html[data-skin="apple"] .sec-add:hover { background: var(--accent); color: var(--accent-text); }
@@ -835,8 +838,8 @@ html[data-skin="apple"] .row.selected .fico.dir .ic svg { stroke: var(--accent);
 /* --- 14.4 快捷按钮 / 最近文档聚合入口激活态 --- */
 html[data-skin="apple"] [data-sbquick="hidden"].on { color: var(--accent); background: var(--accent-soft); }
 html[data-skin="apple"] .recent-aggregate.active { background: var(--accent); color: var(--accent-text); }
-html[data-skin="apple"] .recent-aggregate.active .lb-ic,
-html[data-skin="apple"] .recent-aggregate.active .sec-num { color: inherit; }
+html[data-skin="apple"] .recent-aggregate.active .lb-ic { color: inherit; }
+html[data-skin="apple"] .recent-aggregate.active .sec-num { color: inherit; background: transparent; }
 html[data-skin="apple"] .sb-sort-ic svg { stroke-width: 2; }
 
 /* --- 15. 本轮修复的苹果皮肤收尾 --- */
@@ -1709,4 +1712,19 @@ html[data-skin="apple"] .list-head [data-sort="desc"]::after {
   html[data-skin="apple"] .list-head [data-sort-key]::after { transition: none; }
   html[data-skin="apple"] .pane.apple-swap-left,
   html[data-skin="apple"] .pane.apple-swap-right { animation: none; }
+  html[data-skin="apple"] .rp-spin,
+  html[data-skin="apple"] .bp-console .cursor { animation: none; }
 }
+
+/* 26. 底部多 Tab 面板：与状态栏同一材质、无投影、克制的 Apple 蓝下划线 */
+html[data-skin="apple"] .bottom-panel {
+  background: var(--glass-bar); border-top-color: var(--line);
+}
+html[data-skin="apple"] .bp-console { background: var(--bg); }
+html[data-skin="apple"] .bp-tab.on::after { background: var(--accent); }
+html[data-skin="apple"] .bp-tab.on .bp-badge { background: var(--accent); color: var(--accent-text); }
+html[data-skin="apple"] .bp-btn { border-color: transparent; }
+html[data-skin="apple"] .bp-btn:hover { background: var(--panel-3); border-color: var(--line); }
+html[data-skin="apple"] .bp-item:hover { background: var(--panel-card-hover); }
+html[data-skin="apple"] .bp-track { background: var(--panel-3); }
+html[data-skin="apple"] .run-pill { background: var(--accent); color: var(--accent-text); }

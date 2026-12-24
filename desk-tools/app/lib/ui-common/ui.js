@@ -51,6 +51,8 @@
     explorer: '<path d="M3 8h6l2 2h10v10H3z"/><path d="M3 8V6h6l2 2"/>',
     tree: '<rect x="3" y="4" width="6" height="5" rx="1"/><rect x="15" y="4" width="6" height="5" rx="1"/><rect x="9" y="15" width="6" height="5" rx="1"/><path d="M6 9v3h12V9M12 12v3"/>',
     terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
+    // 底部抽屉/面板：窗口下沿分隔线 + 中央把手，区别于 terminal 的命令提示符图标
+    panelBottom: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15h18"/><path d="M10 18h4"/>',
     save: '<path d="M5 3h11l3 3v15H5z"/><path d="M8 3v6h8V3M8 21v-7h8v7"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     // 新建标签：带 + 的标签页，区别于普通 plus（新建文件/文件夹）
@@ -61,6 +63,7 @@
     import: '<path d="M12 3v12m0 0l4-4m-4 4l-4-4M4 20h16"/>',
     export: '<path d="M12 15V3m0 0l4 4m-4-4L8 7M4 20h16"/>',
     eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><path d="M1 1l22 22"/>',
     health: '<path d="M3 12h4l2-6 4 12 2-6h6"/>',
     undo: '<path d="M9 7l-5 5 5 5"/><path d="M4 12h10a5 5 0 0 1 0 10"/>',
     redo: '<path d="M15 7l5 5-5 5"/><path d="M20 12H10a5 5 0 0 0 0 10"/>',

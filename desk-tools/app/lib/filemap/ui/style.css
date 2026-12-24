@@ -904,7 +904,127 @@ html[data-theme="dark"] .hero-ico {
 .hidden-toggle.icon-only { width: 22px; height: 20px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
 .hidden-toggle .ic, .hidden-toggle .ic svg, .hidden-toggle > span > svg { width: 13px; height: 13px; display: block; }
 .hidden-toggle:hover { background: var(--panel-3); color: var(--text); }
-.hidden-toggle.on { color: var(--accent); }
+.hidden-toggle.on { color: var(--accent); background: var(--accent-soft); }
+.hidden-toggle.bp-toggle { margin-right: 2px; }
+
+/* ---------- 底部多 Tab 面板（命令 Console / 搜索结果 / 任务 / 操作记录） ---------- */
+.bottom-panel[hidden], .run-pill[hidden], .bp-dot[hidden], .bp-badge[hidden] { display: none !important; }
+.bottom-panel {
+  height: var(--bp-height, 260px); flex: 0 0 auto;
+  display: flex; flex-direction: column;
+  background: var(--panel-2); border-top: 1px solid var(--line);
+  color: var(--text); font-size: 11.5px;
+}
+.bp-resizer { height: 5px; margin-top: -3px; cursor: ns-resize; position: relative; z-index: 2; flex: 0 0 5px; }
+.bp-resizer::after {
+  content: ""; position: absolute; left: 50%; top: 2px; transform: translateX(-50%);
+  width: 30px; height: 2px; border-radius: 999px; background: var(--line-strong); opacity: .55;
+}
+.bp-tabbar {
+  height: 34px; flex: 0 0 34px; display: flex; align-items: stretch; gap: 2px;
+  padding: 0 10px; border-bottom: 1px solid var(--line);
+}
+.bp-tab {
+  display: inline-flex; align-items: center; gap: 6px; padding: 0 11px;
+  border: 0; background: transparent; color: var(--text-2); font: inherit; font-size: 11.5px;
+  cursor: pointer; position: relative; white-space: nowrap;
+}
+.bp-tab:hover { color: var(--text); }
+.bp-tab.on { color: var(--text); font-weight: 600; }
+.bp-tab.on::after {
+  content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 2px;
+  border-radius: 2px 2px 0 0; background: var(--accent);
+}
+.bp-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.bp-badge {
+  min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--panel-3); color: var(--text-2);
+  font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.bp-tab.on .bp-badge { background: var(--accent); color: var(--accent-text); }
+.bp-acts { display: flex; align-items: center; gap: 4px; margin-left: auto; padding-left: 8px; }
+.bp-btn {
+  border: 1px solid transparent; background: transparent; color: var(--text-2);
+  font: inherit; font-size: 11px; padding: 3px 9px; border-radius: var(--radius); cursor: pointer;
+}
+.bp-btn:hover { background: var(--panel-3); border-color: var(--line); }
+.bp-btn.stop { color: var(--red); }
+.bp-btn:disabled { opacity: .45; cursor: not-allowed; }
+.bp-body { flex: 1; min-height: 0; display: none; flex-direction: column; }
+.bp-body.on { display: flex; }
+.bp-console-bar, .bp-searchbar {
+  height: 34px; flex: 0 0 34px; display: flex; align-items: center; gap: 8px;
+  padding: 0 14px; border-bottom: 1px solid var(--line);
+}
+.bp-console-bar input, .bp-searchbar input {
+  flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
+  color: var(--text); font: 11.5px/1.4 ui-monospace, "SF Mono", Consolas, monospace;
+}
+.bp-console-bar input::placeholder, .bp-searchbar input::placeholder { color: var(--text-3); }
+.bp-console {
+  flex: 1; min-height: 0; overflow: auto; padding: 10px 14px 12px;
+  font: 11.5px/1.65 ui-monospace, "SF Mono", Consolas, monospace;
+  color: var(--text); white-space: pre-wrap; word-break: break-all;
+}
+.bp-console .out-err { color: var(--red); }
+.bp-console .out-sys { color: var(--amber); }
+.bp-console .cursor {
+  display: inline-block; width: 6px; height: 13px; vertical-align: -2px;
+  background: var(--accent); animation: bp-blink 1s steps(1) infinite;
+}
+@keyframes bp-blink { 50% { opacity: 0; } }
+/* 交互终端（xterm.js 5.3）：配色由 JS 同步当前明暗/皮肤令牌 */
+.term-shell { margin-right: auto; color: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.bp-console-bar .bp-btn, .bp-console-bar .bp-select { flex: 0 0 auto; }
+.bp-select {
+  border: 1px solid transparent; background: transparent; color: var(--text-2);
+  font: inherit; font-size: 11px; padding: 3px 6px; border-radius: var(--radius);
+  cursor: pointer; outline: 0;
+}
+.bp-select:hover { background: var(--panel-3); border-color: var(--line); }
+.bp-select option { background: var(--panel); color: var(--text); }
+.bp-btn.danger { color: var(--red); }
+.bp-term { padding: 0; overflow: hidden; white-space: normal; word-break: normal; }
+.bp-term .xterm { height: 100%; }
+.bp-term .xterm .xterm-viewport { background: transparent !important; }
+.bp-term .xterm .xterm-screen { font-family: ui-monospace, "SF Mono", Consolas, "Microsoft YaHei", monospace; }
+.bp-list { flex: 1; min-height: 0; overflow: auto; padding: 6px 10px; }
+.bp-item {
+  display: flex; align-items: center; gap: 9px; padding: 5px 8px;
+  border-radius: var(--radius); color: var(--text-2);
+}
+.bp-item:hover { background: var(--panel-3); }
+.bp-item .bp-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-item .bp-meta { margin-left: auto; color: var(--text-3); font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bp-track { flex: 1; height: 5px; border-radius: 999px; background: var(--panel-3); overflow: hidden; }
+.bp-track i { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
+.bp-item.done .bp-track i { background: var(--green); }
+.bp-item em { color: var(--accent); font-style: normal; font-weight: 600; }
+.bp-foot {
+  height: 24px; flex: 0 0 24px; display: flex; align-items: center; gap: 10px;
+  padding: 0 14px; border-top: 1px solid var(--line); font-size: 10.5px; color: var(--text-3);
+}
+.bp-spacer { flex: 1; }
+/* 状态栏运行胶囊 */
+.run-pill {
+  display: inline-flex; align-items: center; gap: 7px; padding: 3px 6px 3px 9px;
+  background: var(--accent); color: var(--accent-text); border-radius: 999px;
+  font-size: 11px; white-space: nowrap; max-width: 320px;
+}
+.rp-spin {
+  width: 11px; height: 11px; flex: 0 0 auto;
+  border: 1.7px solid rgba(255,255,255,.4); border-top-color: #fff;
+  border-radius: 50%; animation: bp-spin .75s linear infinite;
+}
+@keyframes bp-spin { to { transform: rotate(360deg); } }
+.rp-name { overflow: hidden; text-overflow: ellipsis; max-width: 140px; font-weight: 600; }
+.rp-time { font-variant-numeric: tabular-nums; opacity: .85; }
+.rp-btn {
+  border: 0; background: rgba(255,255,255,.20); color: #fff; font: inherit; font-size: 10.5px;
+  padding: 1px 7px; border-radius: 999px; cursor: pointer;
+}
+.rp-btn:hover { background: rgba(255,255,255,.32); }
 
 /* ---------- 进度浮层 ---------- */
 .progress-host { position: fixed; right: 16px; bottom: 40px; display: flex; flex-direction: column; gap: 8px; z-index: 100; }
@@ -1249,6 +1369,58 @@ pre.viewer-text { white-space: pre-wrap; word-break: break-word; font-size: 12px
   opacity: 0; transition: opacity .14s var(--ease-out), transform .14s var(--ease-out);
 }
 .locate-badge.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* ---------- 单栏三栏底栏统一 28px：磁盘信息 / 栏状态 / 信息栏底栏完全齐平 ----------
+   .workspace.single-layout 由 applyLayout() 切换；磁盘条负边距贴边通栏，
+   消除侧栏 8px 内边距造成的错位；信息栏滚动区与底栏分离，操作按钮固定可达。 */
+.workspace.single-layout { --footer-h: 28px; }
+.workspace.single-layout .sidebar { padding: 8px 8px 0; transition: none; }
+.workspace.single-layout .disk-info {
+  height: var(--footer-h); flex: 0 0 var(--footer-h); margin: 0 -8px; padding: 0 12px;
+  display: flex; align-items: center; gap: 6px; white-space: nowrap;
+  border-top: 1px solid var(--line); background: var(--glass-sub);
+  font-size: 10px; color: var(--text-3); line-height: 1;
+}
+.workspace.single-layout .disk-info .dk-free { overflow: hidden; text-overflow: ellipsis; }
+.workspace.single-layout .disk-info .disk-bar {
+  width: 30px; height: 4px; margin: 0; flex: 0 0 30px;
+  background: var(--line-strong);
+}
+.workspace.single-layout .disk-info .disk-pct {
+  margin-left: auto; font-variant-numeric: tabular-nums;
+  color: var(--text-2); font-weight: 600; flex: 0 0 auto;
+}
+.workspace.single-layout .pane-status {
+  height: var(--footer-h); flex: 0 0 var(--footer-h); padding: 0 12px;
+  background: var(--glass-sub); border-top: 1px solid var(--line);
+}
+.workspace.single-layout .pane.focused .pane-status { background: var(--glass-sub); }
+.workspace.single-layout #infoPane[data-foot="1"] {
+  display: flex !important; flex-direction: column; overflow: hidden; padding: 0;
+  background: var(--bg);
+}
+.workspace.single-layout .ip-scroll {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 16px 16px 12px;
+}
+.workspace.single-layout #infoPane .ip-actions { display: none; }
+.workspace.single-layout .ip-foot {
+  height: var(--footer-h); flex: 0 0 var(--footer-h); padding: 0 12px;
+  display: flex; align-items: center; gap: 8px;
+  border-top: 1px solid var(--line); background: var(--glass-sub);
+  font-size: 10.5px; color: var(--text-3); white-space: nowrap;
+}
+.workspace.single-layout .ip-foot .ipf-name {
+  color: var(--text-2); font-weight: 600;
+  max-width: 112px; overflow: hidden; text-overflow: ellipsis;
+}
+.workspace.single-layout .ip-foot .ipf-sub { color: var(--text-3); }
+.workspace.single-layout .ip-foot .ipf-acts { margin-left: auto; display: flex; gap: 2px; }
+.workspace.single-layout .ip-foot .ipf-btn {
+  height: 20px; padding: 0 6px; border: 0; border-radius: 4px;
+  background: transparent; color: var(--text-2); font-size: 10.5px; cursor: pointer;
+}
+.workspace.single-layout .ip-foot .ipf-btn:hover { background: var(--panel-3); color: var(--text); }
+.workspace.single-layout .ip-foot .ipf-btn.primary { color: var(--accent); font-weight: 600; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

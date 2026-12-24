@@ -78,6 +78,8 @@ DEFAULTS = {
         "sectionCollapsed": {},
         "sidebarFilter": "",
         "sidebarView": "fav",                 # 侧栏默认打开收藏树（fav=收藏树 / dir=目录树）
+        "consoleShell": "gitbash",            # Console 交互终端 shell：gitbash | cmd | powershell（其他系统用 $SHELL）
+        "consoleCloseOnHide": False,          # 收起底部面板时是否自动关闭终端释放内存
     },
     "onboardingSeen": False,
     "syncSystemNew": True,                 # 新建文件菜单同步 Windows 系统右键 ShellNew 注册类型
@@ -400,6 +402,9 @@ def load(defaults=None):
     # ui 子字段：保留旧版扩展键（fsSelected 等），再覆盖新版标准键
     ui = as_dict(cfg.get("ui"))
     cfg["ui"] = dict(ui)
+    shell_pref = as_str(ui.get("consoleShell"), "gitbash").strip().lower()
+    if shell_pref not in ("gitbash", "cmd", "powershell"):
+        shell_pref = "gitbash"
     cfg["ui"].update({
         "fontScale": as_int(ui.get("fontScale"), FONT_DEFAULT, low=FONT_MIN, high=FONT_MAX),
         "navExpanded": {k: bool(v) for k, v in as_dict(ui.get("navExpanded")).items()
@@ -412,6 +417,8 @@ def load(defaults=None):
         "sectionCollapsed": _bool_map(ui.get("sectionCollapsed")),
         "sidebarFilter": as_str(ui.get("sidebarFilter"), ""),
         "sidebarView": "dir" if as_str(ui.get("sidebarView"), "fav") == "dir" else "fav",
+        "consoleShell": shell_pref,
+        "consoleCloseOnHide": as_bool(ui.get("consoleCloseOnHide"), False),
     })
 
     # 标签定义：只接受名称合法 + 颜色合法
