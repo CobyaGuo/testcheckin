@@ -13,12 +13,17 @@
     // 苹果皮肤默认开启，仅显式 standard 才回退经典皮肤（与 FileMap 口径一致）。
     var s = localStorage.getItem('desktools-skin-commandmap');
     if (s !== 'standard') document.documentElement.setAttribute('data-skin', 'apple');
+    // Emoji 图标风格：仅显式开启时生效，默认线性 SVG 图标
+    if (localStorage.getItem('desktools-emoji-commandmap') === '1') {
+      document.documentElement.setAttribute('data-emoji', '1');
+    }
   } catch (e) {}
 })();
 </script>
 <link rel="stylesheet" href="../../ui-common/theme.css">
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="apple.css">
+<link rel="stylesheet" href="emoji.css">
 </head>
 <body>
 <div class="app" id="app">
@@ -148,5 +153,6 @@
 
 <script src="../../ui-common/ui.js"></script>
 <script src="app.js"></script>
+<script src="emoji.js"></script>
 </body>
 </html>

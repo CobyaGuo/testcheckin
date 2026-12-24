@@ -51,8 +51,6 @@ html[data-emoji="1"] .fico {
   box-shadow: none !important; color: inherit !important; opacity: 1 !important;
 }
 html[data-emoji="1"] .fico .emoji-file { font-size: 17px; }
-html[data-emoji="1"] .file-list.grid-view .fico .emoji-file { font-size: 26px; }
-html[data-emoji="1"] .file-list.gallery-view .fico .emoji-file { font-size: 32px; }
 
 /* Tab 文件夹图标：去掉彩色圆角外框，只保留裸 emoji */
 html[data-emoji="1"] .tab .tab-fav {

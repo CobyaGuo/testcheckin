@@ -1,0 +1,31 @@
+/* SSHMap Emoji 图标风格（纯视觉覆盖层）
+   启用条件：html[data-emoji="1"]；与 data-skin / data-theme 正交。
+   只把线性 SVG 图标替换为 emoji，不改 DOM 结构、布局与交互。 */
+
+.emoji-glyph {
+  display: none;
+  font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+  line-height: 1; font-style: normal; vertical-align: middle;
+  white-space: nowrap; -webkit-font-smoothing: antialiased;
+}
+html[data-emoji="1"] .emoji-glyph { display: inline-block; }
+/* 文本字形继承前景色，保证在强调色实底上反白可读；
+   强制 text presentation，避免 Windows 回退成彩色 emoji 方块 */
+html[data-emoji="1"] .emoji-glyph.e-text {
+  color: inherit;
+  font-family: "Segoe UI Symbol", "Segoe UI", "Apple Symbols", sans-serif;
+  font-variant-emoji: text;
+}
+html[data-emoji="1"] .ic svg { display: none !important; }
+
+html[data-emoji="1"] .ic .e-ic { font-size: 14px; }
+html[data-emoji="1"] .ic.sm .e-ic { font-size: 12px; }
+html[data-emoji="1"] .ic.lg .e-ic { font-size: 17px; }
+html[data-emoji="1"] .brand-mark .ic .e-ic {
+  font-size: 16px; color: var(--accent-text);
+  font-family: "Segoe UI Symbol", "Segoe UI", "Apple Symbols", sans-serif;
+  font-variant-emoji: text;
+}
+html[data-emoji="1"] .menu-item .mi-ic .e-ic { font-size: 13px; }
+html[data-emoji="1"] .tree-node .tw .e-ic { font-size: 11px; }
+html[data-emoji="1"] .tree-node:not(.expanded) .tw .e-ic { transform: rotate(-90deg); }

@@ -100,6 +100,7 @@ class Api(SessionMixin, StoreMixin, NavMixin):
             "ui": {
                 "theme": theme,
                 "skin": skin,
+                "emojiIcons": self.ui_layout.get("emojiIcons", ""),
                 "fontScale": clamp_font_scale(self.ui_layout.get("fontScale", 0)),
                 "splitterRatio": self.ui_layout.get("splitterRatio", []),
                 "maximized": bool(self.ui_layout.get("maximized", False)),

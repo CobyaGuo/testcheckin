@@ -30,6 +30,7 @@
   const ico = FMUI.ico;
   function hydrateIcons() {
     $$('[data-ico]').forEach((el) => { el.innerHTML = ico(el.getAttribute('data-ico')); });
+    if (window.CMEmoji) window.CMEmoji.paint(document.documentElement);
   }
   const esc = FMUI.esc;
 
@@ -2153,6 +2154,16 @@
   function isAppleSkin() {
     return document.documentElement.getAttribute('data-skin') !== 'standard';
   }
+  // Emoji 图标风格：纯外观偏好，默认线性 SVG，不触碰任何业务/功能逻辑。
+  function isEmoji() {
+    return document.documentElement.getAttribute('data-emoji') === '1';
+  }
+  function applyEmoji(on, persist) {
+    const enabled = window.CMEmoji ? window.CMEmoji.set(on) : !!on;
+    state.ui.emojiIcons = enabled ? '1' : '0';
+    if (persist) persistSoon();
+    return enabled;
+  }
   function applyFontScale(scale) {
     state.ui.fontScale = scale;
     document.documentElement.style.zoom = String(1 + scale * 0.06);
@@ -2221,6 +2232,7 @@
         { act: 'zoom-reset', label: '恢复默认', shortcut: 'Ctrl+0' },
         { act: 'sep2', sep: true },
         { act: 'appleskin', label: '苹果风格', checked: isAppleSkin() },
+        { act: 'emoji', label: 'Emoji 图标风格', checked: isEmoji() },
         { act: 'theme-dark', label: '深色', checked: state.ui.theme === 'dark' },
         { act: 'theme-light', label: '浅色（米灰）', checked: state.ui.theme === 'light' },
       ] : [
@@ -2235,6 +2247,7 @@
         else if (act === 'zoom-out') applyFontScale(state.ui.fontScale - 1);
         else if (act === 'zoom-reset') applyFontScale(0);
         else if (act === 'appleskin') applySkin(!isAppleSkin(), true);
+        else if (act === 'emoji') applyEmoji(!isEmoji(), true);
         else if (act === 'theme-dark') applyTheme('dark');
         else if (act === 'theme-light') applyTheme('light');
         else if (act === 'help' || act === 'about') showHelp();
@@ -2416,6 +2429,11 @@
     document.documentElement.setAttribute('data-theme', ui.theme === 'light' ? 'light' : 'dark');
     // 苹果皮肤默认开启：仅后端显式存档 standard 才回退，尊重首屏脚本已应用的状态。
     if (ui.skin === 'standard') applySkin(false, false);
+    // Emoji 图标风格：后端有记录时以后端为准，否则沿用首屏 localStorage 值。
+    if (window.CMEmoji && ui.emojiIcons !== undefined) {
+      window.CMEmoji.set(ui.emojiIcons === '1' || ui.emojiIcons === true);
+    }
+    state.ui.emojiIcons = isEmoji() ? '1' : '0';
     document.documentElement.style.zoom = String(1 + (ui.fontScale || 0) * 0.06);
     const nav = ui.nav || {};
     state.nav = {

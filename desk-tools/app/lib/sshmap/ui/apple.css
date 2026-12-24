@@ -286,8 +286,8 @@ html[data-skin="apple"] .tree-node.active .tn-ic svg,
 html[data-skin="apple"] .tree-node.active[data-kind] .tn-ic,
 html[data-skin="apple"] .tree-node.active .tw { color: var(--accent-text); }
 html[data-skin="apple"] .tree-node.active .tn-count {
-  background: rgba(255, 255, 255, .22); color: var(--accent-text);
-  border-radius: 999px; padding: 0 5px; font-weight: 600;
+  background: transparent; color: var(--accent-text);
+  font-weight: 600;
 }
 html[data-skin="apple"] .tree-node.active .tn-edit { color: var(--accent-text); }
 html[data-skin="apple"] .tree-node.active .tn-edit:hover { background: rgba(255,255,255,.22); color: var(--accent-text); }

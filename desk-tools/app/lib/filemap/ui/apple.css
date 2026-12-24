@@ -1425,6 +1425,16 @@ html[data-skin="apple"] .ip-hero {
 html[data-skin="apple"][data-theme="dark"] .ip-hero {
   --ip-paper: #35353a; --ip-fold: #44444a; --ip-rule: #4a4a52;
 }
+/* 大图标 / 画廊视图与信息栏头部共用同一套折角文档材质 */
+html[data-skin="apple"] .hero-ico {
+  --ip-paper: #ffffff; --ip-fold: #ececf2; --ip-rule: #e5e5ea;
+}
+html[data-skin="apple"][data-theme="dark"] .hero-ico {
+  --ip-paper: #35353a; --ip-fold: #44444a; --ip-rule: #4a4a52;
+}
+html[data-skin="apple"] .file-list.gallery-view .row.selected .hero-ico {
+  --ip-paper: #ffffff; --ip-fold: #ececf2; --ip-rule: #e5e5ea;
+}
 html[data-skin="apple"] .ip-doc-ic.k-green  { --ip-kind: var(--badge-green); }
 html[data-skin="apple"] .ip-doc-ic.k-orange { --ip-kind: var(--badge-orange); }
 html[data-skin="apple"] .ip-doc-ic.k-blue   { --ip-kind: var(--badge-blue); }

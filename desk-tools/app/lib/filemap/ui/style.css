@@ -408,6 +408,20 @@ html[data-theme="dark"] .ip-hero {
 .ip-ic-halo { fill: var(--ip-kind); opacity: .13; }
 .ip-ic-ring { fill: var(--ip-paper); stroke: var(--ip-kind); stroke-width: 2; }
 .ip-ic-link { fill: none; stroke: var(--ip-kind); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+/* 大图标 / 画廊视图：统一采用信息栏头部折角文档图标（无外框），不受 Emoji 模式影响 */
+.hero-ico {
+  display: none;
+  --ip-paper: #ffffff; --ip-fold: #ececf2; --ip-rule: #e5e5ea;
+}
+html[data-theme="dark"] .hero-ico {
+  --ip-paper: #2b3038; --ip-fold: #383e48; --ip-rule: #434a56;
+}
+.hero-ico .ip-doc-ic { width: 40px; height: 40px; display: block; }
+.file-list.grid-view .row .r-name .fico,
+.file-list.gallery-view .row .r-name .fico { display: none !important; }
+.file-list.grid-view .row .r-name .hero-ico,
+.file-list.gallery-view .row .r-name .hero-ico { display: block; }
+.file-list.gallery-view .row .r-name .hero-ico .ip-doc-ic { width: 52px; height: 52px; }
 .ip-head-txt { flex: 1; min-width: 0; }
 .ip-name { text-align: left; font-weight: 650; font-size: 13.5px; word-break: break-all; color: var(--text); }
 .ip-path { text-align: left; color: var(--text-3); font-size: 10.5px; word-break: break-all; margin: 3px 0 0; }

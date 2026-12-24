@@ -13,6 +13,8 @@
     // 苹果皮肤默认开启，仅显式 standard 才回退经典皮肤（与 FileMap / CommandMap 口径一致）。
     var s = localStorage.getItem('desktools-skin-sshmap');
     if (s !== 'standard') document.documentElement.setAttribute('data-skin', 'apple');
+    var e = localStorage.getItem('desktools-emoji-sshmap');
+    if (e === '1') document.documentElement.setAttribute('data-emoji', '1');
   } catch (e) {}
 })();
 </script>
@@ -20,6 +22,7 @@
 <link rel="stylesheet" href="vendor/xterm.min.css">
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="apple.css">
+<link rel="stylesheet" href="emoji.css">
 </head>
 <body>
 <div class="app" id="app">
@@ -168,6 +171,7 @@
 <div class="toast-host" id="toastHost"></div>
 
 <script src="../../ui-common/ui.js"></script>
+<script src="emoji.js"></script>
 <script src="vendor/xterm.min.js"></script>
 <script src="vendor/xterm-addon-fit.min.js"></script>
 <script src="app.js"></script>

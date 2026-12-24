@@ -261,7 +261,7 @@ html[data-skin="apple"] .tree-node.active .tn-ic,
 html[data-skin="apple"] .tree-node.active .tn-label,
 html[data-skin="apple"] .tree-node.active[data-kind] .tn-ic { color: var(--accent-text); }
 html[data-skin="apple"] .tree-node.active .tn-count {
-  background: rgba(255, 255, 255, .22); color: var(--accent-text);
+  background: transparent; color: var(--accent-text);
 }
 html[data-skin="apple"] .tree-node:hover:not(.active) { background: var(--panel-3); }
 html[data-skin="apple"] .tree-node[data-kind="tag"] .tn-ic,

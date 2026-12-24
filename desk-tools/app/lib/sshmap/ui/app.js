@@ -12,7 +12,7 @@
     hosts: [], commands: [], settings: {}, warnings: [], ui: {},
     navScope: { kind: 'all', key: '' }, searchText: '', hostFilter: '',
     navTree: [], visibleHosts: [], visibleCommands: [],
-    activeSid: null, sessions: [], views: {}, terms: {},
+    activeSid: null, activeHostId: null, sessions: [], views: {}, terms: {},
     booted: false,
   };
 
@@ -38,6 +38,15 @@
   }
   function isAppleSkin() {
     return document.documentElement.getAttribute('data-skin') !== 'standard';
+  }
+  function isEmoji() {
+    return document.documentElement.getAttribute('data-emoji') === '1';
+  }
+  function applyEmoji(on, persist) {
+    const enabled = window.SMEmoji ? window.SMEmoji.set(on) : !!on;
+    S.ui.emojiIcons = enabled ? '1' : '0';
+    if (persist) persistUi();
+    return enabled;
   }
   function appleMotionEnabled() {
     return document.documentElement.getAttribute('data-skin') === 'apple' &&
@@ -93,6 +102,11 @@
     applyTheme(S.ui.theme || 'dark');
     // 苹果皮肤默认开启；仅后端显式保存 standard 才回退经典皮肤
     applySkin(S.ui.skin !== 'standard', false);
+    // Emoji 图标风格：后端有记录时以后端为准，否则沿用首屏 localStorage 值
+    if (window.SMEmoji && S.ui.emojiIcons !== undefined) {
+      window.SMEmoji.set(S.ui.emojiIcons === '1' || S.ui.emojiIcons === true);
+    }
+    S.ui.emojiIcons = isEmoji() ? '1' : '0';
     applyFontScale(S.ui.fontScale || 0);
     // 先恢复栏位可见性，再按权重布局，避免隐藏栏仍占位导致右侧空白
     if (S.ui.hostPaneVisible === false) $('hostcol').hidden = true;
@@ -102,6 +116,7 @@
 
     // 把 HTML 里的 data-ico 占位替换成 SVG 图标（与 CommandMap 同款）
     $$('[data-ico]').forEach((el) => { el.innerHTML = ico(el.getAttribute('data-ico')); });
+    if (window.SMEmoji) window.SMEmoji.paint(document.documentElement);
 
     buildScopeChips();
     renderNavTree();
@@ -275,6 +290,7 @@
         { act: 'sep2', sep: true },
         { act: 'stats', label: '全库总览', shortcut: 'F2' },
         { act: 'sep3', sep: true },
+        { act: 'emoji', label: 'Emoji 图标风格', checked: isEmoji() },
         { act: 'appleskin', label: '苹果风格', checked: isAppleSkin() },
         { act: 'theme-dark', label: '深色', checked: S.ui.theme === 'dark' },
         { act: 'theme-light', label: '浅色（米灰）', checked: S.ui.theme === 'light' },
@@ -286,6 +302,9 @@
         else if (act === 'zoom-out') setFontScale(-1);
         else if (act === 'zoom-reset') setFontScale(-(parseInt(S.ui.fontScale || 0, 10) || 0));
         else if (act === 'stats') showStats(true);
+        else if (act === 'emoji') {
+          applyEmoji(!isEmoji(), true);
+        }
         else if (act === 'appleskin') {
           const on = !isAppleSkin();
           applySkin(on, true);
@@ -563,6 +582,7 @@
     }
     if (!items.length) return;
     const cm = $('contextMenu');
+    cm.dataset.owner = 'tree';
     cm.innerHTML = menuHtml(items);
     bindMenu(cm, items, (act) => handleTreeAction(act, n));
     cm.hidden = false;
@@ -773,7 +793,7 @@
     }
     list.forEach((h) => {
       const card = document.createElement('div');
-      card.className = 'host-card';
+      card.className = 'host-card' + (h.id === S.activeHostId ? ' selected' : '');
       card.dataset.id = h.id;
       card.title = hostTooltip(h);
       const state = hostState(h.id);
@@ -786,16 +806,29 @@
         '<button type="button" class="c-more" title="更多操作（连接 / 编辑 / 详情）">' + ico('more', 'sm') + '</button>';
       card.onclick = () => showHostDetail(h);
       card.ondblclick = () => connectHost(h.id);
-      card.addEventListener('contextmenu', (e) => openHostMenu(h, e.clientX, e.clientY));
+      card.addEventListener('contextmenu', (e) => {
+        e.preventDefault(); e.stopPropagation();
+        S.activeHostId = h.id;
+        syncHostSelection();
+        openHostMenu(h, e.clientX, e.clientY);
+      });
       const moreBtn = card.querySelector('.c-more');
       if (moreBtn) moreBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        S.activeHostId = h.id;
+        syncHostSelection();
         const r = e.currentTarget.getBoundingClientRect();
         openHostMenu(h, r.left - 140, r.bottom + 2);
       });
       host.appendChild(card);
     });
     $('hostCount').textContent = list.length + '/' + S.hosts.length + ' 台';
+  }
+
+  function syncHostSelection() {
+    $$('#hostList .host-card').forEach((c) => {
+      c.classList.toggle('selected', c.dataset.id === S.activeHostId);
+    });
   }
 
   function openHostMenu(h, x, y) {
@@ -807,19 +840,24 @@
       { act: 'delete', label: '删除主机', ico: 'trash' },
     ];
     const cm = $('contextMenu');
+    cm.dataset.owner = 'host';
+    cm.dataset.hostId = h.id;
     cm.innerHTML = menuHtml(items);
-    bindMenu(cm, items, (act) => {
-      if (act === 'connect') connectHost(h.id);
-      else if (act === 'detail') showHostDetail(h);
-      else if (act === 'edit') openHostDialog(h);
-      else if (act === 'delete') confirmDialog('删除主机「' + h.name + '」？', '此操作不可撤销，已建立的连接不会中断。').then(async (ok) => {
-        if (!ok || !api()) return;
-        await api().deleteHost(h.id);
-        await refreshAll(); await pushScope(); toast('已删除');
-      });
-    });
     cm.hidden = false;
     placeMenu(cm, x, y);
+  }
+
+  function hostMenuAction(act, h) {
+    if (!h) return;
+    if (act === 'connect') connectHost(h.id);
+    else if (act === 'detail') showHostDetail(h);
+    else if (act === 'edit') openHostDialog(h);
+    else if (act === 'delete') confirmDialog('删除主机「' + h.name + '」？', '此操作不可撤销，已建立的连接不会中断。').then(async (ok) => {
+      if (!ok || !api()) return;
+      await api().deleteHost(h.id);
+      if (S.activeHostId === h.id) S.activeHostId = null;
+      await refreshAll(); await pushScope(); toast('已删除');
+    });
   }
 
   // ---------------- 会话卡 / tab ----------------
@@ -1474,6 +1512,9 @@
     $('detailHead').textContent = '详情';
   }
   function showHostDetail(h) {
+    S.activeHostId = h.id;
+    syncHostSelection();
+    if ($('detailcol').hidden) { togglePane('detailcol', 'detailPaneVisible'); persistUi(); }
     $('detailEmpty').hidden = true; $('statsPage').hidden = true; $('detailPage').hidden = false;
     $('detailHead').textContent = '主机 · ' + h.name;
     $('detailCard').innerHTML =
@@ -1636,6 +1677,19 @@
 
   // ---------------- 全局快捷键与回调 ----------------
   function bindGlobals() {
+    // 主机右键菜单：稳定事件委托，避免每次弹出重绑监听被重绘/图标层替换打断
+    const ctxMenu = $('contextMenu');
+    ctxMenu.addEventListener('mousedown', (e) => e.stopPropagation());
+    ctxMenu.addEventListener('click', (e) => {
+      if (ctxMenu.dataset.owner !== 'host') return;
+      const node = e.target.closest ? e.target.closest('.menu-item') : null;
+      if (!node || !ctxMenu.contains(node)) return;
+      e.stopPropagation();
+      const act = node.dataset.act;
+      const host = S.hosts.find((x) => x.id === ctxMenu.dataset.hostId);
+      closeMenus();
+      hostMenuAction(act, host);
+    });
     // 点空白处关闭菜单
     document.addEventListener('click', (e) => {
       if (!e.target.closest('.menu-top') && !e.target.closest('#newSessionBtn') &&

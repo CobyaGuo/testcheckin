@@ -1853,7 +1853,7 @@
     // 仅虚拟链接保留 HTML5 DnD，用于拖到左侧链接分组改组。
     row.draggable = /^filemap:\/\/link\//.test(e.path);
     row.innerHTML =
-      `<span class="r-name">${fileIcon(e)}<span class="label">${esc(e.name)}</span>${fileTagDots(e)}</span>` +
+      `<span class="r-name">${fileIcon(e)}<span class="hero-ico">${infoHeroIcon(e)}</span><span class="label">${esc(e.name)}</span>${fileTagDots(e)}</span>` +
       `<span class="r-size">${esc(e.sizeText)}</span>` +
       `<span class="r-time">${esc(e.mtimeText)}</span>`;
     return row;
@@ -2421,7 +2421,7 @@
       row.dataset.isdir = (e.isDir && !/^filemap:\/\//.test(e.path)) ? '1' : '';
       row.draggable = /^filemap:\/\/link\//.test(e.path);
       const icon = fileIcon(e);
-      row.innerHTML = `<span class="r-name">${icon}<span class="label">${esc(e.name)}</span>${fileTagDots(e)}</span>` +
+      row.innerHTML = `<span class="r-name">${icon}<span class="hero-ico">${infoHeroIcon(e)}</span><span class="label">${esc(e.name)}</span>${fileTagDots(e)}</span>` +
         `<span class="r-size">${esc(e.sizeText || '')}</span>` +
         `<span class="r-time">${esc(e.mtimeText || '')}</span>`;
       frag.appendChild(row);
