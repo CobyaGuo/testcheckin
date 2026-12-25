@@ -1479,8 +1479,13 @@ class Api:
                             "size": 0 if is_dir else st.st_size, "mtime": st.st_mtime,
                             "isDir": is_dir, "tags": extra_tags.get(full.lower(), [])}
                 if pred(info_obj):
+                    # 与 listDir 同口径：数值 size/mtime 供排序，sizeText/mtimeText 供展示
                     found.append({"name": name, "path": full, "dir": root,
-                                  "isDir": is_dir, "size": core.fmt_size(0 if is_dir else st.st_size)})
+                                  "isDir": is_dir, "ext": ext,
+                                  "size": 0 if is_dir else st.st_size,
+                                  "sizeText": "" if is_dir else core.fmt_size(st.st_size),
+                                  "mtime": st.st_mtime,
+                                  "mtimeText": core.mtime_text(st.st_mtime)})
                     if len(found) >= MAX:
                         truncated = True
                 return len(found) < MAX

@@ -1,6 +1,9 @@
 /* FileMap — 应用专属样式（共享设计系统在 ../../ui-common/theme.css）
    主题令牌 / 基础重置 / 图标 / 树节点在 ui-common/theme.css 中统一定义；
    本文件只保留 FileMap 独有的工作区、双栏、聚合视图、弹窗等布局规则。 */
+/* 文件列表 / 搜索结果共用的三列口径（苹果皮肤在 apple.css 覆盖） */
+:root { --fm-cols: 1fr 88px 122px; }
+
 /* ---------- 外层骨架布局（c0d036f 抽取公共底座时误删，此处恢复）---------- */
 /* .app / .menubar / .quickbar / .workspace / .sidebar / .tree-switch /
    .sidebar-search / .sidebar-scroll 等外层容器；theme.css 只提供令牌与树节点，
@@ -961,6 +964,8 @@ html[data-theme="dark"] .hero-ico {
   flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
   color: var(--text); font: 11.5px/1.4 ui-monospace, "SF Mono", Consolas, monospace;
 }
+.bp-searchbar .bp-btn { flex: 0 0 auto; }
+.bp-searchbar #bpSearchScope { flex: 0 1 180px; }
 .bp-console-bar input::placeholder, .bp-searchbar input::placeholder { color: var(--text-3); }
 .bp-console {
   flex: 1; min-height: 0; overflow: auto; padding: 10px 14px 12px;
@@ -1001,6 +1006,35 @@ html[data-theme="dark"] .hero-ico {
 .bp-track i { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
 .bp-item.done .bp-track i { background: var(--green); }
 .bp-item em { color: var(--accent); font-style: normal; font-weight: 600; }
+/* 搜索结果列头与行：与文件栏三列完全同构（名称含标签点 / 大小 / 修改时间） */
+.bp-list-head {
+  height: 28px; flex: 0 0 28px;
+  display: grid; grid-template-columns: var(--fm-cols);
+  align-items: center; padding: 0 10px;
+  font-size: 10px; font-weight: 700; letter-spacing: .06em; color: var(--text-3);
+  background: var(--panel-2); border-bottom: 1px solid var(--line);
+}
+.bp-list-head .col-size, .bp-list-head .col-time { text-align: right; }
+.bp-item.bp-result {
+  display: grid; grid-template-columns: var(--fm-cols); gap: 0;
+  align-items: center; height: 34px; padding: 0 10px;
+  border-bottom: 1px solid var(--line-soft); border-radius: 6px;
+  font-size: 12px; color: var(--text);
+}
+.bp-result .r-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bp-result .r-name .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-result .r-name .tags-mini { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; margin-right: 8px; flex: 0 0 auto; }
+.bp-result .r-size, .bp-result .r-time { text-align: right; color: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.bp-result:hover { background: var(--panel-3); }
+/* 操作记录 / 任务：结构化明细 */
+.bp-op {
+  flex: 0 0 auto; padding: 1px 6px; border-radius: var(--radius);
+  background: var(--accent-soft); color: var(--accent);
+  font-size: 10.5px; font-weight: 600; white-space: nowrap;
+}
+.bp-log-fields { display: flex; flex-wrap: wrap; gap: 4px 10px; flex: 1; min-width: 0; }
+.bp-field { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-field b { color: var(--text-3); font-weight: 500; margin-right: 4px; }
 .bp-foot {
   height: 24px; flex: 0 0 24px; display: flex; align-items: center; gap: 10px;
   padding: 0 14px; border-top: 1px solid var(--line); font-size: 10.5px; color: var(--text-3);

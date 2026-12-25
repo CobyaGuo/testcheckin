@@ -20,6 +20,70 @@ MKDIR = "mkdir"      # data={"paths":[path,...]}
 TOUCH = "touch"      # data={"items":[{"path":p,"content":bytes|str},...]}
 DELETE = "delete"    # data={"entries":[{"orig":原路径,"recycled":回收站路径},...]}
 
+_OP_NAMES = {
+    COPY: "复制", MOVE: "移动", RENAME: "重命名",
+    MKDIR: "新建文件夹", TOUCH: "新建文件", DELETE: "删除到回收站",
+}
+
+
+def _short_list(items, limit=4):
+    vals = [str(x) for x in items if x]
+    if len(vals) <= limit:
+        return "、".join(vals)
+    return "、".join(vals[:limit]) + " 等 %d 项" % len(vals)
+
+
+def _common_dir(paths):
+    """同一父目录返回该目录，跨目录返回「多个目录」。"""
+    dirs = [os.path.dirname(os.path.abspath(str(p))) for p in paths if p]
+    if not dirs:
+        return ""
+    key = (lambda s: s.lower()) if os.name == "nt" else (lambda s: s)
+    if len({key(d) for d in dirs}) == 1:
+        return dirs[0]
+    return "多个目录"
+
+
+def describe_entry(entry):
+    """把撤销条目解析成「操作记录」可展示的结构化字段：操作名、[[标签, 值], ...]、摘要。"""
+    data = entry.data or {}
+    kind = entry.kind
+    op = _OP_NAMES.get(kind) or entry.label or "操作"
+    fields = []
+    if kind == RENAME and data.get("pairs"):
+        pairs = data["pairs"]
+        olds = [os.path.basename(str(o)) for o, _ in pairs]
+        news = [os.path.basename(str(n)) for _, n in pairs]
+        fields = [("原名", _short_list(olds)), ("新名", _short_list(news)),
+                  ("位置", _common_dir([o for o, _ in pairs]))]
+        if len(pairs) > 1:
+            op = "批量重命名"
+            fields.append(("数量", "%d 项" % len(pairs)))
+    elif kind == MKDIR and data.get("paths"):
+        paths = data["paths"]
+        fields = [("名称", _short_list([os.path.basename(str(p)) for p in paths])),
+                  ("位置", _common_dir(paths))]
+    elif kind == TOUCH and data.get("items"):
+        paths = [it.get("path", "") for it in data["items"] if isinstance(it, dict)]
+        fields = [("名称", _short_list([os.path.basename(str(p)) for p in paths])),
+                  ("位置", _common_dir(paths))]
+    elif kind == DELETE and data.get("entries"):
+        paths = [ent.get("orig", "") for ent in data["entries"] if isinstance(ent, dict)]
+        fields = [("名称", _short_list([os.path.basename(str(p)) for p in paths])),
+                  ("位置", _common_dir(paths))]
+        if len(paths) > 1:
+            fields.append(("数量", "%d 项" % len(paths)))
+    elif data.get("pairs"):
+        pairs = data["pairs"]
+        fields = [("来源", _short_list([os.path.basename(str(s)) for s, _ in pairs])),
+                  ("目标", _short_list([os.path.basename(str(d)) for _, d in pairs])),
+                  ("位置", _common_dir([d for _, d in pairs]))]
+    elif data.get("paths"):
+        fields = [("名称", _short_list([os.path.basename(str(p)) for p in data["paths"]])),
+                  ("位置", _common_dir(data["paths"]))]
+    detail = " · ".join("%s %s" % (k, v) for k, v in fields if v) or entry.label
+    return op, fields, detail
+
 
 class UndoEntry:
     __slots__ = ("kind", "label", "data")
@@ -47,8 +111,10 @@ class UndoManager:
         if len(self._undo) > self.limit:
             del self._undo[0]
         self._redo.clear()
+        op, fields, detail = describe_entry(entry)
         self._log.append({"id": id(entry), "time": time.strftime("%H:%M:%S"),
-                          "kind": entry.kind, "label": entry.label, "undone": False})
+                          "kind": entry.kind, "label": entry.label, "op": op,
+                          "fields": fields, "detail": detail, "undone": False})
         if len(self._log) > self.limit:
             del self._log[0:len(self._log) - self.limit]
 

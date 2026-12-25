@@ -1781,7 +1781,8 @@
       return;
     }
     const options = JSON.stringify({ recursive: !!p.filterRec, dirs: true, hidden: !!state.showHidden, max: 5000 });
-    const r = await call('runQueryEx', q, JSON.stringify([p.path]), JSON.stringify(collectTags()), options);
+    const r = await trackJob(call('runQueryEx', q, JSON.stringify([p.path]), JSON.stringify(collectTags()), options),
+      { op: '搜索', query: q, scope: p.path });
     if (r && r.empty) { renderSearchResults([], q, p.path, false); return; }
     if (!r || !r.jobId) return;
     // 结果回填到底部「搜索结果」Tab（记录 job -> 来源栏/条件），刷新或导航时自动作废
@@ -3236,7 +3237,9 @@
     const dst = cur(state.active).path;
     state.busy = true;
     setStatus('正在' + (state.clip.mode === 'cut' ? '移动' : '复制') + '…');
-    await call('copyMove', JSON.stringify(state.clip.paths), dst, state.clip.mode);
+    await trackJob(call('copyMove', JSON.stringify(state.clip.paths), dst, state.clip.mode), {
+      op: state.clip.mode === 'cut' ? '移动' : '复制', sources: state.clip.paths, dst,
+    });
     if (state.clip.mode === 'cut') state.clip = null;
   }
 
@@ -3341,7 +3344,10 @@
       title: '压缩为 ZIP', desc: '压缩包文件名：', value: '归档.zip',
       onOk: async (val) => {
         const name = /\.zip$/i.test(val) ? val : val + '.zip';
-        await call('zipPaths', JSON.stringify(paths), parent.replace(/\\$/, '') + '\\' + name);
+        const zipDst = parent.replace(/\\$/, '') + '\\' + name;
+        await trackJob(call('zipPaths', JSON.stringify(paths), zipDst), {
+          op: '压缩', sources: paths, dst: zipDst,
+        });
       },
     });
   }
@@ -3351,7 +3357,7 @@
     const paths = needSelection(); if (!paths) return;
     const zipPath = paths[0];
     const dst = cur(state.active).path;
-    call('unzipTo', zipPath, dst);
+    trackJob(call('unzipTo', zipPath, dst), { op: '解压缩', sources: [zipPath], dst });
   }
 
   async function doMd5() {
@@ -3364,6 +3370,39 @@
 
   /* ---------- 进度：统一汇入底部「任务」Tab ---------- */
   const jobs = new Map();
+  const jobMeta = new Map();  // jobId -> {op, sources, dst, query, scope, start}
+  function namesDesc(paths, limit) {
+    const names = (paths || []).map(fileName).filter(Boolean);
+    const n = limit || 4;
+    return names.length <= n ? names.join('、') : names.slice(0, n).join('、') + ` 等 ${names.length} 项`;
+  }
+  function jobText(m) {
+    if (!m) return '';
+    const parts = [];
+    if (m.sources && m.sources.length) parts.push('来源 ' + namesDesc(m.sources));
+    if (m.dst) parts.push('目标 ' + m.dst);
+    if (m.query) parts.push('条件 ' + m.query);
+    if (m.scope) parts.push('范围 ' + m.scope);
+    return parts.join(' · ');
+  }
+  // 提交异步任务时登记来源/目标，进度与完成记录都展示明细而非「复制 3 项」
+  function trackJob(promise, meta) {
+    return promise.then((r) => {
+      if (r && r.jobId) {
+        jobMeta.set(r.jobId, Object.assign({ start: Date.now() }, meta));
+        applyJobMeta(r.jobId);
+      }
+      return r;
+    });
+  }
+  function applyJobMeta(jobId) {
+    const m = jobMeta.get(jobId), row = jobs.get(jobId);
+    if (!m || !row) return;
+    const desc = jobText(m);
+    $('.bp-op', row).textContent = m.op || '任务';
+    $('.bp-name', row).textContent = desc || m.op || '处理中';
+    row.title = [m.op, desc].filter(Boolean).join(' · ');
+  }
   function syncJobBadge() {
     const b = $('#bpJobsBadge');
     if (b) { b.textContent = String(jobs.size); b.hidden = jobs.size === 0; }
@@ -3375,26 +3414,38 @@
       row = document.createElement('div');
       row.className = 'bp-item';
       row.dataset.job = jobId;
-      row.innerHTML = '<span>◌</span><span class="bp-name"></span>' +
+      row.innerHTML = '<span>◌</span><span class="bp-op"></span><span class="bp-name"></span>' +
         '<span class="bp-track"><i></i></span><span class="bp-meta"></span>' +
         '<button class="bp-btn stop" data-cancel="1">取消</button>';
       const list = $('#jobList');
       if (list) list.prepend(row);
       jobs.set(jobId, row);
       syncJobBadge();
+      applyJobMeta(jobId);
     }
+    const m = jobMeta.get(jobId);
+    const desc = jobText(m);
     const pct = total ? Math.round(done * 100 / total) : 0;
-    $('.bp-name', row).textContent = current || '处理中';
+    $('.bp-name', row).textContent = desc || current || '处理中';
+    row.title = [m && m.op, desc, current ? '当前 ' + current : ''].filter(Boolean).join(' · ');
     $('.bp-track i', row).style.width = pct + '%';
     $('.bp-meta', row).textContent = pct + '%';
   }
   function onJobFinished(jobId, ok, message) {
     const row = jobs.get(jobId);
     if (row) { row.remove(); jobs.delete(jobId); }
+    const m = jobMeta.get(jobId) || {};
+    jobMeta.delete(jobId);
+    const elapsed = m.start ? ((Date.now() - m.start) / 1000).toFixed(1) + 's' : '';
+    const desc = jobText(m);
     const rec = document.createElement('div');
     rec.className = 'bp-item done';
-    rec.innerHTML = '<span>' + (ok ? '✓' : '✕') + '</span><span class="bp-name"></span><span class="bp-meta"></span>';
-    $('.bp-name', rec).textContent = message || (ok ? '任务完成' : '任务失败');
+    rec.innerHTML = '<span>' + (ok ? '✓' : '✕') + '</span><span class="bp-op"></span>' +
+      '<span class="bp-name"></span><span class="bp-meta"></span>';
+    $('.bp-op', rec).textContent = m.op || (ok ? '任务完成' : '任务失败');
+    $('.bp-name', rec).textContent = desc || message || (ok ? '任务完成' : '任务失败');
+    $('.bp-meta', rec).textContent = [message || (ok ? '完成' : '失败'), elapsed].filter(Boolean).join(' · ');
+    rec.title = [m.op, desc, message, elapsed].filter(Boolean).join(' · ');
     const list = $('#jobList');
     if (list) {
       list.appendChild(rec);
@@ -4664,7 +4715,9 @@
       const bad = rest.some(p => norm(dst).startsWith(norm(p) + '/'));
       if (bad && mode === 'cut') { toast('不能把文件夹移动到它自己内部', 'warn'); return; }
       const fromPane = state.dragFromPane;
-      call('copyMove', JSON.stringify(rest), dst, mode).then((r) => {
+      trackJob(call('copyMove', JSON.stringify(rest), dst, mode), {
+        op: mode === 'cut' ? '移动' : '复制', sources: rest, dst,
+      }).then((r) => {
         if (r && r.ok) {
           // 目标栏聚合时 drop 只落到其中真实子目录，聚合列表本身不变；
           // 源栏若是聚合则必须重建条目，清掉被移走的旧路径（refreshPane 的聚合分支不重建）。
@@ -4843,14 +4896,6 @@
   function toggleBottomPanel() {
     if (bp.open) closeBottomPanel(); else openBottomPanel();
   }
-  function relSearchDir(dir, scope) {
-    const clean = (s) => String(s || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
-    const d = clean(dir), sc = clean(scope);
-    if (!d) return '';
-    if (sc && d === sc) return '当前目录';
-    if (sc && d.startsWith(sc + '\\')) return d.slice(sc.length + 1);
-    return dir || '';
-  }
   function renderSearchResults(entries, query, scope, truncated) {
     const list = $('#searchResults'); if (!list) return;
     list.innerHTML = '';
@@ -4860,11 +4905,16 @@
     bp.searchQuery = query || ''; bp.searchScope = scope || '';
     rows.forEach((en) => {
       const row = document.createElement('div');
-      row.className = 'bp-item';
+      row.className = 'bp-item bp-result';
       row.title = en.path || en.name;
-      row.innerHTML = '<span>' + (en.isDir ? '▸' : '·') + '</span><span class="bp-name"></span><span class="bp-meta"></span>';
+      // 与文件栏同构：图标 + 名称 + 标签点、大小、修改时间
+      row.innerHTML = '<span class="r-name">' + fileIcon(en) +
+        '<span class="hero-ico">' + infoHeroIcon(en) + '</span>' +
+        '<span class="label bp-name"></span>' + fileTagDots(en) + '</span>' +
+        '<span class="r-size"></span><span class="r-time"></span>';
       $('.bp-name', row).textContent = en.name;
-      $('.bp-meta', row).textContent = relSearchDir(en.dir, scope);
+      $('.r-size', row).textContent = en.sizeText || (en.isDir ? '' : (en.size != null ? humanSize(Number(en.size)) : ''));
+      $('.r-time', row).textContent = en.mtimeText || '';
       row.addEventListener('click', () => {
         call('locatePath', en.path).then((res) => {
           if (res && res.ok) navigate(state.active, res.dir).then(() => selectOnly(state.active, en.path));
@@ -4885,6 +4935,7 @@
     bar.innerHTML = '<input type="text" id="bpSearchQ" placeholder="关键词 / ext:py / size:&gt;10mb / tag:重要（Enter 搜索）" aria-label="搜索条件">' +
       '<input type="text" id="bpSearchScope" placeholder="范围目录" aria-label="搜索范围" style="max-width:180px">' +
       '<button class="bp-btn" data-bp="search">搜索</button>' +
+      '<button class="bp-btn" data-bp="advSearch" title="高级搜索 (F9)">高级搜索</button>' +
       '<button class="bp-btn" data-bp="saveSmart">存为智能文件夹</button>';
   }
   async function runBottomSearch(query, scope) {
@@ -4897,7 +4948,8 @@
       if (marks && marks.length) tags[k.toLowerCase()] = marks.map((m) => m.t);
     });
     const options = JSON.stringify({ recursive: true, dirs: true, hidden: !!state.showHidden, max: 5000 });
-    const r = await call('runQueryEx', q, JSON.stringify([sc]), JSON.stringify(tags), options);
+    const r = await trackJob(call('runQueryEx', q, JSON.stringify([sc]), JSON.stringify(tags), options),
+      { op: '搜索', query: q, scope: sc });
     if (r && r.empty) { renderSearchResults([], q, sc, false); return; }
     if (r && r.jobId) { bp.searchJobId = r.jobId; bp.searchQuery = q; bp.searchScope = sc; }
   }
@@ -5346,6 +5398,7 @@
         const b = e.target.closest('[data-bp]'); if (!b) return;
         const q = $('#bpSearchQ'), sc = $('#bpSearchScope');
         if (b.dataset.bp === 'search') runBottomSearch(q ? q.value : '', sc ? sc.value : '');
+        else if (b.dataset.bp === 'advSearch') openSearchWindow(sc && sc.value.trim());
         else if (b.dataset.bp === 'saveSmart') {
           const name = (q && q.value.trim()) || '智能文件夹';
           openDialog({ title: '存为智能文件夹', desc: '名称：', value: name,
@@ -5468,13 +5521,26 @@
     list.innerHTML = '';
     r.forEach((row) => {
       const el = document.createElement('div');
-      el.className = 'bp-item';
-      el.innerHTML = '<span class="bp-meta" style="margin-left:0"></span><span></span>' +
-        '<span class="bp-name"></span><span class="bp-meta"></span>';
+      el.className = 'bp-item bp-log';
+      el.innerHTML = '<span class="bp-meta" style="margin-left:0"></span><span class="bp-op"></span>' +
+        '<span class="bp-log-fields"></span><span class="bp-meta"></span>';
       el.children[0].textContent = row.time || '';
-      el.children[1].textContent = String(row.kind || '').slice(0, 4).toUpperCase();
-      el.children[2].textContent = row.label || '';
+      $('.bp-op', el).textContent = row.op || row.label || String(row.kind || '').slice(0, 4).toUpperCase();
+      const fieldsEl = $('.bp-log-fields', el);
+      // 后端结构化字段（原名/新名/位置等）；旧格式流水回退到 label/detail
+      const pairs = (Array.isArray(row.fields) && row.fields.length)
+        ? row.fields : [['详情', row.detail || row.label || '']];
+      pairs.forEach((pair) => {
+        const chip = document.createElement('span');
+        chip.className = 'bp-field';
+        const k = document.createElement('b'), v = document.createElement('span');
+        k.textContent = pair[0] || '';
+        v.textContent = pair[1] == null ? '' : String(pair[1]);
+        chip.appendChild(k); chip.appendChild(v);
+        fieldsEl.appendChild(chip);
+      });
       el.children[3].textContent = row.undone ? '已撤销' : '可撤销';
+      el.title = row.detail || row.label || '';
       list.appendChild(el);
     });
     const badge = $('#bpHistoryBadge');
@@ -5803,7 +5869,7 @@
   }
 
   /* ---------- 搜索窗口 ---------- */
-  function openSearchWindow() {
+  function openSearchWindow(scopeHint) {
     const host = $('#modalHost');
     clearModalEsc();
     host.innerHTML = '';
@@ -5813,7 +5879,7 @@
     dlg.innerHTML =
       '<h3>搜索</h3>' +
       '<div class="search-bar"><input type="text" class="q" placeholder="关键词 / ext:py / size:&gt;10mb / tag:重要 / re:正则" aria-label="查询">' +
-      '<input type="text" class="scope" placeholder="范围目录" value="' + esc(cur(state.active).path) + '">' +
+      '<input type="text" class="scope" placeholder="范围目录" value="' + esc(scopeHint || cur(state.active).path) + '">' +
       '<select class="rec-depth" aria-label="搜索范围">' +
       '<option value="1">包含子目录</option><option value="0">仅当前目录</option></select>' +
       '<button class="dbtn primary go">搜索</button><button class="dbtn ghost stop">停止</button></div>' +
@@ -5882,8 +5948,9 @@
       });
       const options = JSON.stringify({ recursive: depthEl.value === '1', dirs: true,
                                        hidden: !!state.showHidden, max: 5000 });
-      const r = await call('runQueryEx', combinedQuery(), JSON.stringify([scopeEl.value]),
-                           JSON.stringify(tags), options);
+      const r = await trackJob(call('runQueryEx', combinedQuery(), JSON.stringify([scopeEl.value]),
+                                    JSON.stringify(tags), options),
+        { op: '高级搜索', query: combinedQuery(), scope: scopeEl.value });
       if (r && r.empty) { renderSearchResults([], combinedQuery(), scopeEl.value, false); return; }
       if (r && r.jobId) {
         lastJob = r.jobId;
